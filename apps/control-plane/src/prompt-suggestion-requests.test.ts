@@ -1684,3 +1684,106 @@ test("a price that waits for its history meets a later turn of the session as so
     assert.equal(look(), "cost_budget", "a later one, with more to read");
   } finally { h.db.close(); }
 });
+
+test("a suggestion read after a running turn's usage is already known, though spent before it, meets it", () => {
+  const h = harness();
+  try {
+    const config = { model: "rated", costBudgetUsd: 1 };
+    const turn = (inputTokens: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0 });
+    h.create("s", config);
+    h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", config }, NOW);
+    const page = reader(h, "s", [turn(500), suggestion({ model: "rated", inputTokens: 600, outputTokens: 0, at: Date.now() + HOUR }), turn(10)]);
+    page(0, 1);
+    h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, status: "running", config, seq: 3, tokensIn: 510, costUsd: 0.51, acknowledgedCostUsd: 0.5 });
+    const from = Date.now(); while (Date.now() - from < 3);
+    page(1, 2);
+    h.svc.onSessionStatus("s", "idle");
+    assert.equal(h.db.getSession("s")!.pendingApproval?.kind, "cost_budget");
+  } finally { h.db.close(); }
+});
+
+test("usage a snapshot of a session at rest adds meets that session's suggestions and no other session's", () => {
+  const turn = (inputTokens: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0 });
+  for (const [own, expected] of [[500, null], [900, "daily_budget"]] as const) {
+    const h = harness();
+    try {
+      h.create("s", { model: "rated" }); h.create("t", { model: "rated" });
+      h.db.setUsageDailyBudget(h.local.organizationId, 1.1, NOW);
+      h.svc.onSessionEvent("t", turn(200), 1, NOW, "r");
+      h.svc.onSessionEvent("s", suggestion({ id: "a", model: "rated", inputTokens: 600, outputTokens: 0, at: NOW + 1 }), 1, NOW + 1, "r");
+      h.svc.onSessionEvent("t", suggestion({ id: "b", model: "rated", inputTokens: own, outputTokens: 0, at: NOW + 2 }), 2, NOW + 2, "r");
+      h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, id: "t", status: "idle", config: { model: "rated" }, seq: 3, tokensIn: 300, costUsd: 0.3, acknowledgedCostUsd: 0.2 });
+      h.svc.onSessionStatus("t", "idle");
+      assert.equal(h.db.getSession("t")!.pendingApproval?.kind ?? null, expected, `${own}`);
+      assert.equal(near9(h.db.heldSuggestionCostTodayUsd(h.local.organizationId, h.local.userId, NOW)), 0.6);
+    } finally { h.db.close(); }
+  }
+});
+
+test("each price that waits for its history meets only the turns read after it", () => {
+  const h = harness();
+  try {
+    const config = { model: "rated", costBudgetUsd: 1 }, turn: SessionEventPayload = { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 };
+    h.create("s", config);
+    h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+    for (const [seq, costUsd] of [[2, 1.1], [5, 1.2]] as const) h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, status: "idle", config, seq, tokensIn: 100, costUsd, acknowledgedCostUsd: costUsd });
+    const page = reader(h, "s", [turn, { kind: "agent_message", text: "x" }, turn, turn, turn]);
+    const look = () => { h.svc.onSessionStatus("s", "idle"); return [near9(h.db.heldSuggestionCostUsd("s")), h.db.getSession("s")!.pendingApproval?.kind ?? null]; };
+    page(0, 2);
+    assert.deepEqual(look(), [1.2, null]);
+    page(2, 3);
+    assert.deepEqual(look(), [0.1, "cost_budget"]);
+  } finally { h.db.close(); }
+});
+
+test("a price of a session at rest waits on its own after a running turn's, until a message to the session", () => {
+  const h = harness();
+  try {
+    const config = { model: "rated", costBudgetUsd: 1 };
+    h.create("s", config);
+    h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+    for (const [seq, costUsd, status] of [[2, 0.5, "running"], [3, 1.1, "idle"]] as const) h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, status, config, seq, tokensIn: 100, costUsd, acknowledgedCostUsd: costUsd });
+    h.svc.onSessionStatus("s", "idle");
+    assert.deepEqual([near9(h.db.heldSuggestionCostUsd("s")), h.db.getSession("s")!.pendingApproval], [0.6, null]);
+    h.sent.length = 0;
+    assert.equal(h.svc.prompt("s", "go").ok, false);
+    assert.deepEqual([h.db.getSession("s")!.pendingApproval?.kind, h.sent.filter((frame) => frame.type === "prompt_session")], ["cost_budget", []]);
+  } finally { h.db.close(); }
+});
+
+test("a suggestion first read in a replaced history is not taken for one before the older history's turns", () => {
+  const h = harness();
+  try {
+    const config = { model: "rated", costBudgetUsd: 1 };
+    h.create("s", config);
+    h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", config }, NOW);
+    reader(h, "s", Array.from({ length: 20 }, (): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens: 25, outputTokens: 0 })))(0, 20);
+    assert.equal(h.db.reconcileRunnerHistory("s", 21, 1)!.reset, true);
+    assert.equal(h.db.appendHydratedPage("s", { afterSeq: 0, historyEpoch: 21, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 },
+      [{ seq: 1, ts: NOW + 1, payload: suggestion({ model: "rated", inputTokens: 600, outputTokens: 0, at: NOW + 1 }) }]).applied, true);
+    h.svc.onSessionStatus("s", "idle");
+    assert.deepEqual([near9(h.db.getSession("s")!.costUsd), h.db.getSession("s")!.pendingApproval], [1.1, null]);
+  } finally { h.db.close(); }
+});
+
+test("a replaced history gives its own order: neither its numbers nor its turns are compared with the older one's", () => {
+  const h = harness();
+  try {
+    const config = { model: "rated", costBudgetUsd: 1 };
+    const turn = (inputTokens: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0 });
+    const made = (id: string, inputTokens: number, at: number) => suggestion({ id, model: "rated", inputTokens, outputTokens: 0, at });
+    h.create("s", config);
+    h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", config }, NOW);
+    reader(h, "s", [...Array.from({ length: 20 }, () => turn(25)), made("old", 550, NOW + 1)])(0, 21);
+    assert.equal(h.db.reconcileRunnerHistory("s", 21, 3)!.reset, true);
+    const page = (seq: number, ts: number, payload: SessionEventPayload) => {
+      assert.equal(h.db.appendHydratedPage("s", { afterSeq: seq - 1, historyEpoch: 21, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 }, [{ seq, ts, payload }]).applied, true);
+      h.svc.onSessionStatus("s", "idle");
+      return [near9(h.db.getSession("s")!.costUsd), h.db.getSession("s")!.pendingApproval?.kind ?? null];
+    };
+    assert.deepEqual(page(1, NOW, turn(500)), [1.05, null], "a turn known before, read again");
+    // The clock stepped back between the two.
+    assert.deepEqual(page(2, NOW - 5_000, made("new", 600, NOW - 5_000)), [1.65, null], "a suggestion after it");
+    assert.deepEqual(page(3, NOW - 4_000, turn(1)), [1.651, "cost_budget"], "the next turn");
+  } finally { h.db.close(); }
+});

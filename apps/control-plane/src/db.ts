@@ -2979,7 +2979,7 @@ CREATE TABLE IF NOT EXISTS usage_session_suggestions (
   spent_at      INTEGER NOT NULL,
   -- 1 while the session's cost may already include it: see usage_session_unread.
   cost_pending  INTEGER NOT NULL,
-  runner_seq    INTEGER NOT NULL,         -- of the event that carried it; 0 if unknown
+  event_epoch   INTEGER NOT NULL,         -- the session's history it was read in
   placed_at     INTEGER NOT NULL,         -- its place among real usage: see usage_session_real
   PRIMARY KEY (session_id, suggestion_id)
 ) WITHOUT ROWID;
@@ -3012,12 +3012,13 @@ CREATE TABLE IF NOT EXISTS usage_session_unread_bookings (
 CREATE INDEX IF NOT EXISTS idx_usage_session_unread_bookings ON usage_session_unread_bookings(session_id, id);
 
 -- Each session's last usage that is no suggested follow-up's (#5539). Suggestions placed after the last real usage
--- under a budget count toward it, but alone never raise its card or stop a session. A place is a time. Within a
--- session the runner's log decides, whatever its clock did; between sessions the clocks do, none past this one's.
+-- under a budget count toward it, but alone never raise its card or stop a session. A place is a time. Within one
+-- history of a session its log decides, whatever the clock did; otherwise the clocks do, none past this one's.
 CREATE TABLE IF NOT EXISTS usage_session_real (
-  session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-  runner_seq INTEGER NOT NULL,
-  placed_at  INTEGER NOT NULL
+  session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  event_epoch INTEGER NOT NULL,           -- the history that runner_seq is of
+  runner_seq  INTEGER NOT NULL,           -- everything up to here was spent before it
+  placed_at   INTEGER NOT NULL
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_usage_session_suggestions_spent ON usage_session_suggestions(spent_at);
 
@@ -18173,29 +18174,44 @@ export class ControlPlaneDb {
 
   /** Without a source: coverage says what a snapshot already counted, which is never a suggestion (#5539). */
   private countSuggestionsInTransaction(sessionId: string, payload: TokenUsagePayload, eventAt: number, now: number, costPending: boolean, runnerSeq?: number): void {
-    const real = this.stmt("SELECT runner_seq, placed_at FROM usage_session_real WHERE session_id=?").get(sessionId) as { runner_seq: number; placed_at: number } | undefined;
-    const last = real && promptSuggestionUsageOnly(payload) && (runnerSeq ?? Infinity) > real.runner_seq;
+    const { event_epoch: eventEpoch, runner_seq: realSeq, placed_at: realAt } = this.stmt(`SELECT s.event_epoch, u.runner_seq, u.placed_at FROM sessions s
+      LEFT JOIN usage_session_real u ON u.session_id=s.id AND u.event_epoch=s.event_epoch WHERE s.id=?`).get(sessionId) as { event_epoch: number; runner_seq: number | null; placed_at: number | null };
+    const place = (at: number): number => realSeq === null || realAt === null ? at : (runnerSeq ?? Infinity) <= realSeq ? Math.min(at, realAt)
+      : promptSuggestionUsageOnly(payload) ? Math.max(at, realAt + 1) : at;
     for (const { id, at: spentAt, ...usage } of promptSuggestionsOf(payload)) {
-      const at = Number.isSafeInteger(spentAt) ? Math.max(0, spentAt) : eventAt, placedAt = Math.min(at, Date.now());
-      const suggestion = { id: suggestionId(id), at, costPending, runnerSeq: runnerSeq ?? 0, placedAt: last ? Math.max(placedAt, real.placed_at + 1) : placedAt };
+      const at = Number.isSafeInteger(spentAt) ? Math.max(0, spentAt) : eventAt;
+      const suggestion = { id: suggestionId(id), at, costPending, eventEpoch, placedAt: place(Math.min(at, Date.now())) };
       if (this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND suggestion_id=?").get(sessionId, suggestion.id)) continue;
       this.accrueUsageEventInTransaction(sessionId, { kind: "token_usage", ...usage }, now, undefined, undefined, suggestion);
     }
   }
 
-  /** Real usage was spent at `spentAt` (#5539), after the session's suggestions up to this one of its runner's events. */
+  /** Real usage was spent at `spentAt` (#5539), after what this history of the session says up to `runnerSeq` and
+   * all it has told so far: a history is read in order. */
   private noteRealUsageInTransaction(sessionId: string, spentAt: number, runnerSeq?: number): void {
-    this.stmt(`INSERT INTO usage_session_real (session_id, runner_seq, placed_at)
-      SELECT ?1, COALESCE(?2, 0), MAX(?3, COALESCE((SELECT MAX(placed_at) FROM usage_session_suggestions WHERE session_id=?1 AND (?2 IS NULL OR runner_seq<=?2)), 0)) WHERE 1
-      ON CONFLICT(session_id) DO UPDATE SET runner_seq=MAX(runner_seq, excluded.runner_seq), placed_at=MAX(placed_at, excluded.placed_at)`)
+    this.stmt(`INSERT INTO usage_session_real (session_id, event_epoch, runner_seq, placed_at)
+      SELECT s.id, s.event_epoch, COALESCE(?2, 0), MAX(?3, COALESCE((SELECT MAX(g.placed_at) FROM usage_session_suggestions g
+        WHERE g.session_id=s.id AND g.event_epoch=s.event_epoch), 0)) FROM sessions s WHERE s.id=?1
+      ON CONFLICT(session_id) DO UPDATE SET placed_at=MAX(placed_at, excluded.placed_at), event_epoch=excluded.event_epoch,
+        runner_seq=CASE WHEN event_epoch=excluded.event_epoch THEN MAX(runner_seq, excluded.runner_seq) ELSE excluded.runner_seq END`)
       .run(sessionId, runnerSeq ?? null, Math.min(spentAt, Date.now()));
     // What a price booked before it, while the session was at rest, meets it too.
-    this.stmt("UPDATE usage_session_unread_bookings SET held_at=0 WHERE session_id=?1 AND held_at>0 AND (?2 IS NULL OR through_seq<?2)").run(sessionId, runnerSeq ?? null);
+    this.stmt(`UPDATE usage_session_unread_bookings SET held_at=0 WHERE session_id=?1 AND held_at>0 AND through_seq<?2
+      AND event_epoch=(SELECT event_epoch FROM sessions WHERE id=?1)`).run(sessionId, runnerSeq ?? 0);
+  }
+
+  /** Every budget meets the suggestions of this session from here on (#5539), but no other session's. */
+  private meetSuggestionsInTransaction(sessionId: string): void {
+    this.stmt("UPDATE usage_session_suggestions SET placed_at=0 WHERE session_id=? AND placed_at>0").run(sessionId);
   }
 
   /** A turn is wanted now, so every budget over it meets the whole total from here on (#5539). */
   noteTurnWanted(sessionId: string, now: number): void {
-    this.atomic(() => this.noteRealUsageInTransaction(sessionId, now));
+    this.atomic(() => {
+      this.noteRealUsageInTransaction(sessionId, now);
+      this.meetSuggestionsInTransaction(sessionId);
+      this.stmt("UPDATE usage_session_unread_bookings SET held_at=0 WHERE session_id=?").run(sessionId);
+    });
   }
 
   /** Whether part of a session's cost raises no card until its history says what it was (#5539). */
@@ -18232,14 +18248,13 @@ export class ControlPlaneDb {
     const { eventEpoch: _, ...booked } = dimensions;
     const bucket = [Math.floor(now / 3_600_000) * 3_600_000, JSON.stringify(booked), eventEpoch] as const;
     const turnsUsd = this.turnsCostUsd(sessionId);
-    const heldAt = held ? now : 0;
-    // Prices that follow each other into one bucket are one booking.
-    const merged = this.stmt(`UPDATE usage_session_unread_bookings SET cost_microusd=cost_microusd+?, through_seq=?, turns_usd=?, held_at=?
-      WHERE id=(SELECT MAX(id) FROM usage_session_unread_bookings WHERE session_id=?) AND bucket_ts=? AND dimensions=? AND event_epoch=? AND (held_at>0)=?`)
-      .run(costMicrousd, throughSeq, turnsUsd, heldAt, sessionId, ...bucket, held ? 1 : 0);
-    if (merged.changes) return;
+    // Prices that follow each other into one bucket are one booking, unless each waits for its own part of the history.
+    const merged = !held && this.stmt(`UPDATE usage_session_unread_bookings SET cost_microusd=cost_microusd+?, through_seq=?, turns_usd=?
+      WHERE id=(SELECT MAX(id) FROM usage_session_unread_bookings WHERE session_id=?) AND bucket_ts=? AND dimensions=? AND event_epoch=?`)
+      .run(costMicrousd, throughSeq, turnsUsd, sessionId, ...bucket).changes;
+    if (merged) return;
     this.stmt(`INSERT INTO usage_session_unread_bookings (session_id, bucket_ts, dimensions, event_epoch, cost_microusd, through_seq, turns_usd, held_at)
-      SELECT session_id, ?, ?, ?, ?, ?, ?, ? FROM usage_session_unread WHERE session_id=?`).run(...bucket, costMicrousd, throughSeq, turnsUsd, heldAt, sessionId);
+      SELECT session_id, ?, ?, ?, ?, ?, ?, ? FROM usage_session_unread WHERE session_id=?`).run(...bucket, costMicrousd, throughSeq, turnsUsd, held ? now : 0, sessionId);
   }
 
   /** Once a session's history is read to its end, add what its cost still lacks: the suggestions whose cost was
@@ -18470,7 +18485,7 @@ export class ControlPlaneDb {
     occurredAt: number,
     source?: { historyEpoch: number | null; runnerSeq: number },
     eventId?: number,
-    suggestion?: { id: string; at: number; costPending: boolean; runnerSeq: number; placedAt: number },
+    suggestion?: { id: string; at: number; costPending: boolean; eventEpoch: number; placedAt: number },
   ): void {
     // Before any coverage check: a snapshot may already have accrued this record's cost, and a
     // hydrated history that arrives afterwards must still be flagged (#4069).
@@ -18564,7 +18579,7 @@ export class ControlPlaneDb {
       }, occurredAt, true, dimensions, suggestion?.at);
       if (suggestion) this.stmt("INSERT INTO usage_session_suggestions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
         .run(sessionId, suggestion.id, inputTokens, outputTokens, Math.round(priced.costUsd * 1e12), dimensions?.model ?? "", suggestion.at,
-          suggestion.costPending ? 1 : 0, suggestion.runnerSeq, suggestion.placedAt);
+          suggestion.costPending ? 1 : 0, suggestion.eventEpoch, suggestion.placedAt);
       const ratePriced = suggestion ? null : ratePricedUsageRecord(payload);
       if (ratePriced) this.countRatePricedUsageInTransaction(sessionId, ratePriced, occurredAt);
       if (eventId !== undefined && dimensions?.driver === "claude-code" && counted && priced.costSource === "providerReported") {
@@ -18877,11 +18892,11 @@ export class ControlPlaneDb {
       this.clearLiveUsageInTransaction(sessionId);
     }
     // Tokens beyond the known ones are a turn's: a snapshot never has a suggestion's. While the session rests, only its
-    // history says when they were spent. A price that names no suggestions waits for that (#5539).
+    // history says when they were spent, so other sessions' suggestions wait for that, like a price that names none (#5539).
     const running = snapshot.status === "running";
     const turnUsage = residualTokens || ratePricedResiduals.length > 0;
     if (running && (turnUsage || flatCostMicrousd > 0)) this.noteRealUsageInTransaction(sessionId, now, nextCovered);
-    else if (turnUsage && !costUnnamed) this.noteRealUsageInTransaction(sessionId, 0);
+    else if (turnUsage && !costUnnamed) this.meetSuggestionsInTransaction(sessionId);
     if (costUnnamed && flatCostMicrousd > 0 && dimensions) {
       if (running) this.stmt("UPDATE usage_session_unread_bookings SET held_at=0 WHERE session_id=?").run(sessionId);
       // Claude Code's own suggestions are in no price.
