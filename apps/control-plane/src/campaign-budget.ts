@@ -14,9 +14,10 @@ export const heldSuggestionCostSql = (sessions: string, ofDay = false) => {
   const real = (except = "") => `COALESCE((SELECT MAX(u.placed_at) FROM usage_session_real u WHERE u.session_id IN (SELECT session_id FROM scope)${except}), 0)`;
   return `WITH scope(session_id) AS (${sessions})${ofDay ? ", day(start) AS (SELECT ?)" : ""} SELECT
     COALESCE((SELECT SUM(g.cost_picousd) / 1e12 FROM usage_session_suggestions g WHERE ${ofDay ? "+" : ""}g.session_id IN (SELECT session_id FROM scope)
-      AND g.cost_pending=0 AND g.placed_at>${real()}${ofDay ? " AND g.spent_at>=(SELECT start FROM day)" : ""}), 0)
+      AND g.cost_pending=0 AND g.placed_at>=${real()}
+      AND g.placed_at>COALESCE((SELECT o.placed_at FROM usage_session_real o WHERE o.session_id=g.session_id), 0)${ofDay ? " AND g.spent_at>=(SELECT start FROM day)" : ""}), 0)
     + COALESCE((SELECT SUM(b.cost_microusd) / 1e6 FROM usage_session_unread_bookings b WHERE b.session_id IN (SELECT session_id FROM scope)
-      AND b.held_at>${real(" AND u.session_id<>b.session_id")}${ofDay ? " AND b.bucket_ts>=(SELECT start FROM day)" : ""}), 0) AS held`;
+      AND b.held_at>0 AND b.held_at>=${real(" AND u.session_id<>b.session_id")}${ofDay ? " AND b.bucket_ts>=(SELECT start FROM day)" : ""}), 0) AS held`;
 };
 const ALLOWANCE_REACHED = "Campaign allowance reached; unfinished work remains incomplete.";
 

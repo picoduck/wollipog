@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { mock, test } from "node:test";
 import { accrueRatePricedUsage, DEFAULT_ORCHESTRATOR_DEFAULTS, PROMPT_SUGGESTION_USAGE_PARENT, PROTOCOL_VERSION, RUNNER_CAPABILITY_MIN_PROTOCOL,
   type AgentCapabilities, type PromptSuggestionUsageRecord, type SessionConfig, type SessionEventPayload, type SessionSnapshot } from "@wollipog/protocol";
 import { correctionFrame } from "./claude-cost-reconciliation.js";
@@ -1671,7 +1671,7 @@ test("what a day's budget holds back is that day's, and usage of a running turn 
         const at = before === "today" ? NOW : yesterday;
         h.svc.onSessionEvent("s", suggestion({ model: "rated", inputTokens: 1_100, outputTokens: 0, at }), 1, at, "r");
       }
-      h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, id: "t", status, config: { model: "rated" }, seq: 3, tokensIn: 100, costUsd, acknowledgedCostUsd: costUsd });
+      h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, id: "t", status, config: { model: "rated" }, seq: 3, tokensIn: 100, costUsd, acknowledgedCostUsd: costUsd, updatedAt: NOW + 1 });
       h.svc.onSessionStatus("t", "idle");
       assert.equal(h.db.getSession("t")!.pendingApproval?.kind ?? null, expected, label);
     } finally { h.db.close(); }
@@ -1970,6 +1970,58 @@ test("a price that waits for its history is not let go by another session's usag
     h.svc.onSessionEvent("t", ratedTurn(1), 2, Date.now(), "r");
     assert.deepEqual(look(), [0, "daily_budget"], "usage after it came");
   } finally { h.db.close(); }
+});
+
+for (const waiting of [false, true]) {
+  test(`another session's usage in the same millisecond doesn't let ${waiting ? "a price that waits for its history" : "a suggestion"} raise a card: only later usage does`, () => {
+    const h = harness();
+    let at = NOW;
+    const clock = mock.method(Date, "now", () => at);
+    try {
+      h.create("s", { model: "rated" }); h.create("t", { model: "rated" });
+      h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+      const look = () => { h.svc.onSessionStatus("s", "idle"); return [near9(h.db.heldSuggestionCostTodayUsd(h.local.organizationId, h.local.userId, at)), h.db.getSession("s")!.pendingApproval?.kind ?? null]; };
+      h.svc.onSessionEvent("t", ratedTurn(1), 1, at, "r");
+      if (waiting) {
+        h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+        h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, status: "idle", config: { model: "rated" }, seq: 3, tokensIn: 100, costUsd: 1.1, acknowledgedCostUsd: 1.1, updatedAt: at });
+      } else h.svc.onSessionEvent("s", ratedSuggestion(1_100, at), 1, at, "r");
+      assert.deepEqual(look(), [1.1, null]);
+      h.svc.onSessionEvent("t", ratedTurn(1), 2, at, "r");
+      assert.deepEqual(look(), [1.1, null], "more of it in that millisecond");
+      at++;
+      h.svc.onSessionEvent("t", ratedTurn(1), 3, at, "r");
+      assert.deepEqual(look(), [0, "daily_budget"], "the next millisecond");
+    } finally { clock.mock.restore(); h.db.close(); }
+  });
+
+  test(`a turn that is wanted meets ${waiting ? "a price" : "a suggestion"} of another session that came in the same millisecond, and nothing that comes after it`, () => {
+    const h = harness();
+    const clock = mock.method(Date, "now", () => NOW);
+    try {
+      for (const id of ["s", "t", "u"]) h.create(id, { model: "rated" });
+      h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+      const held = () => near9(h.db.heldSuggestionCostTodayUsd(h.local.organizationId, h.local.userId, NOW));
+      const come = (id: string) => waiting
+        ? h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, id, status: "idle", config: { model: "rated" }, seq: 3, tokensIn: 100, costUsd: 0.6, acknowledgedCostUsd: 0.6, updatedAt: NOW })
+        : h.svc.onSessionEvent(id, ratedSuggestion(600, NOW), 1, NOW, "r");
+      h.db.noteTurnWanted("t", NOW);
+      come("s");
+      assert.equal(held(), 0.6, "it came after the first");
+      h.db.noteTurnWanted("t", NOW);
+      assert.equal(held(), 0);
+    } finally { clock.mock.restore(); h.db.close(); }
+  });
+}
+
+test("a suggestion that its own session's next turn carries meets every budget, though both have the same time", () => {
+  const h = harness();
+  const clock = mock.method(Date, "now", () => NOW);
+  try {
+    h.create("s", { model: "rated" });
+    h.svc.onSessionEvent("s", { ...ratedTurn(1), promptSuggestions: [used({ id: "own", model: "rated", inputTokens: 600, outputTokens: 0, at: NOW })] } as SessionEventPayload, 1, NOW, "r");
+    assert.deepEqual([h.db.heldSuggestionCostUsd("s"), h.db.heldSuggestionCostTodayUsd(h.local.organizationId, h.local.userId, NOW)], [0, 0]);
+  } finally { clock.mock.restore(); h.db.close(); }
 });
 
 test("a turn a snapshot already told of gets no later when its event is read, though the runner's clock runs ahead", () => {

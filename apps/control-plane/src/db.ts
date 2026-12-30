@@ -3017,7 +3017,8 @@ CREATE INDEX IF NOT EXISTS idx_usage_session_unread_bookings ON usage_session_un
 -- under a budget count toward it, but alone never raise its card or stop a session. A place is a time. Within one
 -- log of a session's runner the log decides, whatever the clock did and however its events are numbered here;
 -- otherwise the clocks do, none past this one's. What they leave open counts for the suggestions: usage known twice
--- keeps its earlier place, and a price that waits for its history counts from when it came.
+-- keeps its earlier place, a price that waits for its history counts from when it came, and either is the later one
+-- if another session's usage has the same time.
 CREATE TABLE IF NOT EXISTS usage_session_real (
   session_id  TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   log_epoch   INTEGER NOT NULL,           -- the runner's log that the two below are of
@@ -3026,6 +3027,7 @@ CREATE TABLE IF NOT EXISTS usage_session_real (
   placed_at   INTEGER NOT NULL            -- the latest place in any
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_usage_session_suggestions_spent ON usage_session_suggestions(spent_at);
+CREATE INDEX IF NOT EXISTS idx_usage_session_suggestions_placed ON usage_session_suggestions(placed_at);
 
 -- Stored usage events whose suggestions are not counted yet (#5539). Counting one removes its row in the same
 -- transaction, so rows are left only by a control plane from before suggestions: the trigger works there too.
@@ -18222,6 +18224,9 @@ export class ControlPlaneDb {
       this.noteRealUsageInTransaction(sessionId, now, tailSeq);
       this.meetSuggestionsInTransaction(sessionId);
       this.stmt("UPDATE usage_session_unread_bookings SET held_at=0 WHERE session_id=?").run(sessionId);
+      // It comes after everything told so far, so also after another session's of the same millisecond.
+      this.stmt(`UPDATE usage_session_real AS u SET placed_at=placed_at+1 WHERE session_id=?
+        AND (EXISTS (SELECT 1 FROM usage_session_suggestions WHERE placed_at=u.placed_at) OR EXISTS (SELECT 1 FROM usage_session_unread_bookings WHERE held_at=u.placed_at))`).run(sessionId);
     });
   }
 
