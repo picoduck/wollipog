@@ -42,7 +42,7 @@ import {
   type PublicationDispatchKind, type PublicationObservation,
 } from "./provider-profile-publication-store.js";
 import { CampaignBudgetLedger, FollowUpApprovalRequired, campaignFollowUpAdmissionKey, campaignFollowUpAdmissionTitle,
-  campaignFollowUpIdentity, CampaignIncreaseRefusal, type CampaignFollowUpIdentityContent } from "./campaign-budget.js";
+  campaignFollowUpIdentity, CampaignIncreaseRefusal, type CampaignFollowUpIdentityContent, HELD_SUGGESTION_COST } from "./campaign-budget.js";
 import type { CampaignBudgetView, CampaignFollowUpSubject, CampaignIssueRef, IncreaseCampaignBudgetRequest, WorkflowDecisionRevocationReason } from "@wollipog/protocol";
 
 import { CampaignReviewJobs } from "./campaign-review-jobs.js";
@@ -59,7 +59,7 @@ import { DEFAULT_ORCHESTRATOR_REVIEW_POLICY, ORCHESTRATOR_REVIEW_POLICY_KEYS, pa
 import type { CampaignIssueScopeSnapshot } from "@wollipog/protocol";
 import { campaignScopeChangeBefore, campaignScopeChangeGroups, campaignScopeChangeResult, campaignScopeForRepository, campaignScopeHolds, campaignScopeIssues, campaignScopeNumbers, campaignScopeWithIssues, canonicalCampaignIssues } from "@wollipog/protocol";
 import { scopePreservesHumanApproval } from "./campaign-issue-scope.js";
-import { attentionRequestRank, parseRatePricedUsage, ratePricedUsageKey, ratePricedUsageRecord, RATE_PRICED_USAGE_BUCKETS, RATE_PRICED_USAGE_MAX_ENTRIES, type RatePricedUsageBucket, type RatePricedUsageTotal } from "@wollipog/protocol";
+import { attentionRequestRank, parseRatePricedUsage, promptSuggestionUsageOnly, ratePricedUsageKey, ratePricedUsageRecord, RATE_PRICED_USAGE_BUCKETS, RATE_PRICED_USAGE_MAX_ENTRIES, type RatePricedUsageBucket, type RatePricedUsageTotal } from "@wollipog/protocol";
 import {
   isProviderLoginFailureCode, isSessionLaunchFailureCode, type SessionLaunchFailureCode, PROJECT_CREATION_REQUEST_WINDOW_MS,
   validProviderHomeLaunchRefusal, validProviderHomeWait, validWorktreeSwitch,
@@ -3007,6 +3007,19 @@ CREATE TABLE IF NOT EXISTS usage_session_unread_bookings (
   turns_usd     REAL NOT NULL             -- the session's cost then, without its known suggestions
 );
 CREATE INDEX IF NOT EXISTS idx_usage_session_unread_bookings ON usage_session_unread_bookings(session_id, id);
+
+-- Suggested follow-ups that no real usage has followed yet (#5539), for each budget they count toward: the
+-- session's own ('session'), its owner's day ('day') and its campaign's allowance ('campaign'). Such a budget
+-- counts them, but they alone never raise its card or stop a session. The id '' stands for what a price that
+-- names no suggestions booked for a session at rest whose history is unread: it may be theirs.
+CREATE TABLE IF NOT EXISTS usage_suggestion_holds (
+  scope         TEXT NOT NULL CHECK (scope IN ('session','day','campaign')),
+  session_id    TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  suggestion_id TEXT NOT NULL,
+  spent_at      INTEGER NOT NULL,
+  cost_microusd INTEGER NOT NULL DEFAULT 0, -- for '' only
+  PRIMARY KEY (scope, session_id, suggestion_id)
+) WITHOUT ROWID;
 
 -- Stored usage events whose suggestions are not counted yet (#5539). Counting one removes its row in the same
 -- transaction, so rows are left only by a control plane from before suggestions: the trigger works there too.
@@ -18143,22 +18156,68 @@ export class ControlPlaneDb {
     eventId?: number,
   ): void {
     this.accrueUsageEventInTransaction(sessionId, payload, occurredAt, source, eventId);
+    const suggestionsOnly = promptSuggestionUsageOnly(payload);
+    if (payload.kind === "token_usage" && !suggestionsOnly) this.releaseSuggestionHolds(sessionId, occurredAt);
     const unread = source && this.stmt("SELECT cost_unnamed FROM usage_session_unread WHERE session_id=?")
       .get(sessionId) as { cost_unnamed: number } | undefined;
     if (payload.kind === "token_usage" && payload.promptSuggestions !== undefined) {
-      this.countSuggestionsInTransaction(sessionId, payload, occurredAt, occurredAt, !!unread?.cost_unnamed);
+      this.countSuggestionsInTransaction(sessionId, payload, occurredAt, occurredAt, !!unread?.cost_unnamed, suggestionsOnly);
       if (eventId !== undefined) this.stmt("DELETE FROM usage_uncounted_suggestion_events WHERE event_id=?").run(eventId);
     }
     if (unread) this.settleReadHistoryInTransaction(sessionId, source!.runnerSeq, occurredAt);
   }
 
   /** Without a source: coverage says what a snapshot already counted, which is never a suggestion (#5539). */
-  private countSuggestionsInTransaction(sessionId: string, payload: TokenUsagePayload, eventAt: number, now: number, costPending: boolean): void {
+  private countSuggestionsInTransaction(sessionId: string, payload: TokenUsagePayload, eventAt: number, now: number, costPending: boolean, hold: boolean): void {
     for (const { id, at, ...usage } of promptSuggestionsOf(payload)) {
       const suggestion = { id: suggestionId(id), at: Number.isSafeInteger(at) ? Math.max(0, at) : eventAt, costPending };
       if (this.stmt("SELECT 1 FROM usage_session_suggestions WHERE session_id=? AND suggestion_id=?").get(sessionId, suggestion.id)) continue;
       this.accrueUsageEventInTransaction(sessionId, { kind: "token_usage", ...usage }, now, undefined, undefined, suggestion);
+      if (hold) this.stmt(`INSERT OR IGNORE INTO usage_suggestion_holds (scope, session_id, suggestion_id, spent_at)
+        VALUES ('session', ?1, ?2, ?3), ('day', ?1, ?2, ?3), ('campaign', ?1, ?2, ?3)`).run(sessionId, suggestion.id, Math.min(suggestion.at, eventAt));
     }
+  }
+
+  /** Real usage follows the suggestions held from the budgets over it (#5539): from here on those budgets act on
+   * the whole total. Usage read from a history follows only what was spent before it, and leaves an unread price
+   * of its own session alone: that is settled once the history is read. */
+  releaseSuggestionHolds(sessionId: string, readAt?: number): void {
+    if (!this.stmt("SELECT 1 FROM usage_suggestion_holds LIMIT 1").get()) return;
+    const owner = this.sessionPersonalUser(sessionId);
+    for (const [scope, sessions, ...ids] of [
+      ["session", "session_id=?", sessionId],
+      ["campaign", "(session_id=? OR session_id IN (SELECT session_id FROM campaign_budget_members WHERE root_id=?))", sessionId, this.campaignBudgets.root(sessionId)],
+      ["day", `(session_id=? OR session_id IN (${DAILY_BUDGET_SESSION_IDS_SQL}))`, sessionId, ...(owner ? dailyBudgetSessionIdParams(owner.organizationId, owner.userId) : [null, null, null, null])],
+    ] as const) {
+      this.stmt(`DELETE FROM usage_suggestion_holds WHERE scope='${scope}' AND ${sessions}
+        AND (? IS NULL OR (spent_at<=? AND (session_id<>? OR suggestion_id<>'')))`).run(...ids, readAt ?? null, readAt ?? null, sessionId);
+    }
+  }
+
+  /** What such a price booked while a session was at rest. Nothing is unclear once its history is read. */
+  private holdUnnamedCostInTransaction(sessionId: string, costMicrousd: number, now: number): void {
+    // A day's budget knows only the day's part.
+    this.stmt(`INSERT INTO usage_suggestion_holds (scope, session_id, suggestion_id, spent_at, cost_microusd)
+      SELECT scope.value, u.session_id, '', ?1, ?2 FROM usage_session_unread u, json_each('["session","day","campaign"]') scope WHERE u.session_id=?3
+      ON CONFLICT(scope, session_id, suggestion_id) DO UPDATE SET spent_at=excluded.spent_at,
+        cost_microusd=excluded.cost_microusd + CASE WHEN scope='day' AND spent_at/86400000<excluded.spent_at/86400000 THEN 0 ELSE cost_microusd END`)
+      .run(now, costMicrousd, sessionId);
+  }
+
+  /** Whether part of a session's cost is held until its history says what it was (#5539). */
+  unreadCostHeld(sessionId: string): boolean {
+    return Boolean(this.stmt("SELECT 1 FROM usage_suggestion_holds WHERE scope IN ('session','day','campaign') AND session_id=? AND suggestion_id=''").get(sessionId));
+  }
+
+  /** The part of a session's cost, and of a user's cost today, that never raises a card by itself (#5539). */
+  heldSuggestionCostUsd(sessionId: string): number {
+    return Number((this.stmt(`SELECT ${HELD_SUGGESTION_COST} AS held FROM usage_suggestion_holds h WHERE h.scope='session' AND h.session_id=?`)
+      .get(sessionId) as { held: number }).held);
+  }
+
+  heldSuggestionCostTodayUsd(organizationId: string, userId: string, now: number): number {
+    return Number((this.stmt(`SELECT ${HELD_SUGGESTION_COST} AS held FROM usage_suggestion_holds h WHERE h.scope='day' AND h.spent_at>=?
+      AND h.session_id IN (${DAILY_BUDGET_SESSION_IDS_SQL})`).get(Math.floor(now / 86_400_000) * 86_400_000, ...dailyBudgetSessionIdParams(organizationId, userId)) as { held: number }).held);
   }
 
   /** The runner's log is ahead of the history read so far (#5539). Called before a snapshot is booked. */
@@ -18235,6 +18294,7 @@ export class ControlPlaneDb {
     }
     this.stmt("UPDATE usage_session_suggestions SET cost_pending=0 WHERE session_id=? AND cost_pending=1").run(sessionId);
     this.stmt("DELETE FROM usage_session_unread WHERE session_id=?").run(sessionId);
+    this.stmt("DELETE FROM usage_suggestion_holds WHERE scope IN ('session','day','campaign') AND session_id=? AND suggestion_id=''").run(sessionId);
   }
 
   /** Suggestions laid end to end from the earliest: this booking paid for the stretch between the two amounts.
@@ -18320,7 +18380,7 @@ export class ControlPlaneDb {
       this.stmt(`INSERT INTO usage_session_unread (session_id, active_at, event_epoch, after_seq, turns_usd) VALUES (?, ?, -1, 0, 0)
         ON CONFLICT(session_id) DO UPDATE SET event_epoch=-1`).run(sessionId, updatedAt);
       for (const { id, ts, payload } of events) {
-        this.countSuggestionsInTransaction(sessionId, JSON.parse(payload) as TokenUsagePayload, ts, updatedAt, true);
+        this.countSuggestionsInTransaction(sessionId, JSON.parse(payload) as TokenUsagePayload, ts, updatedAt, true, true);
         this.stmt("DELETE FROM usage_uncounted_suggestion_events WHERE event_id=?").run(id);
       }
     }
@@ -18824,6 +18884,9 @@ export class ControlPlaneDb {
     }
     if (costUnnamed && flatCostMicrousd > 0 && dimensions) {
       this.noteUnnamedBookingInTransaction(sessionId, flatCostMicrousd, nextCovered, now, dimensions);
+      // What a running turn adds is real usage. Claude Code's own suggestions are in no price.
+      if (snapshot.status === "running") this.releaseSuggestionHolds(sessionId);
+      else if (dimensions.driver !== "claude-code") this.holdUnnamedCostInTransaction(sessionId, flatCostMicrousd, now);
     }
     this.stmt(
       `UPDATE usage_session_state SET runner_history_epoch=?, covered_through_seq=?, updated_at=?

@@ -1159,7 +1159,7 @@ function asOlder(db: ControlPlaneDb): ControlPlaneDb {
   });
 }
 /** A database from before suggestions has none of the tables, and no trigger. */
-const BEFORE_SUGGESTIONS = `DROP TRIGGER usage_uncounted_suggestion_event; DROP TABLE usage_uncounted_suggestion_events; DROP TABLE usage_session_unread_bookings;
+const BEFORE_SUGGESTIONS = `DROP TRIGGER usage_uncounted_suggestion_event; DROP TABLE usage_uncounted_suggestion_events; DROP TABLE usage_suggestion_holds; DROP TABLE usage_session_unread_bookings;
   DROP TABLE usage_session_unread; DROP TABLE usage_session_suggestions; DELETE FROM control_plane_metadata WHERE key='prompt_suggestion_scan_before'`;
 const recover = (db: ControlPlaneDb, limit = 2_000) => { let steps = 0; for (; db.recoverPromptSuggestions(limit).pending; steps++) assert.ok(steps < 1_000); return steps; };
 
@@ -1338,6 +1338,160 @@ test("while older suggestions are recovered no offer is answered; past a budget 
     assert.ok(h.db.getSession("s")!.pendingApproval, "the next real usage is gated");
     stop();
   } finally { h.db.close(); }
+});
+
+/** A session, or a campaign's worker, at rest at half of one budget, and what is spent on it from there. */
+function atHalf(budget: "session" | "checkpoint" | "daily" | "campaign" | "allocation") {
+  const ofCampaign = budget === "campaign" || budget === "allocation";
+  const h = ofCampaign ? { ...campaign({ authority: { costUsd: 90 } }), tokens: undefined } as unknown as ReturnType<typeof harness> : harness();
+  const id = ofCampaign ? "worker" : "s", limit = ofCampaign ? 90 : 1;
+  const config: SessionConfig = { model: "rated", ...(budget === "session" ? { costBudgetUsd: 1 } : budget === "checkpoint" ? { costCheckpointsUsd: [1] } : {}) };
+  if (ofCampaign) {
+    (h as unknown as ReturnType<typeof campaign>).make(id, "root", { costBudgetUsd: 30, maxToolCalls: 100 });
+    h.db.raw().prepare("UPDATE sessions SET driver='codex-app-server', model='rated', cost_budget_usd=NULL WHERE id<>?").run("");
+    // A campaign at its end with room in the worker's own part, and the other way round.
+    h.db.raw().prepare("UPDATE campaign_budget_members SET cost_limit=? WHERE session_id=?").run(budget === "campaign" ? 1_000 : 90, id);
+    if (budget === "allocation") h.db.raw().prepare("UPDATE campaign_budgets SET authority=json_set(authority, '$.costUsd', 1000)").run();
+    const rate = { inputCostPerToken: 0.001, outputCostPerToken: 0.001, cacheReadCostPerToken: 0.001, cacheCreationCostPerToken: 0.001 };
+    h.db.setUsageRateTable(new Map([["rated", rate]]));
+    for (const one of ["root", id]) h.db.updateSessionStatus(one, "idle", NOW);
+  } else {
+    h.create(id, config);
+    if (budget === "daily") h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+  }
+  h.hub.requestFromRunner = (() => new Promise(() => {})) as never;
+  const base: SessionSnapshot = { ...SNAPSHOT, id, ...(ofCampaign ? { workspaceId: "w", agentId: "claude" } : {}), status: "idle", config, updatedAt: NOW };
+  h.db.updateSessionFromSnapshot(id, base, NOW);
+  const turn = (share: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens: limit * 1_000 * share, outputTokens: 0 });
+  const page = (seq: number, payload: SessionEventPayload) => assert.equal(h.db.appendHydratedPage(id,
+    { afterSeq: seq - 1, historyEpoch: 20, eventEpoch: h.db.getSession(id)!.eventEpoch ?? 0 }, [{ seq, ts: NOW, payload }]).applied, true);
+  page(1, turn(0.5));
+  /** The runner's snapshot once it has priced this share of the limit. */
+  const priced = (seq: number, share: number): SessionSnapshot => ({ ...base, seq, tokensIn: limit * 1_000 * share, costUsd: limit * share, acknowledgedCostUsd: limit * share });
+  const state = () => { const session = h.db.getSession(id)!; return [session.status, session.pendingApproval?.kind ?? null]; };
+  const card = { session: "cost_budget", checkpoint: "cost_checkpoint", daily: "daily_budget" }[budget as string];
+  return { h, id, limit, turn, page, priced, state, lone: suggestion({ id: "x", model: "rated", inputTokens: limit * 600, outputTokens: 0, at: NOW }),
+    resting: ["idle", null], reached: card ? ["input_required", card] : ["stopped", null] };
+}
+
+test("suggestions alone never raise a card on a session at rest or stop it, whatever looks at its budgets again; the next real usage does", () => {
+  for (const budget of ["session", "checkpoint", "daily", "campaign", "allocation"] as const) for (const arrival of ["reported when the session ended", "stored by an older version", "a real turn"] as const) {
+    const { h, id, limit, turn, page, priced, state, lone, resting, reached } = atHalf(budget);
+    const label = `${budget}, ${arrival}`;
+    try {
+      if (arrival === "stored by an older version") {
+        asOlder(h.db);
+        page(2, lone);
+        for (const name of ["recordUsageEventInTransaction", "noteUnreadHistoryInTransaction", "noteUnnamedBookingInTransaction"]) delete (h.db as unknown as Record<string, unknown>)[name];
+        recover(h.db);
+      } else page(2, arrival === "a real turn" ? turn(0.6) : lone);
+      const snapshot = priced(2, arrival === "a real turn" ? 1.1 : 0.5);
+      for (const [again, look] of [["an idle status", () => h.svc.onSessionStatus(id, "idle")], ["a snapshot", () => h.svc.applySessionRuntimeUpdate("r", snapshot)],
+        ["a reconnect", () => h.svc.hydrateRunnerSessions("r", [snapshot])]] as const) {
+        look();
+        assert.deepEqual([near9(h.db.getSession(id)!.costUsd), ...state()], [near9(limit * 1.1), ...(arrival === "a real turn" ? reached : resting)], `${label}, ${again}`);
+      }
+      if (arrival === "a real turn") continue;
+      h.sent.length = 0;
+      h.svc.onPromptSuggestionReady("r", id, "t", false);
+      assert.deepEqual(h.sent.filter((frame) => frame.type === "request_prompt_suggestion"), [], `${label}: and no other is asked for`);
+      h.db.updateSessionStatus(id, "running", NOW);
+      h.svc.onSessionEvent(id, turn(0.001), 3, NOW, "r");
+      assert.deepEqual(state(), reached, `${label}: the next real usage meets the whole total`);
+      if (reached[0] === "stopped") continue;
+      // What it raised is found again after the runner was away.
+      h.db.setPendingApproval(id, null);
+      h.db.updateSessionStatus(id, "idle", NOW);
+      h.svc.hydrateRunnerSessions("r", [priced(3, 0.501)]);
+      assert.deepEqual(state(), reached, `${label}: and so does every later look`);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a price that may hold unread suggestions raises no card on a session at rest until its history says so; a running turn's does", async () => {
+  for (const budget of ["session", "checkpoint", "daily", "campaign", "allocation"] as const) {
+    for (const [label, status, driver, unread, before, after] of [
+      ["a suggestion", "idle", "codex-app-server", "suggestion", false, false],
+      ["a turn", "idle", "codex-app-server", "turn", false, true],
+      ["a turn, then a suggestion", "idle", "codex-app-server", "both", false, false],
+      ["a running turn", "running", "codex-app-server", "turn", true, true],
+      ["a provider whose suggestions are in no price", "idle", "claude-code", "turn", true, true]] as const) {
+      const { h, id, limit, turn, priced, state, lone, reached } = atHalf(budget);
+      try {
+        h.db.raw().prepare("UPDATE sessions SET driver=? WHERE id=?").run(driver, id);
+        h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+        const snapshot = { ...priced(3, 1.1), status };
+        h.svc.applySessionRuntimeUpdate("r", snapshot);
+        assert.equal(near9(h.db.getSession(id)!.costUsd), near9(limit * 1.1), `${budget}, ${label}: it counts`);
+        assert.deepEqual(state(), before ? reached : [status, null], `${budget}, ${label}: before its history is read`);
+        if (before) continue;
+        h.svc.hydrateRunnerSessions("r", [snapshot]);
+        assert.deepEqual(state(), ["idle", null], `${budget}, ${label}: nor when the runner reconnects`);
+        // The usage is read first; the end of the history, which has none, only by a later read.
+        // Its runner's clock is ahead: a turn read now is still no usage that came after the price.
+        const events: SessionEventPayload[] = unread === "both" ? [turn(0.1), suggestion({ id: "x", model: "rated", inputTokens: limit * 500, outputTokens: 0, at: NOW })]
+          : [unread === "turn" ? turn(0.6) : lone, { kind: "agent_message", text: "x" }];
+        let fails = true;
+        h.hub.requestFromRunner = (async (_runner: string, requestId: string, { afterSeq }: { afterSeq: number }) => {
+          const ok = afterSeq === 1 || !fails;
+          return { type: "session_history_page_result", requestId, sessionId: id, ok, ...(ok ? { events: [{ seq: afterSeq + 1, ts: NOW + HOUR, payload: events[afterSeq - 1] }],
+            page: { logEpoch: 20, throughSeq: 3, nextAfterSeq: afterSeq + 1, hasMore: afterSeq < 2 } } : { error: "unavailable" }) };
+        }) as never;
+        await h.svc.hydrateHistory(id);
+        assert.deepEqual([h.db.getHydratedSeq(id), ...state()], [2, "idle", null], `${budget}, ${label}: with its end unread`);
+        fails = false;
+        await h.svc.hydrateHistory(id);
+        assert.equal(near9(h.db.getSession(id)!.costUsd), near9(limit * 1.1));
+        assert.deepEqual(state(), after ? reached : ["idle", null], `${budget}, ${label}: once it is read`);
+      } finally { h.db.close(); }
+    }
+  }
+});
+
+test("a suggestion held from a daily budget meets the person's next real usage in any session, and nobody else's", () => {
+  for (const [label, act, expected] of [
+    ["another session's turn", (h) => h.svc.onSessionEvent("t", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 }), true],
+    ["another session's later turn, read only now", (h) => assert.equal(h.db.appendHydratedPage("t", { afterSeq: 0, historyEpoch: 20, eventEpoch: h.db.getSession("t")!.eventEpoch ?? 0 },
+      [{ seq: 1, ts: NOW + HOUR, payload: { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 } }]).applied, true), true],
+    ["another session's turn, after one on a machine whose clock is ahead", (h) => {
+      h.db.raw().prepare("UPDATE usage_suggestion_holds SET spent_at=?").run(NOW + HOUR);
+      h.svc.onSessionEvent("t", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 });
+    }, true],
+    ["an older turn, read only now", (h) => reader(h, "t", [{ kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 }])(0, 1), false],
+    ["another person's turn", (h) => h.svc.onSessionEvent("other", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 }), false],
+    ["a turn this budget refuses", (h) => assert.equal(h.svc.prompt("s", "go").ok, false), true],
+  ] as Array<[string, (h: ReturnType<typeof harness>) => void, boolean]>) {
+    const h = harness();
+    try {
+      h.create("s", { model: "rated" }); h.create("t", { model: "rated" });
+      h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", status: "idle", config: { model: "rated" } }, NOW);
+      h.create("other", { model: "rated" }, { scope: { organizationId: h.local.organizationId, owner: { kind: "organization", organizationId: h.local.organizationId } } });
+      h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+      h.svc.onSessionEvent("s", suggestion({ model: "rated", inputTokens: 1_100, outputTokens: 0, at: NOW }));
+      h.svc.onSessionStatus("s", "idle");
+      assert.equal(h.db.getSession("s")!.pendingApproval, null);
+      act(h);
+      for (const id of ["s", "t"]) h.svc.onSessionStatus(id, "idle");
+      assert.deepEqual(["s", "t", "other"].map((id) => h.db.getSession(id)!.pendingApproval?.kind ?? null),
+        [expected ? "daily_budget" : null, expected ? "daily_budget" : null, null], label);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a suggestion held from a campaign's allowance meets the next real usage of any member, and refuses new work at once", () => {
+  for (const [label, by, expected] of [["the Orchestrator's turn", "root", "stopped"], ["nothing", null, "idle"]] as const) {
+    const { h, id, page, turn, lone } = atHalf("campaign");
+    try {
+      page(2, lone);
+      h.svc.onSessionStatus(id, "idle");
+      assert.equal(h.db.campaignBudgets.view("root")!.state, "active", "reading it ends nothing");
+      const refused = h.svc.prompt(id, "go");
+      assert.deepEqual([refused.ok, refused.ok ? null : refused.error], [false, "Campaign allowance reached; unfinished work remains incomplete."]);
+      if (by) h.svc.onSessionEvent(by, turn(0.001));
+      h.svc.onSessionStatus(id, "idle");
+      assert.equal(h.db.getSession(id)!.status, expected, label);
+    } finally { h.db.close(); }
+  }
 });
 
 test("a live estimate and its settlement read from history are published, like any usage", async () => {

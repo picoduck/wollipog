@@ -9110,7 +9110,8 @@ export class SessionsService {
     return session?.runnerId === runnerId && session.status === "idle" && !session.archived && !session.pendingApproval &&
       runnerSupportsProtocol(this.db.getRunner(runnerId)?.protocolVersion, "promptSuggestionRequests") &&
       this.db.sessionPromptSuggestions(sessionId) && !this.db.campaignPaused(sessionId) &&
-      this.db.campaignBudgets.admissionError(sessionId) === null && !this.pendingPolicyAsk(session);
+      this.db.campaignBudgets.admissionError(sessionId) === null &&
+      !this.pendingPolicyAsk(session, false, { ...session, dailyBudget: this.dailyBudgetFor(sessionId) }, true);
   }
 
   private sendStopCommand(runnerId: string, sessionId: string): boolean {
@@ -13091,7 +13092,7 @@ export class SessionsService {
       this.db.campaignBudgets.stop(rootId, "accounting_unavailable", "Unpriced campaign usage detected; protected admission stopped without a continue prompt.");
       view = this.db.campaignBudgets.view(rootId)!;
     }
-    const error = this.db.campaignBudgets.admissionError(sessionId);
+    const error = this.db.campaignBudgets.admissionError(sessionId, true);
     if (!error) return false;
     const ids = view.state === "active" ? [sessionId] : this.db.campaignBudgets.members(rootId);
     for (const id of ids) {
@@ -23249,7 +23250,7 @@ export class SessionsService {
           } else {
             if (!session.costBudgetUsd || !step) return fail("cost guardrail has no re-arm window", 409);
             // A running Claude turn's live estimate counts as spend here, as it did for the trip (#3112).
-            const spent = this.policyInput(session, []).costUsd;
+            const spent = this.policyInput(session, [], null, session.status, true).costUsd;
             const observed = Math.max(spent, pending.runnerGuardrail?.observed ?? spent);
             nextConfig.costBudgetUsd = pending.runnerGuardrail && session.costBudgetUsd > observed
               ? session.costBudgetUsd
@@ -24979,6 +24980,8 @@ export class SessionsService {
     if (!daily) return null;
     const reached = daily.spentUsd >= daily.budgetUsd;
     if (!reached && (!daily.unpriced || session.costUnpricedAcknowledged)) return null;
+    // A turn that is refused meets the whole total, suggested follow-ups included (#5539).
+    if (reached) this.db.releaseSuggestionHolds(session.id);
     this.gateOnPolicy(session.id, Date.now());
     this.hub.sessionChangedById(session.id);
     return reached
@@ -25025,9 +25028,14 @@ export class SessionsService {
       : { budgetUsd: budget, spentUsd: settled, unpriced };
   }
 
-  /** The guardrail fields the rule builder reads for a session, including the owner's allowance. */
+  /** The guardrail fields the rule builder reads for a session, including the owner's allowance. Like
+   * policyInput, without suggested follow-ups that no real usage followed: they never raise a card (#5539). */
   private guardrailFields(session: SessionView): GuardrailFields {
-    return { ...session, dailyBudget: this.dailyBudgetFor(session.id) };
+    const daily = this.dailyBudgetFor(session.id);
+    if (!daily || daily.spentUsd < daily.budgetUsd) return { ...session, dailyBudget: daily };
+    const owner = this.db.sessionPersonalUser(session.id)!;
+    const heldUsd = this.db.heldSuggestionCostTodayUsd(owner.organizationId, owner.userId, Date.now());
+    return { ...session, dailyBudget: heldUsd > 0 ? { ...daily, spentUsd: roundUsdMicros(daily.spentUsd - heldUsd) } : daily };
   }
 
   /** What to tell a runner to hold its queue for after a threshold change. A runner-enforced rule
@@ -25049,15 +25057,16 @@ export class SessionsService {
    * without a rate count as unpriced usage rather than free. While a checkpoint is accounting the
    * window, its records are already in the settled cost, so the estimate is left out until the
    * window closes. The unpriced check costs a ledger read, so it runs only when a rule can act. */
-  private policyInput(s: SessionView, rules: readonly PolicyRule[], daily?: DailyBudget | null, status = s.status): PolicyInput {
+  private policyInput(s: SessionView, rules: readonly PolicyRule[], daily?: DailyBudget | null, status = s.status, whole = false): PolicyInput {
     const live = this.db.sessionLiveGuardrail(s.id);
+    const heldUsd = whole ? 0 : this.db.heldSuggestionCostUsd(s.id);
     // The session ledger spans all days. Only its own guardrails look beyond today.
     const ownCostGuardrail = (s.costBudgetUsd ?? 0) > 0 || (s.costCheckpointsUsd ?? []).some((usd) => usd > 0);
     const unpriced = rules.some((rule) => rule.kind === "cost_unpriced") &&
       ((ownCostGuardrail && this.db.sessionUsageUnpriced(s.id)) || live.unpriced);
     return {
       status,
-      costUsd: live.costUsd > 0 ? roundUsdMicros(s.costUsd + live.costUsd) : s.costUsd,
+      costUsd: live.costUsd > 0 || heldUsd > 0 ? roundUsdMicros(s.costUsd + live.costUsd - heldUsd) : s.costUsd,
       toolCallCount: s.toolCallCount ?? 0,
       unpriced,
       dailyUnpriced: daily?.unpriced,
@@ -25110,7 +25119,7 @@ export class SessionsService {
   }
 
   /** The guardrail ask gateOnPolicy would park on right now, without parking. */
-  private pendingPolicyAsk(s: SessionView, softOnly = false, fields = this.guardrailFields(s)) {
+  private pendingPolicyAsk(s: SessionView, softOnly = false, fields = this.guardrailFields(s), whole = false) {
     const occupied = pendingRequests(s.pendingApproval);
     // Typed workflow decisions and async questions do not block the provider turn. Soft
     // guardrails must park alongside them before the runner drains another queued prompt.
@@ -25118,7 +25127,7 @@ export class SessionsService {
     const rules = rulesFromSession(fields);
     if (rules.length === 0) return null;
     // sessionView already computed the tool-call count when the guardrail is armed — don't re-query.
-    const ask = firstAsk(evaluatePolicies(this.policyInput(s, rules, fields.dailyBudget), rules));
+    const ask = firstAsk(evaluatePolicies(this.policyInput(s, rules, fields.dailyBudget, s.status, whole), rules));
     if (!ask) return null;
     // A runner-enforced threshold armed on a live session is the runner's to trip: it receives
     // the threshold with the config write, cancels at the crossing, and settles into this gate.
@@ -25655,6 +25664,7 @@ export class SessionsService {
     }
     // Suggested follow-ups a session's end left over count toward every total and gate nothing (#5539).
     const suggestionUsage = promptSuggestionUsageOnly(payload);
+    if (payload.kind === "token_usage" && !suggestionUsage) this.db.releaseSuggestionHolds(sessionId);
     if ((payload.kind === "token_usage" && !suggestionUsage) || payload.kind === "tool_call") this.enforceCampaignBudget(sessionId, now);
     const reconciledSteering = this.reconcileSteeringFromUserMessage(sessionId, payload, now);
     const commandEvidence = payload.kind === "user_message" ? payload.commandInvocation : undefined;
@@ -27198,6 +27208,7 @@ export class SessionsService {
     let eventEpoch = initial.eventEpoch;
     let trailingAsk: PendingApproval | null = null;
     let hydratedUsage = false;
+    let costHeld = false;
     const limit = 200;
     const maxSerializedBytes = 32 * 1024 * 1024;
     let requestId = "";
@@ -27296,6 +27307,7 @@ export class SessionsService {
             artifactIds: prepared.artifactIds,
           };
         });
+        costHeld ||= this.db.unreadCostHeld(sessionId);
         let applied;
         try {
           applied = this.db.appendHydratedPage(
@@ -27351,7 +27363,8 @@ export class SessionsService {
       releaseStaged();
       // A running Claude turn's live estimate may have arrived through this gap rather than the
       // live path that gates it (#3112). Committed pages are gated even when a later one fails.
-      if (hydratedUsage) {
+      // So is a cost that waited for this history to say whose it was (#5539).
+      if (hydratedUsage || costHeld && !this.db.unreadCostHeld(sessionId)) {
         const before = this.db.getSession(sessionId);
         // A park is an attention moment, as on the live path.
         if (this.gateOnPolicy(sessionId, Date.now()) && before) this.notifyTransition(before, sessionId);
@@ -27396,6 +27409,7 @@ export class SessionsService {
         this.rehydrate.add(sessionId);
         return;
       }
+      const costHeld = this.db.unreadCostHeld(sessionId);
       for (const [index, e] of events.entries()) {
         if (e.seq <= this.db.getHydratedSeq(sessionId)) continue;
         const prepared = this.externalizeEventOrOriginal(sessionId, e.payload, e.ts, staged[index]);
@@ -27433,6 +27447,7 @@ export class SessionsService {
       // (idle/stopped, whose logs can end with an ask reconcileStore already cleared) skip.
       this.settleHydratedAsk(sessionId, trailingAsk);
       this.db.finishCampaignReportHistoryHydration(sessionId);
+      if (costHeld && !this.db.unreadCostHeld(sessionId)) this.gateOnPolicy(sessionId, Date.now());
     } catch {
       this.log.warn(JSON.stringify({ event: "history_hydration_failed", entryPoint: "legacy_history",
         sessionId, runnerId: session.runnerId, requestId, afterSeq, reason: "runner_request_or_apply_failed" }));
