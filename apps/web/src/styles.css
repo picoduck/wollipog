@@ -8873,6 +8873,22 @@ textarea.composer-answer-input {
   .model-chip .cbar-context { display: none; }
   .composer-box:not([data-suggestion-wide]) .composer-bar:has(.plan-toggle) .model-chip :is(.agent-icon, .cbar-effort, .cbar-caret) { display: none; }
 }
+@media (max-width: 389px) {
+  /* Borrow 8px of the card's side inset for the bar: its 44px hit areas still fit inside.
+     The extra name room also accommodates wider system fonts, without changing the input. */
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .composer-bar {
+    margin-left: calc(-1 * var(--space-2));
+    margin-right: calc(-1 * var(--space-2));
+  }
+}
+@media (max-width: 359px) {
+  /* Keep four model characters and an ellipsis at 320px, retaining effort when Plan is absent.
+     With Plan, its text alone identifies the toggle; reduce the chip's padding for the name.
+     The idle capsule and full-width suggestion recipe keep their own layout. */
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .model-chip :is(.agent-icon, .cbar-caret) { display: none; }
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .plan-toggle > svg { display: none; }
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .composer-bar:has(.plan-toggle) .model-chip { padding-inline: var(--space-1); }
+}
 /* A permission menu row whose mode skips approvals carries the shield's risk warning: amber on the
    icon only, never the row's words, fill or edge (§21 item 5). The glyph inherits it, so forced
    colors turns it the row's system colour with the words. */

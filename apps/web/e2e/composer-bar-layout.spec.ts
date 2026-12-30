@@ -107,6 +107,59 @@ test.describe("with a touch pointer", () => {
   // Touch sizing follows the pointer, not the viewport (#1799): the 44px sheet targets are a touch-screen size.
   test.use({ hasTouch: true });
 
+  for (const font of ["default", "DejaVu Sans"] as const) {
+    for (const width of [320, 360]) {
+      for (const kind of ["claude", "codex"] as const) {
+        for (const suggestion of [false, true]) {
+          for (const plan of [false, true]) {
+            test(`${width}px ${kind}, suggestion ${suggestion}, Plan ${plan}, ${font}: recognizable model name`, async ({ page }) => {
+              await openFixture(page, width, kind, `${suggestion ? `&suggestion=${"Review the layout and keep every control inside the composer. ".repeat(4).slice(0, 240)}` : ""}${plan ? "&plan=1" : ""}`);
+              if (font !== "default") await page.addStyleTag({ content: `:root { --font-ui: "${font}", sans-serif; }` });
+              await expandComposer(page);
+              const chip = page.getByRole("button", { name: /^Model Settings:/ });
+              await expect(chip).toHaveAccessibleName(kind === "claude"
+                ? "Model Settings: Claude Opus 5.1 Extended Context Preview, 1M, High"
+                : "Model Settings: GPT-6-Astra Extended Context Preview, 1M, High");
+              const name = await chip.locator(".cbar-model").evaluate((element) => {
+                const style = getComputedStyle(element);
+                const canvas = document.createElement("canvas");
+                const context = canvas.getContext("2d")!;
+                context.font = style.font;
+                return {
+                  width: element.getBoundingClientRect().width,
+                  minimum: context.measureText(`${element.textContent!.slice(0, 4)}…`).width,
+                  shortened: element.scrollWidth > element.clientWidth,
+                  overflow: style.textOverflow,
+                };
+              });
+              expect(name.width, JSON.stringify(name)).toBeGreaterThanOrEqual(name.minimum);
+              expect(name.shortened).toBe(true);
+              expect(name.overflow).toBe("ellipsis");
+              if (!plan) await expect(chip.locator(".cbar-effort")).toBeVisible();
+              const controls = await readBarControls(page);
+              expect(new Set(controls.map((control) => Math.round(control.top + control.height / 2))).size).toBe(1);
+              const box = (await page.locator(".composer-box").boundingBox())!;
+              for (const control of controls) {
+                expect(control.height).toBeCloseTo(36, 0);
+                expect(control.hitArea).toEqual({ above: true, below: true, left: true, right: true });
+                expect(control.left).toBeGreaterThanOrEqual(box.x);
+                expect(control.right).toBeLessThanOrEqual(box.x + box.width);
+              }
+              const sorted = [...controls].sort((a, b) => a.left - b.left);
+              for (let i = 1; i < sorted.length; i += 1) expect(sorted[i]!.left - sorted[i - 1]!.right).toBeGreaterThanOrEqual(8);
+              expect(await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth)).toBe(0);
+              await chip.click();
+              const settings = page.getByRole("dialog", { name: "Model Settings" });
+              await expect(settings.getByRole("radiogroup", { name: "Context Window" })).toBeVisible();
+              await expect(settings.getByRole("button", { name: /^Reasoning Effort:/ })).toBeVisible();
+            });
+          }
+        }
+      }
+    }
+
+  }
+
   test("393px Orchestrator Model Settings is a focus-safe bottom sheet with every setting", async ({ page }) => {
     await openFixture(page, 393, "orchestrator");
     await expandComposer(page);
