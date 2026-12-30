@@ -1286,7 +1286,7 @@ test("a database from before suggestions is looked through once, in bounded step
 
 test("entries that are no records are ignored however they are read, and a session that can't be recovered holds up no other", () => onDisk((open, create) => {
   const mixed = { kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0,
-    promptSuggestions: [null, 7, "x", used({ id: "a", inputTokens: 100, outputTokens: 0, at: NOW })] } as unknown as SessionEventPayload;
+    promptSuggestions: [null, 7, "x", { id: { toString: null } }, used({ id: "a", inputTokens: 100, outputTokens: 0, at: NOW })] } as unknown as SessionEventPayload;
   let db = open();
   for (const id of ["bad", "live", "older"]) create(db, id);
   reader({ db }, "live", [mixed])(0, 1);
@@ -1301,9 +1301,14 @@ test("entries that are no records are ignored however they are read, and a sessi
   assert.deepEqual([first.pending, first.sessionId, first.error instanceof TypeError], [true, "bad", true]);
   recover(db);
   assert.deepEqual([near9(db.getSession("older")!.costUsd), near9(db.getSession("bad")!.costUsd), db.promptSuggestionRecoveryPending()], [0.6, 0.5, false]);
+  const local = db.localIdentityContext();
+  assert.deepEqual([db.suggestionBudgetUnread("bad"), db.suggestionBudgetUnread("older")], [["bad"], []], "what it spent is not known");
+  db.setUsageDailyBudget(local.organizationId, 5, NOW);
+  assert.deepEqual(db.suggestionBudgetUnread("older"), ["bad"], "nor what is left of a budget it counts toward");
   db.raw().prepare("UPDATE session_events SET payload=? WHERE session_id='bad'").run(payload.payload);
   db = open();
   recover(db);
+  assert.deepEqual(db.suggestionBudgetUnread("older"), []);
   assert.equal(near9(db.getSession("bad")!.costUsd), 0.6, "the next start tries again");
 }));
 

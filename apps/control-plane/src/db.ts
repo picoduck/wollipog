@@ -5158,10 +5158,10 @@ type UsageDimensions = {
 type TokenUsagePayload = Extract<SessionEventPayload, { kind: "token_usage" }>;
 
 const sum = <T>(items: readonly T[], amount: (item: T) => number): number => items.reduce((total, item) => total + amount(item), 0);
-const suggestionId = (id: unknown): string => String(id).slice(0, 128);
+const suggestionId = (id: string): string => id.slice(0, 128);
 /** A runner's entries that are no records are none, wherever a stored event is read. */
 const promptSuggestionsOf = ({ promptSuggestions }: TokenUsagePayload) =>
-  Array.isArray(promptSuggestions) ? promptSuggestions.filter((one) => typeof one === "object" && one !== null) : [];
+  Array.isArray(promptSuggestions) ? promptSuggestions.filter((one) => typeof (one as { id?: unknown } | null)?.id === "string") : [];
 
 const costDelta = (costMicrousd: number): UsageLedgerDelta => ({
   inputTokens: 0, outputTokens: 0, costMicrousd, uncachedInputTokens: 0, cachedInputTokens: 0, cacheCreationTokens: 0,
@@ -18359,16 +18359,17 @@ export class ControlPlaneDb {
 
   /** The sessions whose unread history may hold suggestions that count toward a budget over this one (#5539):
    * its own, those of a campaign with a cost ceiling, and those its owner used today under a daily budget.
-   * Claude Code's own suggestions are never in a history. */
+   * Claude Code's own suggestions are never in a history. A session whose stored suggestions could not be counted
+   * is as good as unread: what it spent is not known. */
   suggestionBudgetUnread(sessionId: string, now = Date.now()): string[] {
     const owner = this.sessionPersonalUser(sessionId);
     const daily = owner && (this.getUsageDailyBudget(owner.organizationId).perUserUsd ?? 0) > 0 ? owner : null;
-    return (this.stmt(`SELECT s.id FROM sessions s WHERE s.hydrated_seq < s.runner_history_tail_seq AND (s.id=?
+    return (this.stmt(`SELECT s.id FROM sessions s WHERE (s.hydrated_seq < s.runner_history_tail_seq OR s.id IN (SELECT value FROM json_each(?))) AND (s.id=?
       OR (s.driver<>'claude-code' AND (s.id IN (SELECT session_id FROM campaign_budget_members WHERE root_id=?)
         OR (COALESCE((SELECT active_at FROM usage_session_unread WHERE session_id=s.id), s.updated_at)>=?
           AND EXISTS (SELECT 1 FROM session_ownership o LEFT JOIN session_launchers l ON l.session_id=o.session_id
             WHERE o.session_id=s.id AND o.organization_id=? AND CASE o.owner_kind WHEN 'user' THEN o.owner_id ELSE l.user_id END=?)))))`)
-      .all(sessionId, this.campaignBudgets.costCeilingRoot(sessionId), Math.floor(now / 86_400_000) * 86_400_000,
+      .all(JSON.stringify([...this.promptSuggestionRecoveryFailed]), sessionId, this.campaignBudgets.costCeilingRoot(sessionId), Math.floor(now / 86_400_000) * 86_400_000,
         daily?.organizationId ?? null, daily?.userId ?? null) as Array<{ id: string }>).map(({ id }) => id);
   }
 
