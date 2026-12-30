@@ -379,6 +379,9 @@ export interface State {
   sessionSummarySnapshots: boolean;
   /** Monotonic reconnect generation used to revalidate REST-only routed resources. */
   snapshotRevision: number;
+  /** A connection has failed or been lost, the first attempt included, so a snapshot after it is a
+   * recovery even when it is the first one. */
+  connectionHasFailed?: boolean;
   /** Advanced each time the control plane reports a member directory change that left this
    * viewer's access alone (#2606), so the viewer's identity reloads without a reconnect. */
   identityDirectoryRevision: number;
@@ -967,6 +970,7 @@ function reducer(state: State, action: Action): State {
       let next: State = {
         ...state,
         conn: action.conn,
+        connectionHasFailed: state.connectionHasFailed || action.conn === "offline" || action.conn === "unauthorized",
         ...(action.credential === undefined ? {} : {
           socketCredential: action.credential,
           ...(state.socketCredential === undefined || state.socketCredential === action.credential

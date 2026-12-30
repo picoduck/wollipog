@@ -35,13 +35,16 @@ export function ApprovalsPanel({ policyId }: { policyId?: string }) {
   const [attempt, setAttempt] = useState(0);
   const [showSkeleton, setShowSkeleton] = useState(false);
 
-  /** Only the newest read counts. */
+  /** Only the newest read counts, with what was saved since it started: it may not include that. */
   const generation = useRef(0);
+  const savedSinceRead = useRef<GovernancePolicy[]>([]);
   const read = useCallback(async () => {
     const mine = ++generation.current;
+    savedSinceRead.current = [];
     try {
       const [{ policies }, identity] = await Promise.all([api.governancePolicies(), api.getIdentity()]);
-      if (mine === generation.current) setLoad({ status: "ready", policies, owner: identity.context });
+      if (mine !== generation.current) return;
+      setLoad({ status: "ready", policies: savedSinceRead.current.reduce(withSaved, policies), owner: identity.context });
     } catch (error) {
       // A list already on screen stays when reading it again fails.
       if (mine === generation.current) {
@@ -65,13 +68,9 @@ export function ApprovalsPanel({ policyId }: { policyId?: string }) {
   }, [read, attempt]);
 
   const onSaved = useCallback((saved: GovernancePolicy) => {
-    setLoad((current) => current.status !== "ready" ? current : {
-      ...current,
-      policies: [...current.policies.filter((policy) => policy.policyId !== saved.policyId), saved],
-    });
-    // Replaces a read that started before the save, which would undo it on screen.
-    void read();
-  }, [read]);
+    savedSinceRead.current.push(saved);
+    setLoad((current) => current.status !== "ready" ? current : { ...current, policies: withSaved(current.policies, saved) });
+  }, []);
 
   useScrollToPolicy(policyId, load.status === "ready");
 
@@ -98,6 +97,10 @@ export function ApprovalsPanel({ policyId }: { policyId?: string }) {
       )}
     </>
   );
+}
+
+function withSaved(policies: GovernancePolicy[], saved: GovernancePolicy): GovernancePolicy[] {
+  return [...policies.filter((policy) => policy.policyId !== saved.policyId), saved];
 }
 
 const ANSWER_QUESTIONS_IN = [

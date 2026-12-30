@@ -337,12 +337,37 @@ test("a reconnect reads the policies again and keeps the ones on screen when tha
   await unmount();
 });
 
+test("a save while a reconnect's read is on its way keeps both (#5563)", async () => {
+  const policies = [...TOOL_POLICIES, CUSTOM];
+  const api = stub(policies);
+  const { container, unmount, settle, snapshot, replaceConnection } = await mountConnected(api.client);
+  await snapshot();
+  const routine = group(container, "Routine Questions");
+  const before = switchNamed(routine, "Release Notes").getAttribute("aria-checked");
+
+  let answer!: (result: { policies: GovernancePolicy[] }) => void;
+  api.client.governancePolicies = () => new Promise((resolve) => { answer = resolve; });
+  await replaceConnection();
+  await snapshot();
+  await act(async () => switchNamed(routine, "Release Notes").click());
+  await settle();
+  assert.equal(api.writes.length, 1);
+  // The server answered the read before it took the save.
+  await act(async () => answer({
+    policies: [...policies, policy({ policyId: "added", name: "Added Elsewhere", scope: { toolName: "Bash" } })],
+  }));
+  await settle();
+  assert.match(container.textContent ?? "", /Added Elsewhere/);
+  assert.notEqual(switchNamed(routine, "Release Notes").getAttribute("aria-checked"), before);
+  await unmount();
+});
+
 test("opened while a retry is still opening, it reads again once that is back; on a first connection it does not (#5563)", async () => {
-  // The connection was lost after the whole inventory, or after only its first page.
-  for (const sessionsComplete of [true, false]) {
+  // The connection was lost after the whole inventory, after only its first page, or before any.
+  for (const sessionsComplete of [true, false, undefined]) {
     const api = stub(TOOL_POLICIES);
     const view = await mountConnected(api.client, false);
-    await view.push({ type: "snapshot", runners: [], sessions: [], sessionsComplete });
+    if (sessionsComplete !== undefined) await view.push({ type: "snapshot", runners: [], sessions: [], sessionsComplete });
     await view.lose();
     await view.replaceConnection();
     api.failLoads = 1;
@@ -355,12 +380,19 @@ test("opened while a retry is still opening, it reads again once that is back; o
     await view.unmount();
   }
 
-  const first = stub(TOOL_POLICIES);
-  const opening = await mountConnected(first.client);
-  await opening.settle();
-  await opening.snapshot();
-  assert.equal(first.loads, 1);
-  await opening.unmount();
+  // Open from the start: a first connection that opens is no reconnect; one that fails first is.
+  for (const fails of [false, true]) {
+    const first = stub(TOOL_POLICIES);
+    const opening = await mountConnected(first.client);
+    await opening.settle();
+    if (fails) {
+      await opening.lose();
+      await opening.replaceConnection();
+    }
+    await opening.snapshot();
+    assert.equal(first.loads, fails ? 2 : 1);
+    await opening.unmount();
+  }
 });
 
 test("a linked policy id brings its row into view and focus", async () => {

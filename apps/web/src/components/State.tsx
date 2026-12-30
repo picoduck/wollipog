@@ -37,17 +37,18 @@ export function useSnapshotEverLoaded(): boolean {
 
 /** Runs `read` when the connection is back, for what a page reads over HTTP: it may have missed
  * changes. Pull to refresh relies on it too, since it replaces the connection (§15.4). Every
- * connection starts with a snapshot; the first one of all is no reconnect. */
+ * connection starts with a snapshot; the first one, when nothing failed before it, is no reconnect. */
 export function useOnReconnect(read: () => void): void {
   const revision = useOptionalStoreSelector((state) => state.snapshotRevision) ?? 0;
+  const failed = useOptionalStoreSelector((state) => state.connectionHasFailed);
   const latest = useRef(read);
   useLayoutEffect(() => { latest.current = read; });
   const seen = useRef(revision);
   useEffect(() => {
-    const reconnected = seen.current > 0 && revision !== seen.current;
+    const reconnected = revision !== seen.current && (seen.current > 0 || failed);
     seen.current = revision;
     if (reconnected) latest.current();
-  }, [revision]);
+  }, [revision, failed]);
 }
 
 export interface StateProps {
