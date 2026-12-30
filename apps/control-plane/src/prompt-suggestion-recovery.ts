@@ -26,8 +26,9 @@ export function startPromptSuggestionRecovery(
   const step = () => {
     const started = performance.now();
     try {
-      const { pending, sessionId } = db.recoverPromptSuggestions(EVENTS_PER_STEP);
-      if (sessionId) changed(sessionId);
+      const { pending, sessionId, error } = db.recoverPromptSuggestions(EVENTS_PER_STEP);
+      if (error) log.warn({ event: "prompt_suggestion_recovery", sessionId, error }, "a session's stored suggested follow-ups could not be counted; the next start tries again");
+      else if (sessionId) changed(sessionId);
       if (pending) schedule((performance.now() - started) * PACING_FACTOR);
       else log.info({ event: "prompt_suggestion_recovery" }, "suggested follow-ups stored by an older version are counted");
     } catch (error) {

@@ -1284,6 +1284,29 @@ test("a database from before suggestions is looked through once, in bounded step
   assert.equal(db.promptSuggestionRecoveryPending(), false);
 }));
 
+test("entries that are no records are ignored however they are read, and a session that can't be recovered holds up no other", () => onDisk((open, create) => {
+  const mixed = { kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0,
+    promptSuggestions: [null, 7, "x", used({ id: "a", inputTokens: 100, outputTokens: 0, at: NOW })] } as unknown as SessionEventPayload;
+  let db = open();
+  for (const id of ["bad", "live", "older"]) create(db, id);
+  reader({ db }, "live", [mixed])(0, 1);
+  assert.equal(near9(db.getSession("live")!.costUsd), 0.6);
+  asOlder(db);
+  reader({ db }, "bad", [mixed])(0, 1);
+  reader({ db }, "older", [mixed])(0, 1);
+  const payload = db.raw().prepare("SELECT payload FROM session_events WHERE session_id='bad'").get() as { payload: string };
+  db.raw().exec("UPDATE session_events SET payload='null' WHERE session_id='bad'");
+  db = open();
+  const first = db.recoverPromptSuggestions(10);
+  assert.deepEqual([first.pending, first.sessionId, first.error instanceof TypeError], [true, "bad", true]);
+  recover(db);
+  assert.deepEqual([near9(db.getSession("older")!.costUsd), near9(db.getSession("bad")!.costUsd), db.promptSuggestionRecoveryPending()], [0.6, 0.5, false]);
+  db.raw().prepare("UPDATE session_events SET payload=? WHERE session_id='bad'").run(payload.payload);
+  db = open();
+  recover(db);
+  assert.equal(near9(db.getSession("bad")!.costUsd), 0.6, "the next start tries again");
+}));
+
 test("while older suggestions are recovered no offer is answered; past a budget they raise no card and stop nothing", async () => {
   const h = harness();
   try {

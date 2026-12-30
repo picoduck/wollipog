@@ -5159,7 +5159,9 @@ type TokenUsagePayload = Extract<SessionEventPayload, { kind: "token_usage" }>;
 
 const sum = <T>(items: readonly T[], amount: (item: T) => number): number => items.reduce((total, item) => total + amount(item), 0);
 const suggestionId = (id: unknown): string => String(id).slice(0, 128);
-const promptSuggestionsOf = ({ promptSuggestions }: TokenUsagePayload) => Array.isArray(promptSuggestions) ? promptSuggestions : [];
+/** A runner's entries that are no records are none, wherever a stored event is read. */
+const promptSuggestionsOf = ({ promptSuggestions }: TokenUsagePayload) =>
+  Array.isArray(promptSuggestions) ? promptSuggestions.filter((one) => typeof one === "object" && one !== null) : [];
 
 const costDelta = (costMicrousd: number): UsageLedgerDelta => ({
   inputTokens: 0, outputTokens: 0, costMicrousd, uncachedInputTokens: 0, cachedInputTokens: 0, cacheCreationTokens: 0,
@@ -5170,7 +5172,7 @@ const costDelta = (costMicrousd: number): UsageLedgerDelta => ({
 const SUGGESTION_SCAN_KEY = "prompt_suggestion_scan_before";
 /** An older control plane reads a history to its end without settling what this one had noted. */
 const FULLY_READ_UNSETTLED_SQL = `SELECT u.session_id FROM usage_session_unread u JOIN sessions s ON s.id=u.session_id
-  WHERE s.hydrated_seq>=s.runner_history_tail_seq LIMIT 1`;
+  WHERE s.hydrated_seq>=s.runner_history_tail_seq AND s.id NOT IN (SELECT value FROM json_each(?)) LIMIT 1`;
 
 const USER_OWNED_SESSION_IDS_SQL = `
   SELECT session_id FROM session_ownership WHERE organization_id=? AND owner_kind='user' AND owner_id=?`;
@@ -6631,6 +6633,8 @@ export class ControlPlaneDb {
    * rate-table service; `null` leaves such records unpriced (tokens counted, cost a lower bound). */
   private usageRateTable: RateTable | null = null;
   private promptSuggestionRecovery = false;
+  /** Sessions whose recovery failed since the database was opened. Their events stay noted for the next time. */
+  private readonly promptSuggestionRecoveryFailed = new Set<string>();
 
   setUsageRateTable(table: RateTable | null): void {
     this.usageRateTable = table;
@@ -18276,9 +18280,11 @@ export class ControlPlaneDb {
 
   /** One short, durable step of that recovery: up to `limit` stored events of a database that this version
    * opened for the first time, looked through for suggestions, then one session's uncounted ones at a time.
-   * Counting is by id, so a step that ran before changes nothing. Returns the session whose totals may have changed. */
-  recoverPromptSuggestions(limit: number): { pending: boolean; sessionId?: string } {
-    return this.atomic(() => {
+   * Counting is by id, so a step that ran before changes nothing. Returns the session whose totals may have changed,
+   * or the one that failed and why: it is left for the next start, so it can't hold up the others. */
+  recoverPromptSuggestions(limit: number): { pending: boolean; sessionId?: string; error?: unknown } {
+    let sessionId: string | undefined;
+    try { return this.atomic(() => {
       const before = this.suggestionScanBefore();
       if (before > 1) {
         const from = Math.max(1, before - limit);
@@ -18287,12 +18293,19 @@ export class ControlPlaneDb {
         this.stmt("UPDATE control_plane_metadata SET value=? WHERE key=?").run(String(from), SUGGESTION_SCAN_KEY);
         return { pending: true };
       }
+      const failed = JSON.stringify([...this.promptSuggestionRecoveryFailed]);
       const next = (this.stmt(`SELECT e.session_id FROM usage_uncounted_suggestion_events q JOIN session_events e ON e.id=q.event_id
-        ORDER BY q.event_id LIMIT 1`).get() ?? this.stmt(FULLY_READ_UNSETTLED_SQL).get()) as { session_id: string } | undefined;
-      if (next) this.recoverSessionSuggestionsInTransaction(next.session_id);
+        WHERE e.session_id NOT IN (SELECT value FROM json_each(?)) ORDER BY q.event_id LIMIT 1`).get(failed) ??
+        this.stmt(FULLY_READ_UNSETTLED_SQL).get(failed)) as { session_id: string } | undefined;
+      sessionId = next?.session_id;
+      if (sessionId) this.recoverSessionSuggestionsInTransaction(sessionId);
       else this.promptSuggestionRecovery = false;
-      return next ? { pending: true, sessionId: next.session_id } : { pending: false };
-    });
+      return sessionId ? { pending: true, sessionId } : { pending: false };
+    }); } catch (error) {
+      if (!sessionId) throw error;
+      this.promptSuggestionRecoveryFailed.add(sessionId);
+      return { pending: true, sessionId, error };
+    }
   }
 
   private recoverSessionSuggestionsInTransaction(sessionId: string): void {
@@ -18322,7 +18335,7 @@ export class ControlPlaneDb {
   private preparePromptSuggestionRecovery(): void {
     this.stmt("INSERT OR IGNORE INTO control_plane_metadata (key, value) SELECT ?, CAST(COALESCE(MAX(id), 0) + 1 AS TEXT) FROM session_events").run(SUGGESTION_SCAN_KEY);
     this.promptSuggestionRecovery = this.suggestionScanBefore() > 1 ||
-      Boolean(this.stmt("SELECT 1 FROM usage_uncounted_suggestion_events LIMIT 1").get() ?? this.stmt(FULLY_READ_UNSETTLED_SQL).get());
+      Boolean(this.stmt("SELECT 1 FROM usage_uncounted_suggestion_events LIMIT 1").get() ?? this.stmt(FULLY_READ_UNSETTLED_SQL).get("[]"));
   }
 
   private addReadCostInTransaction(sessionId: string, model: string, costUsd: number, now: number, spentAt: number): void {
