@@ -7,10 +7,17 @@ import { CAMPAIGN_CEILING_INCREASES_LIMIT, CAMPAIGN_ROOT_REALLOCATIONS_LIMIT, CA
 type Member = { session_id: string; root_id: string; cost: number; tools: number; cost_limit: number | null; tool_limit: number | null;
   user_cost_limit: number | null; user_tool_limit: number | null; active: number };
 
-/** What suggested follow-ups held from a budget cost, for rows `h` of usage_suggestion_holds (#5539). */
-export const HELD_SUGGESTION_COST = `COALESCE(SUM(CASE h.suggestion_id WHEN '' THEN h.cost_microusd / 1e6 ELSE
-  (SELECT g.cost_picousd / 1e12 FROM usage_session_suggestions g
-    WHERE g.session_id=h.session_id AND g.suggestion_id=h.suggestion_id AND g.cost_pending=0) END), 0)`;
+/** What suggested follow-ups cost the sessions in `sessions` since the last real usage of any of them (#5539).
+ * The order of spending decides, not of hearing about it. An unread price that may include some counts as theirs
+ * while its session rests, until another session's later usage. With `ofDay`, only what was spent since a bound time. */
+export const heldSuggestionCostSql = (sessions: string, ofDay = false) => {
+  const real = (except = "") => `COALESCE((SELECT MAX(u.placed_at) FROM usage_session_real u WHERE u.session_id IN (SELECT session_id FROM scope)${except}), 0)`;
+  return `WITH scope(session_id) AS (${sessions})${ofDay ? ", day(start) AS (SELECT ?)" : ""} SELECT
+    COALESCE((SELECT SUM(g.cost_picousd) / 1e12 FROM usage_session_suggestions g WHERE ${ofDay ? "+" : ""}g.session_id IN (SELECT session_id FROM scope)
+      AND g.cost_pending=0 AND g.placed_at>${real()}${ofDay ? " AND g.spent_at>=(SELECT start FROM day)" : ""}), 0)
+    + COALESCE((SELECT SUM(b.cost_microusd) / 1e6 FROM usage_session_unread_bookings b WHERE b.session_id IN (SELECT session_id FROM scope)
+      AND b.held_at>${real(" AND u.session_id<>b.session_id")}${ofDay ? " AND b.bucket_ts>=(SELECT start FROM day)" : ""}), 0) AS held`;
+};
 const ALLOWANCE_REACHED = "Campaign allowance reached; unfinished work remains incomplete.";
 
 /** A member session's open live estimate for a running Claude turn, on the terms cost guardrails
@@ -1138,8 +1145,8 @@ export class CampaignBudgetLedger {
 
   /** A campaign's, or one member's, cost without the suggested follow-ups that no real usage followed (#5539). */
   private withoutHeld(costUsd: number, scope: "campaign" | "session", id: string): number {
-    const { held } = this.sql.prepare(`SELECT ${HELD_SUGGESTION_COST} AS held FROM usage_suggestion_holds h WHERE h.scope='${scope}' AND
-      h.session_id ${scope === "campaign" ? "IN (SELECT session_id FROM campaign_budget_members WHERE root_id=?)" : "=?"}`).get(id) as { held: number };
+    const { held } = this.sql.prepare(heldSuggestionCostSql(scope === "campaign" ? "SELECT session_id FROM campaign_budget_members WHERE root_id=?" : "SELECT ?"))
+      .get(id) as { held: number };
     return held > 0 ? roundUsdMicros(costUsd - held) : costUsd;
   }
 

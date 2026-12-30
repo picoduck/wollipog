@@ -1155,11 +1155,12 @@ test("a gap filled up to an older end keeps what is known of today until the res
 function asOlder(db: ControlPlaneDb): ControlPlaneDb {
   return Object.assign(db, {
     recordUsageEventInTransaction(this: Record<string, (...args: unknown[]) => void>, ...args: unknown[]) { this.accrueUsageEventInTransaction!(...args); },
-    noteUnreadHistoryInTransaction() {}, noteUnnamedBookingInTransaction() {},
+    noteUnreadHistoryInTransaction() {}, noteUnnamedBookingInTransaction() {}, noteRealUsageInTransaction() {},
   });
 }
+const OLDER = ["recordUsageEventInTransaction", "noteUnreadHistoryInTransaction", "noteUnnamedBookingInTransaction", "noteRealUsageInTransaction"];
 /** A database from before suggestions has none of the tables, and no trigger. */
-const BEFORE_SUGGESTIONS = `DROP TRIGGER usage_uncounted_suggestion_event; DROP TABLE usage_uncounted_suggestion_events; DROP TABLE usage_suggestion_holds; DROP TABLE usage_session_unread_bookings;
+const BEFORE_SUGGESTIONS = `DROP TRIGGER usage_uncounted_suggestion_event; DROP TABLE usage_uncounted_suggestion_events; DROP TABLE usage_session_real; DROP TABLE usage_session_unread_bookings;
   DROP TABLE usage_session_unread; DROP TABLE usage_session_suggestions; DELETE FROM control_plane_metadata WHERE key='prompt_suggestion_scan_before'`;
 const recover = (db: ControlPlaneDb, limit = 2_000) => { let steps = 0; for (; db.recoverPromptSuggestions(limit).pending; steps++) assert.ok(steps < 1_000); return steps; };
 
@@ -1320,7 +1321,7 @@ test("while older suggestions are recovered no offer is answered; past a budget 
     const older = h.db as unknown as Record<string, unknown>;
     asOlder(h.db);
     reader(h, "s", [{ kind: "token_usage", model: "rated", inputTokens: 500, outputTokens: 0, promptSuggestions: [used({ inputTokens: 600, outputTokens: 0 })] }])(0, 1);
-    for (const name of ["recordUsageEventInTransaction", "noteUnreadHistoryInTransaction", "noteUnnamedBookingInTransaction"]) delete older[name];
+    for (const name of OLDER) delete older[name];
     (older.preparePromptSuggestionRecovery as () => void).call(h.db); // what opening the database does
     const published: string[] = [], logged: string[] = [];
     let ready!: () => void;
@@ -1370,7 +1371,7 @@ function atHalf(budget: "session" | "checkpoint" | "daily" | "campaign" | "alloc
   const priced = (seq: number, share: number): SessionSnapshot => ({ ...base, seq, tokensIn: limit * 1_000 * share, costUsd: limit * share, acknowledgedCostUsd: limit * share });
   const state = () => { const session = h.db.getSession(id)!; return [session.status, session.pendingApproval?.kind ?? null]; };
   const card = { session: "cost_budget", checkpoint: "cost_checkpoint", daily: "daily_budget" }[budget as string];
-  return { h, id, limit, turn, page, priced, state, lone: suggestion({ id: "x", model: "rated", inputTokens: limit * 600, outputTokens: 0, at: NOW }),
+  return { h, id, limit, turn, page, priced, state, lone: suggestion({ id: "x", model: "rated", inputTokens: limit * 600, outputTokens: 0, at: NOW + 1 }),
     resting: ["idle", null], reached: card ? ["input_required", card] : ["stopped", null] };
 }
 
@@ -1382,7 +1383,7 @@ test("suggestions alone never raise a card on a session at rest or stop it, what
       if (arrival === "stored by an older version") {
         asOlder(h.db);
         page(2, lone);
-        for (const name of ["recordUsageEventInTransaction", "noteUnreadHistoryInTransaction", "noteUnnamedBookingInTransaction"]) delete (h.db as unknown as Record<string, unknown>)[name];
+        for (const name of OLDER) delete (h.db as unknown as Record<string, unknown>)[name];
         recover(h.db);
       } else page(2, arrival === "a real turn" ? turn(0.6) : lone);
       const snapshot = priced(2, arrival === "a real turn" ? 1.1 : 0.5);
@@ -1453,10 +1454,6 @@ test("a suggestion held from a daily budget meets the person's next real usage i
     ["another session's turn", (h) => h.svc.onSessionEvent("t", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 }), true],
     ["another session's later turn, read only now", (h) => assert.equal(h.db.appendHydratedPage("t", { afterSeq: 0, historyEpoch: 20, eventEpoch: h.db.getSession("t")!.eventEpoch ?? 0 },
       [{ seq: 1, ts: NOW + HOUR, payload: { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 } }]).applied, true), true],
-    ["another session's turn, after one on a machine whose clock is ahead", (h) => {
-      h.db.raw().prepare("UPDATE usage_suggestion_holds SET spent_at=?").run(NOW + HOUR);
-      h.svc.onSessionEvent("t", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 });
-    }, true],
     ["an older turn, read only now", (h) => reader(h, "t", [{ kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 }])(0, 1), false],
     ["another person's turn", (h) => h.svc.onSessionEvent("other", { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 }), false],
     ["a turn this budget refuses", (h) => assert.equal(h.svc.prompt("s", "go").ok, false), true],
@@ -1513,3 +1510,177 @@ test("a live estimate and its settlement read from history are published, like a
 });
 
 function near9(value: number): number { return Math.round(value * 1e9) / 1e9; }
+
+test("a missing cost goes to the suggestions it is for, whatever lies between them", () => {
+  // The last price held $1.00 of turns and the first suggestion; the newest suggestion has no rate.
+  const h = harness();
+  try {
+    h.create("s", { model: "turns" });
+    const asks = (id: string, at: number, costUsd?: number) => used({ id, at, model: "asks", inputTokens: 1, outputTokens: 0, ...(costUsd === undefined ? {} : { costUsd }) });
+    h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+    h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", config: { model: "turns" }, seq: 3, tokensIn: 10, costUsd: 1.5, acknowledgedCostUsd: 1.5 }, MIDNIGHT);
+    reader(h, "s", [{ kind: "token_usage", model: "turns", inputTokens: 10, outputTokens: 0, costUsd: 1, promptSuggestions: [asks("a", MIDNIGHT - HOUR, 0.5)] },
+      suggestion(asks("b", MIDNIGHT - 1, 0.5)), suggestion(asks("c", MIDNIGHT))])(0, 3);
+    assert.deepEqual([near9(h.db.getSession("s")!.costUsd), buckets(h.db).hours], [2, { "-1h asks": 1_000_000, "0h turns": 1_000_000 }]);
+  } finally { h.db.close(); }
+});
+
+test("a suggestion an older version stored without its cost is added whole, whatever the turns' rates did since", () => {
+  for (const later of [0.0005, 0.001, 0.002]) onDisk((open, create) => {
+    let db = open();
+    create(db, "s");
+    db = asOlder(open());
+    reader({ db }, "s", [{ kind: "token_usage", model: "rated", inputTokens: 1_000, outputTokens: 0, promptSuggestions: [used({ inputTokens: 100, outputTokens: 0, costUsd: 0.1 })] }])(0, 1);
+    assert.equal(near9(db.getSession("s")!.costUsd), 1);
+    for (let start = 0; start < 2; start++) {
+      db = open();
+      const rate = { inputCostPerToken: later, outputCostPerToken: later, cacheReadCostPerToken: later, cacheCreationCostPerToken: later };
+      db.setUsageRateTable(new Map([["rated", rate]]));
+      recover(db);
+      assert.equal(near9(db.getSession("s")!.costUsd), 1.1, `at ${later}, start ${start + 1}`);
+    }
+  });
+});
+
+test("real usage a snapshot books meets the whole total while its history can't be read", () => {
+  for (const budget of ["session", "checkpoint", "daily", "campaign", "allocation"] as const) for (const status of ["running", "idle"] as const) {
+    const { h, id, page, priced, state, lone, resting, reached } = atHalf(budget);
+    try {
+      page(2, lone);
+      h.svc.applySessionRuntimeUpdate("r", priced(2, 0.5));
+      assert.deepEqual(state(), resting, `${budget}: no new usage`);
+      h.svc.applySessionRuntimeUpdate("r", { ...priced(3, 0.51), status });
+      assert.deepEqual(state(), reached, `${budget}, ${status}`);
+    } finally { h.db.close(); }
+  }
+});
+
+test("suggestions and real usage meet in the order they were spent, whichever is heard of first", () => {
+  const turn = (inputTokens: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0 });
+  for (const [label, first, expected] of [["an older turn its runner sends late", "older", false], ["a later turn heard of first", "later", true]] as const) {
+    const h = harness();
+    try {
+      h.create("s", { model: "rated" }); h.create("t", { model: "rated" });
+      h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+      const at = MIDNIGHT + Math.floor((NOW - MIDNIGHT) / 2), made = suggestion({ model: "rated", inputTokens: 1_100, outputTokens: 0, at });
+      if (first === "later") { h.svc.onSessionEvent("t", turn(1), 1, NOW, "r"); h.svc.onSessionEvent("s", made, 1, NOW, "r"); }
+      else { h.svc.onSessionEvent("s", made, 1, at, "r"); h.svc.onSessionEvent("t", turn(1), 1, at - 1, "r"); }
+      const look = () => ["s", "t"].map((id) => { h.svc.onSessionStatus(id, "idle"); return h.db.getSession(id)!.pendingApproval?.kind ?? null; });
+      assert.deepEqual(look(), expected ? ["daily_budget", "daily_budget"] : [null, null], label);
+      h.svc.onSessionEvent("t", turn(1), 2, NOW, "r");
+      assert.deepEqual(look(), ["daily_budget", "daily_budget"], `${label}, then the next turn`);
+    } finally { h.db.close(); }
+  }
+  const { h, id, page, lone, state } = atHalf("campaign");
+  try {
+    h.svc.onSessionEvent("root", turn(1), 1, NOW + 5, "r");
+    page(2, lone);
+    h.svc.onSessionStatus(id, "idle");
+    assert.deepEqual(state(), ["stopped", null], "the Orchestrator's later turn already met it");
+  } finally { h.db.close(); }
+});
+
+test("a message is no way past a budget a suggestion reached: it raises the card and starts nothing", () => {
+  for (const budget of ["checkpoint", "session", "daily"] as const) {
+    const { h, id, page, state, lone, resting, reached } = atHalf(budget);
+    try {
+      page(2, lone);
+      h.svc.onSessionStatus(id, "idle");
+      assert.deepEqual(state(), resting);
+      h.sent.length = 0;
+      assert.equal(h.svc.prompt(id, "go").ok, false, budget);
+      assert.deepEqual([state(), h.sent.filter((frame) => frame.type === "prompt_session")], [reached, []], budget);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a suggestion is held from the day it counts toward, even if its event is dated the day before", () => {
+  const h = harness();
+  try {
+    h.create("s", { model: "rated" });
+    h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+    h.svc.onSessionEvent("s", suggestion({ at: MIDNIGHT + 1 }), 1, MIDNIGHT - 600_000, "r");
+    h.svc.onSessionStatus("s", "idle");
+    assert.deepEqual([h.db.userCostTodayUsd(h.local.organizationId, h.local.userId, NOW), h.db.getSession("s")!.pendingApproval], [1, null]);
+  } finally { h.db.close(); }
+});
+
+test("a clock that steps back or runs ahead never turns a suggestion's place around", () => {
+  const turn = (inputTokens: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0 });
+  // Within a session its log decides, live and read: the clock steps back an hour after each event.
+  for (const how of ["live", "read", "read after its snapshot"] as const) {
+    const h = harness();
+    try {
+      h.create("s", { model: "rated", costBudgetUsd: 1 });
+      const base: SessionSnapshot = { ...SNAPSHOT, status: "idle", config: { model: "rated", costBudgetUsd: 1 } };
+      h.db.updateSessionFromSnapshot("s", base, NOW);
+      const events = [turn(500), suggestion({ model: "rated", inputTokens: 600, outputTokens: 0, at: NOW - HOUR }), turn(1)];
+      if (how === "read after its snapshot") h.svc.applySessionRuntimeUpdate("r", { ...base, seq: 2, tokensIn: 500 });
+      const next = (seq: number) => how === "live" ? void h.svc.onSessionEvent("s", events[seq - 1]!, seq, NOW - (seq - 1) * HOUR, "r")
+        : void h.db.appendHydratedPage("s", { afterSeq: seq - 1, historyEpoch: 20, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 }, [{ seq, ts: NOW - (seq - 1) * HOUR, payload: events[seq - 1]! }]);
+      const look = () => { h.svc.onSessionStatus("s", "idle"); return h.db.getSession("s")!.pendingApproval?.kind ?? null; };
+      next(1); next(2);
+      assert.deepEqual([near9(h.db.getSession("s")!.costUsd), look()], [1.1, null], how);
+      next(3);
+      assert.equal(look(), "cost_budget", `${how}, then the next turn`);
+    } finally { h.db.close(); }
+  }
+  // Between sessions the clocks decide, but one that is ahead counts as no later than now.
+  for (const [label, first, second, expected] of [
+    ["a suggestion from ahead, then a turn", "s", "t", ["daily_budget", "daily_budget"]],
+    ["a turn from ahead, then a suggestion", "t", "s", [null, null]],
+  ] as const) {
+    const h = harness();
+    try {
+      h.create("s", { model: "rated" }); h.create("t", { model: "rated" });
+      h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+      const later = () => { const from = Date.now(); while (Date.now() - from < 3); return Date.now(); };
+      const act = (id: string, at: number) => h.svc.onSessionEvent(id, id === "t" ? turn(1) : suggestion({ model: "rated", inputTokens: 1_100, outputTokens: 0, at }), 1, at, "r");
+      act(first, later() + 60_000);
+      act(second, later());
+      assert.deepEqual(["s", "t"].map((id) => { h.svc.onSessionStatus(id, "idle"); return h.db.getSession(id)!.pendingApproval?.kind ?? null; }), expected, label);
+    } finally { h.db.close(); }
+  }
+});
+
+test("what a day's budget holds back is that day's, and usage of a running turn ends it", () => {
+  const yesterday = MIDNIGHT - 1;
+  for (const [label, before, status, costUsd, expected] of [
+    ["a suggestion of today", "today", "idle", 0.5, null], ["a suggestion of today, then a running turn", "today", "running", 0.5, "daily_budget"],
+    ["a suggestion of yesterday", "yesterday", "idle", 1.05, "daily_budget"], ["a price of yesterday", "price", "idle", 1.05, "daily_budget"],
+  ] as const) {
+    const h = harness();
+    try {
+      h.create("s", { model: "rated" }); h.create("t", { model: "rated" });
+      h.db.setUsageDailyBudget(h.local.organizationId, 1, NOW);
+      if (before === "price") {
+        h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+        h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", config: { model: "rated" }, seq: 3, tokensIn: 0, costUsd: 1.1, acknowledgedCostUsd: 1.1 }, yesterday);
+        h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(PROTOCOL_VERSION);
+      } else {
+        const at = before === "today" ? NOW : yesterday;
+        h.svc.onSessionEvent("s", suggestion({ model: "rated", inputTokens: 1_100, outputTokens: 0, at }), 1, at, "r");
+      }
+      h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, id: "t", status, config: { model: "rated" }, seq: 3, tokensIn: 100, costUsd, acknowledgedCostUsd: costUsd });
+      h.svc.onSessionStatus("t", "idle");
+      assert.equal(h.db.getSession("t")!.pendingApproval?.kind ?? null, expected, label);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a price that waits for its history meets a later turn of the session as soon as that is read", () => {
+  const h = harness();
+  try {
+    h.create("s", { model: "rated", costBudgetUsd: 1 });
+    h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+    const base: SessionSnapshot = { ...SNAPSHOT, status: "idle", config: { model: "rated", costBudgetUsd: 1 }, tokensIn: 100, costUsd: 1.1, acknowledgedCostUsd: 1.1 };
+    for (const seq of [2, 5]) h.svc.applySessionRuntimeUpdate("r", { ...base, seq });
+    const turn: SessionEventPayload = { kind: "token_usage", model: "rated", inputTokens: 1, outputTokens: 0 };
+    const page = reader(h, "s", [turn, { kind: "agent_message", text: "x" }, turn, turn, turn]);
+    const look = () => { h.svc.onSessionStatus("s", "idle"); return h.db.getSession("s")!.pendingApproval?.kind ?? null; };
+    page(0, 2);
+    assert.equal(look(), null, "the turns it is for");
+    page(2, 3);
+    assert.equal(look(), "cost_budget", "a later one, with more to read");
+  } finally { h.db.close(); }
+});

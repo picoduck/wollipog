@@ -368,7 +368,7 @@ the time it was spent (`at`) and its amounts. One event means one price and one 
 that record can't be written, the turn's own figures are written alone and the suggestion's wait. When
 the session ends first, an event without usage of its own carries it (`promptSuggestionUsageOnly`), which
 gates nothing. What it cost stays out of every later card and stop as well, such as those of a reconnect,
-until the next real usage under that budget, which meets the whole total. An idle session's totals can
+until the next real usage under that budget, or a message to that session, which meets the whole total. An idle session's totals can
 lag by its last suggestion, and until that is reported no further request is made. The event is the only
 record: the runner's own totals, snapshots and campaign checkpoints leave it out
 (`docs/usage-cost-aggregation.md`). An older control plane stores it without counting it, and the next

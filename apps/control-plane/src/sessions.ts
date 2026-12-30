@@ -7179,8 +7179,8 @@ export class SessionsService {
     // The owner's daily allowance is a fleet-wide fact: another of their sessions may have spent
     // it since this one last settled, so it is checked before a new turn is admitted, and the
     // session is parked with the card rather than silently refused.
-    const dailyError = this.dailyTurnError(session);
-    if (dailyError) return fail(dailyError, 409);
+    const turnError = this.budgetTurnError(session);
+    if (turnError) return fail(turnError, 409);
     if (!pausedCampaign && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     const admissionQueuedPrompt = !delivery &&
       (session.status === "queued" || session.status === "starting");
@@ -8143,8 +8143,8 @@ export class SessionsService {
     if (isGuardrailApproval(session.pendingApproval)) {
       return fail("tool-call limit reached — choose Continue or Stop before retrying this prompt", 409);
     }
-    const dailyError = this.dailyTurnError(session);
-    if (dailyError) return fail(dailyError, 409);
+    const turnError = this.budgetTurnError(session);
+    if (turnError) return fail(turnError, 409);
     if (!this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     if (candidate.runnerId !== session.runnerId) {
       return fail("the retained prompt belongs to a different runner generation", 409);
@@ -8522,8 +8522,8 @@ export class SessionsService {
     }
     // A provider command is a billable turn like any prompt, so the owner's daily allowance is
     // checked here too, parking the session with the card rather than silently refusing.
-    const dailyError = this.dailyTurnError(session);
-    if (dailyError) return fail(dailyError, 409);
+    const turnError = this.budgetTurnError(session);
+    if (turnError) return fail(turnError, 409);
     if (session.pendingApproval?.kind === "policy_hook") {
       return fail("a tool approval is pending — choose Allow or Deny before invoking a provider command", 409);
     }
@@ -24975,13 +24975,22 @@ export class SessionsService {
   }
 
   /** Admission must recheck other sessions' spend even when this session has been idle. */
-  private dailyTurnError(session: SessionView): string | null {
+  private budgetTurnError(session: SessionView): string | null {
+    // A session at rest that a suggested follow-up took past its own budget has no card yet: this turn raises it (#5539).
+    if (session.status === "idle" && this.db.heldSuggestionCostUsd(session.id) > 0 &&
+        this.pendingPolicyAsk(session, false, { ...session, dailyBudget: null }, true)) {
+      this.db.noteTurnWanted(session.id, Date.now());
+      this.gateOnPolicy(session.id, Date.now());
+      this.hub.sessionChangedById(session.id);
+      const card = pendingRequests(this.db.getSession(session.id)?.pendingApproval).find(isGuardrailApproval);
+      if (card) return card.title;
+    }
     const daily = this.dailyBudgetFor(session.id);
     if (!daily) return null;
     const reached = daily.spentUsd >= daily.budgetUsd;
     if (!reached && (!daily.unpriced || session.costUnpricedAcknowledged)) return null;
     // A turn that is refused meets the whole total, suggested follow-ups included (#5539).
-    if (reached) this.db.releaseSuggestionHolds(session.id);
+    if (reached) this.db.noteTurnWanted(session.id, Date.now());
     this.gateOnPolicy(session.id, Date.now());
     this.hub.sessionChangedById(session.id);
     return reached
@@ -25664,7 +25673,6 @@ export class SessionsService {
     }
     // Suggested follow-ups a session's end left over count toward every total and gate nothing (#5539).
     const suggestionUsage = promptSuggestionUsageOnly(payload);
-    if (payload.kind === "token_usage" && !suggestionUsage) this.db.releaseSuggestionHolds(sessionId);
     if ((payload.kind === "token_usage" && !suggestionUsage) || payload.kind === "tool_call") this.enforceCampaignBudget(sessionId, now);
     const reconciledSteering = this.reconcileSteeringFromUserMessage(sessionId, payload, now);
     const commandEvidence = payload.kind === "user_message" ? payload.commandInvocation : undefined;
