@@ -228,6 +228,53 @@ test("a long message and reply stay inside the preview at both ends of the rail"
   }
 });
 
+test("a finger's swipe over a preview scrolls the transcript, with text selected or not", async ({ page }) => {
+  await open(page);
+  const client = await page.context().newCDPSession(page);
+  const card = page.locator(".transcript-minimap-card");
+  const selected = () => page.evaluate(() => getSelection()!.toString());
+  for (const select of [false, true]) {
+    const point = await markPoint(page, 30, 60);
+    await page.mouse.move(point.x, point.y);
+    await expect(card.locator(".transcript-minimap-reply")).not.toBeEmpty();
+    const box = (await card.locator(".transcript-minimap-reply").boundingBox())!;
+    const [x, y] = [box.x + 60, box.y + 8];
+    if (select) {
+      await page.mouse.move(x, point.y, { steps: 8 });
+      await page.mouse.dblclick(x, y);
+      expect(await selected()).not.toBe("");
+    }
+    const text = await selected();
+    const before = await reader(page).evaluate((element) => element.scrollTop);
+    await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y, id: 1 }] });
+    for (let step = 1; step <= 10; step += 1) {
+      await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x, y: y + step * 20, id: 1 }] });
+    }
+    await expect(card).toBeVisible();
+    await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    await expect.poll(() => reader(page).evaluate((element) => element.scrollTop)).toBeLessThan(before - 150);
+    expect(await selected()).toBe(text);
+  }
+});
+
+test("a pinch that starts on a preview zooms the page", async ({ page }) => {
+  await open(page);
+  const point = await markPoint(page, 30, 60);
+  await page.mouse.move(point.x, point.y);
+  const card = page.locator(".transcript-minimap-card");
+  await expect(card.locator(".transcript-minimap-reply")).not.toBeEmpty();
+  const box = (await card.boundingBox())!;
+  const client = await page.context().newCDPSession(page);
+  const [x, y] = [box.x + box.width / 2, box.y + box.height / 2];
+  const fingers = (spread: number) => [{ x: x - spread, y, id: 1 }, { x: x + spread, y, id: 2 }];
+  await client.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: fingers(20) });
+  for (let step = 1; step <= 10; step += 1) {
+    await client.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: fingers(20 + step * 10) });
+  }
+  await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+  await expect.poll(() => page.evaluate(() => visualViewport!.scale)).toBeGreaterThan(1.5);
+});
+
 test("marks are still drawn in forced colors", async ({ page }) => {
   await page.emulateMedia({ forcedColors: "active" });
   await open(page);

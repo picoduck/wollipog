@@ -5,6 +5,7 @@ import { createRoot } from "react-dom/client";
 import { Window } from "happy-dom";
 import { api, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
+import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import type { PromptEntry } from "../prompt-outline.js";
 import { MINIMAP_REPLY_DELAY_MS, MINIMAP_REPLY_REFRESH_MS, TranscriptMinimap, type TranscriptMinimapHandle } from "./TranscriptMinimap.js";
@@ -58,8 +59,17 @@ async function mount({ running = (_seq: number): boolean => false, final = (): b
     show: (first: number, last: number) => { visible.current = [first, last]; handle.current!.syncVisible(); },
     marks: (attribute: string) => [...rail.querySelectorAll(".transcript-minimap-mark")]
       .flatMap((mark, index) => mark.hasAttribute(attribute) ? [index] : []),
-    point: (clientY: number) => act(async () => {
-      rail.dispatchEvent(new domWindow.PointerEvent("pointermove", { bubbles: true, clientY }) as never);
+    point: (clientY: number, clientX = 0, buttons = 0) => act(async () => {
+      rail.dispatchEvent(new domWindow.PointerEvent("pointermove", { bubbles: true, clientX, clientY, buttons }) as never);
+    }),
+    card: () => host.querySelector<HTMLElement>(".transcript-minimap-card"),
+    /** Selects the reply's text as a drag would, and leaves the preview. */
+    select: () => act(async () => {
+      const card = host.querySelector(".transcript-minimap-card")!, reply = card.querySelector(".transcript-minimap-reply")!;
+      reply.dispatchEvent(new domWindow.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1 }) as never);
+      document.getSelection()!.setBaseAndExtent(reply.firstChild!, 0, reply.firstChild!, 5);
+      document.dispatchEvent(new domWindow.PointerEvent("pointerup", { bubbles: true }) as never);
+      card.dispatchEvent(new domWindow.PointerEvent("pointerout", { bubbles: true }) as never);
     }),
     click: (clientY: number) => act(async () => {
       rail.dispatchEvent(new domWindow.MouseEvent("click", { bubbles: true, clientY }) as never);
@@ -67,7 +77,7 @@ async function mount({ running = (_seq: number): boolean => false, final = (): b
     press: (key: string) => act(async () => {
       rail.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key, bubbles: true, cancelable: true }) as never);
     }),
-    text: (part: "prompt" | "reply") => rail.querySelector(`.transcript-minimap-${part}`)?.textContent,
+    text: (part: "prompt" | "reply") => host.querySelector(`.transcript-minimap-${part}`)?.textContent,
     announced: () => host.querySelector('[role="status"]')?.textContent,
     unmount: () => act(async () => { root.unmount(); host.remove(); }),
   };
@@ -204,6 +214,82 @@ test("a running, unanswered or failed reply says so, and leaving cancels its rea
   assert.equal(view.text("prompt"), undefined);
   assert.equal(view.signals.at(-1)!.aborted, true);
   await act(async () => release!("late"));
+  await view.unmount();
+});
+
+test("a refresh leaves text being selected alone, and shows once the selection ends", async () => {
+  let text = "First answer";
+  const view = await mount({ final: () => false, reply: async () => text });
+  await view.point(300);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  await view.select();
+  assert.equal(view.text("reply"), "First answer", "leaving with a selection keeps the preview");
+  text = "Second answer";
+  await wait(MINIMAP_REPLY_REFRESH_MS + 50);
+  assert.equal(view.reads.length, 2);
+  assert.equal(view.text("reply"), "First answer");
+  assert.equal(document.getSelection()!.toString(), "First");
+  await view.point(100);
+  assert.equal(view.text("prompt"), "Message 40", "and neither does crossing another mark");
+  // The pointer is over the rail again, so the preview stays when the selection ends.
+  await act(async () => { document.getSelection()!.removeAllRanges(); document.dispatchEvent(new domWindow.Event("selectionchange") as never); });
+  assert.equal(view.text("reply"), "Second answer");
+  await view.point(100);
+  assert.equal(view.text("prompt"), "Message 20");
+  await view.unmount();
+});
+
+test("Escape ends a selection and closes its preview, and nothing else hears it", async () => {
+  const view = await mount();
+  let heard = 0;
+  const listener = () => { heard += 1; };
+  window.addEventListener("keydown", listener);
+  const escape = () => act(async () => {
+    document.body.dispatchEvent(new domWindow.KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }) as never);
+  });
+  await view.point(300);
+  await wait(MINIMAP_REPLY_DELAY_MS + 20);
+  await escape();
+  assert.deepEqual([heard, view.text("prompt")], [1, "Message 40"], "without a selection it is not the preview's key");
+  await view.select();
+  await escape();
+  assert.deepEqual([heard, view.text("prompt"), document.getSelection()!.toString()], [1, undefined, ""]);
+  assert.equal(document.body.classList.contains("transcript-minimap-selecting"), false);
+  window.removeEventListener("keydown", listener);
+  await view.unmount();
+});
+
+test("removing the minimap mid-press lets the page be selected again", async () => {
+  const view = await mount();
+  await view.point(300);
+  await act(async () => { view.card()!.dispatchEvent(new domWindow.PointerEvent("pointerdown", { bubbles: true, button: 0, pointerId: 1 }) as never); });
+  assert.equal(document.body.classList.contains("transcript-minimap-selecting"), true);
+  await view.unmount();
+  assert.equal(document.body.classList.contains("transcript-minimap-selecting"), false);
+});
+
+test("a press that began elsewhere opens no preview, and one on the rail follows the marks", async () => {
+  const view = await mount();
+  await view.point(300, 0, 1);
+  assertNoDomNode(view.card(), "no preview");
+  await act(async () => { view.rail.dispatchEvent(new domWindow.PointerEvent("pointerdown", { bubbles: true, buttons: 1 }) as never); });
+  await view.point(200, 0, 1);
+  assert.equal(view.text("prompt"), "Attachment Only");
+  await view.unmount();
+});
+
+test("moving right from a mark keeps its preview, and moving right onto the rail shows the mark there", async () => {
+  const view = await mount();
+  await act(async () => view.rail.focus());
+  assert.equal(view.text("prompt"), "Message 50");
+  await view.point(100, 10);
+  assert.equal(view.text("prompt"), "Message 20", "the keyboard's preview does not hold against a pointer arriving");
+  await view.point(190, 110);
+  assert.equal(view.text("prompt"), "Message 20");
+  await view.click(190);
+  assert.deepEqual(view.jumps, [20], "a click goes to the message shown");
+  await view.point(200, 110);
+  assert.equal(view.text("prompt"), "Attachment Only");
   await view.unmount();
 });
 
