@@ -103,11 +103,14 @@ test("reading down from a message continues to the latest one, and Jump to Lates
   const box = (await reader(page).boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   // The window holds turns 20 to 36; the rest arrives while the reader wheels down.
+  // A delayed render can skip turn 45 entirely, so accept any mounted turn at or beyond it.
   await expect.poll(async () => {
     await page.mouse.wheel(0, 2_500);
-    return row(page, 45).count();
-  }, { intervals: [60], timeout: 20_000 }).toBeGreaterThan(0);
+    return page.locator('[data-virtual-key^="item:user_message:"]').evaluateAll((rows) =>
+      Math.max(0, ...rows.map((element) => Number(element.getAttribute("data-virtual-key")!.split(":").at(-1)))));
+  }, { intervals: [60], timeout: 20_000 }).toBeGreaterThanOrEqual(promptSeq(45));
   await expect(reader(page)).toHaveAttribute("data-follow-tail-state", "paused");
+  expect((await page.evaluate(() => window.minimapFixture.reads)).some((read) => read.startsWith("after "))).toBe(true);
   // From the middle of older rows, to rows that share none with them: earlier ones, then ones that
   // reach the latest message.
   for (const turn of [5, 48]) {
