@@ -55,7 +55,7 @@ test("People and device tasks use progressive disclosure and only Agents collaps
   // The forms are dialogs of their own files; Pair Device is one (#2999).
   assert.match(pairDevice, /<Modal/);
   // Nobody else asks for the device list, and theirs stays unloaded rather than empty (#2997).
-  assert.match(access, /if \(canAdminister\(context\)\) \{\s*await loadDevices\(\);\s*\} else \{[\s\S]*?setDevices\(null\);/);
+  assert.match(access, /if \(canAdminister\(context\)\) \{\s*(?:ok = )?await loadDevices\(\)[^;]*;\s*\} else \{[\s\S]*?setDevices\(null\);/);
   assert.doesNotMatch(access, /\{ devices: \[\] \}/);
   assert.match(teamDialog, /api\.createIdentityTeam\(\{ name: trimmed, memberUserIds: memberIds \}\)/);
   assert.match(personAccess, /api\.updateIdentityMember\(member\.userId, \{\s*displayName:/s);

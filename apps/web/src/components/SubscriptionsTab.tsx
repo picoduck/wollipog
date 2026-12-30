@@ -20,6 +20,7 @@ import {
 } from "../subscription-account-groups.js";
 import { subscriptionPlanLabel } from "../usage-view-model.js";
 import { startVisiblePolling } from "../visible-polling.js";
+import { useRefreshLoader } from "../store.js";
 import { usageLeftPercent, usageMeterClass, usageWindowAttention, usageWindowAttentionDetail } from "./AccountChoice.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { Spinner } from "./common.js";
@@ -128,6 +129,7 @@ export function useSubscriptionUsage(active = true) {
     } catch (cause) {
       if (!mounted.current) return;
       setError(cause instanceof Error ? cause.message : "Unable to load subscription usage");
+      return false;
     } finally {
       loadInFlight.current = false;
       if (mounted.current) setLoading(false);
@@ -137,6 +139,7 @@ export function useSubscriptionUsage(active = true) {
   useEffect(() => {
     void load();
   }, [load]);
+  useRefreshLoader(() => activeRef.current ? load() : undefined);
 
   const refreshStale = useCallback(async () => {
     if (!activeRef.current || inFlight.current || autoInFlight.current) return;

@@ -138,6 +138,34 @@ test.describe("on a phone", () => {
     }
   });
 
+  test("Search Sessions keeps its words and still says what the connection is doing", async ({ page }) => {
+    for (const width of [390, 320]) {
+      await page.setViewportSize({ width, height: 844 });
+      await open(page, "/sessions");
+      await page.getByRole("button", { name: "Search Sessions" }).tap();
+      const field = page.locator(".sessions-app-bar .inbox-search input");
+      await field.fill("alpha");
+      await goOffline(page);
+      const [bar, status, button, cancel, input] = await Promise.all([
+        page.locator(".sessions-app-bar"), line(page), tryNow(page), page.getByRole("button", { name: "Cancel" }), field,
+      ].map(async (locator) => (await locator.boundingBox())!));
+      expect(bar!.height).toBe(48);
+      expect(status!.width).toBeGreaterThan(0);
+      expect(await line(page).locator("> span").first().evaluate((word) => word.scrollWidth <= word.clientWidth),
+        "the word Offline is whole").toBe(true);
+      expect(status!.x).toBeGreaterThanOrEqual(input!.x + input!.width);
+      expect(button!.x).toBeGreaterThanOrEqual(status!.x + status!.width);
+      expect(cancel!.x + cancel!.width).toBeLessThanOrEqual(width);
+      expect(input!.width, "room to read what was typed").toBeGreaterThanOrEqual(60);
+      await capture(page, `after-phone-${width}-search-offline`);
+      await tryNow(page).click();
+      await expect(line(page)).toHaveText("Connecting…");
+      await fixture(page, "failAttempt");
+      await expect(line(page)).toHaveText("Still can't connect");
+      await expect(field).toHaveValue("alpha");
+    }
+  });
+
   test("a narrow header drops the time before the title, and never the button", async ({ page }) => {
     await page.setViewportSize({ width: 320, height: 640 });
     await open(page, SESSION);

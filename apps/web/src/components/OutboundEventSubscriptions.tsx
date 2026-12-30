@@ -20,7 +20,7 @@ import {
   subscriptionStatus,
 } from "../outbound-events.js";
 import { statusMeta } from "../status-meta.js";
-import { useStoreSelector } from "../store.js";
+import { useRefreshLoader, useStoreSelector } from "../store.js";
 import { useTimelineClock } from "../timeline-clock.js";
 import { startVisiblePolling } from "../visible-polling.js";
 import { useFeedback, type ConfirmationOptions } from "./FeedbackProvider.js";
@@ -280,8 +280,10 @@ export function OutboundEventSubscriptions({
       setLoaded(true);
     } catch (cause) {
       if (mounted.current) setLoadError(failureMessage(cause));
+      return false;
     }
   }, [refresh]);
+  useRefreshLoader(() => load(false));
 
   useEffect(() => {
     let initialRefresh = true;

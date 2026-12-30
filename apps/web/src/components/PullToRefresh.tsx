@@ -1,9 +1,10 @@
-import React, { createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState, type RefObject } from "react";
+import { NO_PULL, type PullStatus } from "./PullRow.js";
 
 /**
  * Pull to refresh (docs/design-system.md §15.4). The app shell is pinned to the screen, so a browser
  * has no scrolling document to hang its own gesture on. The shell listens on the column's scroll
- * container; the page's header draws the row right under itself.
+ * container; the page's header draws the row right under itself (`PullRow.tsx`).
  */
 
 /** How far the row opens before letting go refreshes, and how tall it stays while that runs. */
@@ -22,7 +23,7 @@ const FAILED_MS = 1_600;
 /** Matches `.pull-row`'s height transition in styles.css. */
 const CLOSE_MS = 180;
 
-export interface PullRow {
+interface PullRow {
   phase: "pulling" | "running" | "done" | "failed" | "closing";
   label: string;
 }
@@ -32,9 +33,6 @@ interface PullRowSource {
   elementRef: RefObject<HTMLDivElement | null>;
   draw: () => void;
 }
-
-const PullRowContext = createContext<PullRowSource | null>(null);
-export const PullRowProvider = PullRowContext.Provider;
 
 const REFRESH = {
   pull: "Pull to Refresh", release: "Release to Refresh",
@@ -48,29 +46,36 @@ const RECONNECT: typeof REFRESH = {
 const wait = (ms: number) => new Promise<void>((resolve) => { window.setTimeout(resolve, ms); });
 
 /** Whether a touch that starts on `target` may become a pull: the page is at its top, and the target
- * has no drag of its own and is not in an open session, where pulling down loads earlier messages. */
+ * has no drag or sideways scroll of its own and is not in an open session, where pulling down loads
+ * earlier messages. */
 function canPull(target: Element, main: HTMLElement): boolean {
   if (!main.querySelector("#page-title")?.closest(".page-header, .detail-bar:not(.session-bar)")) return false;
   if (main.querySelector(".session-detail.expanded") ||
       target.closest(".session-detail, input, textarea, select, [contenteditable]:not([contenteditable='false'])")) return false;
   for (let element: Element | null = target; element; element = element === main ? null : element.parentElement) {
-    if (element.scrollTop > 0 || getComputedStyle(element).touchAction === "none") return false;
+    if (element.scrollTop > 0) return false;
+    const { touchAction, overflowX } = getComputedStyle(element);
+    if (touchAction === "none") return false;
+    // A sideways swipe often starts a pixel downwards, and claiming that would take the swipe away.
+    if ((overflowX === "auto" || overflowX === "scroll") && element.scrollWidth > element.clientWidth) return false;
   }
   return true;
 }
 
-export function usePullToRefresh({ mainRef, online, enabled, onRefresh }: {
+/** The gesture itself. It draws nothing where it stands: `onChange` hands the row to the shell. */
+export function PullToRefresh({ mainRef, online, enabled, onRefresh, onChange }: {
   mainRef: RefObject<HTMLElement | null>;
   online: boolean;
   enabled: boolean;
   /** Refreshes while online, reconnects otherwise; false when that failed. */
   onRefresh: () => Promise<boolean>;
-}): { source: PullRowSource | null; announcement: string } {
+  onChange: (status: PullStatus) => void;
+}) {
   const [row, setRow] = useState<PullRow | null>(null);
   const elementRef = useRef<HTMLDivElement>(null);
   const drawn = useRef({ height: 0, ring: 0 });
-  const latest = useRef({ online, enabled, onRefresh });
-  useLayoutEffect(() => { latest.current = { online, enabled, onRefresh }; });
+  const latest = useRef({ online, enabled, onRefresh, onChange });
+  useLayoutEffect(() => { latest.current = { online, enabled, onRefresh, onChange }; });
   // Written straight to the DOM: a finger moves far more often than React should render the shell.
   const draw = useRef(() => {
     const element = elementRef.current;
@@ -138,7 +143,8 @@ export function usePullToRefresh({ mainRef, online, enabled, onRefresh }: {
       if (armed && !cancelled && !sideways) void run();
       else close();
     };
-    const onEnd = () => finish(false);
+    // Another finger still down, wherever it is, makes this no pull.
+    const onEnd = (event: Event) => finish((event as TouchEvent).touches.length > 0);
     const onCancel = () => finish(true);
     const onStart = (event: TouchEvent) => {
       const touch = event.touches[0];
@@ -153,6 +159,7 @@ export function usePullToRefresh({ mainRef, online, enabled, onRefresh }: {
     const onMove = (event: TouchEvent) => {
       const touch = event.touches[0];
       if (!start || !touch) return;
+      if (event.touches.length !== 1) return finish(true);
       const dx = Math.abs(touch.clientX - start.x);
       const dy = touch.clientY - start.y;
       if (!pulling) {
@@ -185,20 +192,16 @@ export function usePullToRefresh({ mainRef, online, enabled, onRefresh }: {
     };
   }, [mainRef, draw]);
 
-  const announced = row && (row.phase === "running" || row.phase === "done" || row.phase === "failed");
-  return {
-    source: row && { row, elementRef, draw },
-    announcement: announced ? row.label : "",
-  };
+  useLayoutEffect(() => {
+    const announced = row && (row.phase === "running" || row.phase === "done" || row.phase === "failed");
+    latest.current.onChange(row
+      ? { row: <Row row={row} elementRef={elementRef} draw={draw} />, announcement: announced ? row.label : "" }
+      : NO_PULL);
+  }, [row, draw]);
+  return null;
 }
 
-/** The row itself, rendered right after a page's header. Nothing unless a pull is under way. The
- * shell's live region says what it says, so it is hidden from assistive technology. */
-export function PullToRefreshRow() {
-  const source = useContext(PullRowContext);
-  return source && <Row {...source} />;
-}
-
+/** The shell's live region says what the row says, so it is hidden from assistive technology. */
 function Row({ row, elementRef, draw }: PullRowSource) {
   // The pull that opened the row has already moved, so it is drawn at that height from the start.
   useLayoutEffect(draw, [draw]);

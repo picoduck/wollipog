@@ -155,7 +155,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
   const projects = useStoreSelector((state) => state.projects);
   const conn = useStoreSelector((state) => state.conn);
   const runners = useStoreSelector((state) => state.runners);
-  const refreshCatalogRef = useRef<() => Promise<void>>(async () => {});
+  const refreshCatalogRef = useRef<() => Promise<unknown>>(async () => {});
   const liveRevalidationTimerRef = useRef<number | null>(null);
   const revalidatedLiveVersionsRef = useRef(new Map<string, string>());
   const stopFailureRecoverySupported = useStoreSelector((state) => state.stopFailureRecoverySupported);
@@ -302,6 +302,7 @@ export function ArchivedSessionsView({ restoreBrowse = false, initialSearch }: {
         setNextCursor(null);
         setError((cause as Error).message);
       }
+      return false;
     } finally {
       if (requestSequence === requestSequenceRef.current) setLoading(false);
     }

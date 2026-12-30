@@ -87,7 +87,7 @@ import {
   useConnectionStatusSource,
   useTryNowOffered,
 } from "./components/ConnectionStatus.js";
-import { PullRowProvider, usePullToRefresh } from "./components/PullToRefresh.js";
+import { NO_PULL, PullRowProvider } from "./components/PullRow.js";
 import { SecureDashboardNotice } from "./components/SecureDashboardNotice.js";
 import { PairingBanner } from "./components/PairingBanner.js";
 import { ChevronLeftIcon, KeyboardIcon, LockIcon, PlusIcon } from "./components/Icons.js";
@@ -125,6 +125,9 @@ import type { NewSessionPreset } from "./components/NewSessionDialog.js";
 import { useNotifySetting } from "./use-notify-setting.js";
 import { State } from "./components/State.js";
 
+// The shell works without the gesture, so a failed load leaves it out instead of replacing the app.
+const PullToRefresh = lazy(() => import("./components/PullToRefresh.js")
+  .then((module) => ({ default: module.PullToRefresh }), () => ({ default: () => null })));
 const ApprovalsPanel = lazy(() => import("./components/ApprovalsPanel.js").then((module) => ({ default: module.ApprovalsPanel })));
 const UpdatesView = lazy(() => import("./components/UpdatesView.js").then((module) => ({ default: module.UpdatesView })));
 const RunnersView = lazy(() => import("./components/RunnersView.js").then((module) => ({ default: module.RunnersView })));
@@ -298,15 +301,7 @@ function ShellContent() {
   const remoteLost = useConnectionLostFor(conn, RECONNECTING_AFTER_MS) && activeInstanceKind === "remote";
   const connectionStatus = useConnectionStatusSource({ enabled: !pairingRequired && activeInstanceKind !== "remote" });
   const mainBodyRef = useRef<HTMLDivElement>(null);
-  const pull = usePullToRefresh({
-    mainRef: mainBodyRef,
-    online: conn === "online",
-    enabled: !pairingRequired,
-    onRefresh: () => {
-      if (conn !== "online") connectionStatus.tryNow();
-      return refreshConnection();
-    },
-  });
+  const [pull, setPull] = useState(NO_PULL);
   // The rail tile and the Instances card agree with the status line and the banners below: neither is
   // Online while one is shown (#1970, #2102).
   const connectionLost = useConnectionLost(conn);
@@ -876,6 +871,18 @@ function ShellContent() {
         ) : remoteLost && <RemoteInstanceBanner />}
         {/* The one live region for the connection: a pull's own words while it runs, else the line's. */}
         <span className="sr-only" role="status">{pull.announcement || connectionStatus.announcement}</span>
+        <Suspense fallback={null}>
+          <PullToRefresh
+            mainRef={mainBodyRef}
+            online={conn === "online"}
+            enabled={!pairingRequired}
+            onRefresh={() => {
+              if (conn !== "online") connectionStatus.tryNow();
+              return refreshConnection();
+            }}
+            onChange={setPull}
+          />
+        </Suspense>
         <SecureDashboardNotice connected={conn === "online"} />
         {/* Every route's page root is the `main` F6 zone; master-detail pages mark their own list
             and detail panes inside it (focus-zones.ts). */}
@@ -1079,7 +1086,7 @@ function ShellContent() {
   return (
     <ActiveInstanceConnectionProvider value={instanceConnection}>
       <ConnectionStatusProvider value={connectionStatus}>
-        <PullRowProvider value={pull.source}>{shell}</PullRowProvider>
+        <PullRowProvider value={pull.row}>{shell}</PullRowProvider>
       </ConnectionStatusProvider>
     </ActiveInstanceConnectionProvider>
   );

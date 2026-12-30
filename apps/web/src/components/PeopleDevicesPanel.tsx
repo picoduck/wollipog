@@ -344,6 +344,7 @@ export function PeopleDevicesPanel({
       if (load === deviceLoad.current) setDevices(next.devices);
     } catch (cause) {
       if (load === deviceLoad.current) setDeviceError((cause as Error).message);
+      return false;
     } finally {
       if (load === deviceLoad.current) setDevicesLoading(false);
     }
@@ -353,9 +354,10 @@ export function PeopleDevicesPanel({
   // edit's refresh overtaken by the reconnect's) must not put back an older directory or role, nor
   // ask for devices on that older role's behalf.
   const refreshLoad = useRef(0);
-  const refresh = async () => {
+  const reread = async () => {
     const load = ++refreshLoad.current;
     let context = contextRef.current;
+    let ok = true;
     try {
       const nextIdentity = await api.getIdentity();
       if (load !== refreshLoad.current) return;
@@ -365,18 +367,21 @@ export function PeopleDevicesPanel({
     } catch (cause) {
       if (load !== refreshLoad.current) return;
       setRefreshError((cause as Error).message);
+      ok = false;
     }
     // Only owners and admins may read the device list, so nobody else asks for it. Their devices stay
     // unloaded rather than empty: the section says why it shows none.
     if (canAdminister(context)) {
-      await loadDevices();
+      ok = await loadDevices() !== false && ok;
     } else {
       deviceLoad.current += 1;
       setDevices(null);
       setDeviceError(null);
       setDevicesLoading(false);
     }
+    return ok;
   };
+  const refresh = async () => { await reread(); };
   useEffect(() => {
     void refresh();
   }, [api]);
@@ -391,7 +396,7 @@ export function PeopleDevicesPanel({
     if (wasOffline.current && !offline) void refresh();
     wasOffline.current = offline;
   }, [offline]);
-  useRefreshLoader(refresh);
+  useRefreshLoader(reread);
   // Another dashboard changed the member directory (#2606): the control plane says so in place of a
   // reconnect, and the lists are read again without leaving the tab.
   const directoryRevision = useOptionalStoreSelector((state) => state.identityDirectoryRevision);

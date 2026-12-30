@@ -476,6 +476,7 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
       }
       setCapabilityCheckFailed(true);
       setError(cause instanceof Error ? cause.message : "Unable to load usage");
+      return false;
     } finally {
       if (generation === requestGeneration.current && !handingOffToDay) setLoading(false);
     }
@@ -541,12 +542,14 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
     setUsersError(failure
       ? failure.reason instanceof Error ? failure.reason.message : "Unable to load per-user usage"
       : null);
+    return !failure;
   }, [api]);
 
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
-  useRefreshLoader(() => Promise.all([load(daysRef.current, granularityRef.current), loadUsers()]));
+  useRefreshLoader(() => load(daysRef.current, granularityRef.current));
+  useRefreshLoader(loadUsers);
 
   /** A saved budget shows in By Person's sentence at once, and its rows reload with the new limit. */
   const budgetSaved = (budget: UsageDailyBudgetPolicy) => {

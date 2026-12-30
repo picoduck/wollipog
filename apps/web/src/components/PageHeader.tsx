@@ -3,7 +3,7 @@ import { ChevronDownIcon, ChevronLeftIcon, MoreHorizontalIcon, PlusIcon, SearchI
 import { ConnectionLine, TryNowButton, useConnectionStatus, useTryNowOffered } from "./ConnectionStatus.js";
 import { useAccessibleMenu } from "./interactions.js";
 import { MenuItem, MenuSeparator, MenuSurface } from "./Menu.js";
-import { PullToRefreshRow } from "./PullToRefresh.js";
+import { PullToRefreshRow } from "./PullRow.js";
 import { useIsCompact, useIsMobile } from "./useIsMobile.js";
 import { windowDragRegion } from "../desktop-window.js";
 

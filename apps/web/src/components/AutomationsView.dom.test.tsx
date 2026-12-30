@@ -27,7 +27,7 @@ import { viewPath, type View, type ViewNavigation } from "../navigation.js";
 import { FeedbackContext } from "./FeedbackProvider.js";
 
 type FeedbackContextValue = React.ContextType<typeof FeedbackContext>;
-import { StoreProvider, useStoreSelector } from "../store.js";
+import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { AutomationsView } from "./AutomationsView.js";
 import { AutomationEditor } from "./AutomationEditor.js";
@@ -177,8 +177,13 @@ function snapshot(runnerViews = runners): UiSnapshotMessage {
 let summarySnapshot: AutomationCreationSnapshot | null = null;
 
 /** The list, an automation's page, or the editor, as App routes them. */
+let refreshConnection: ReturnType<typeof useStoreActions>["refreshConnection"];
 function AutomationsWhenReady() {
-  const ready = useStoreSelector((state) => state.snapshotLoaded);
+  refreshConnection = useStoreActions().refreshConnection;
+  // From the first snapshot on, as in the Shell: a reconnect keeps the page.
+  const loaded = useStoreSelector((state) => state.snapshotLoaded);
+  const [ready, setReady] = React.useState(loaded);
+  if (loaded && !ready) setReady(true);
   const view = useStoreSelector((state) => state.view);
   if (!ready) return null;
   if (summarySnapshot) return <AutomationCreationSummary snapshot={summarySnapshot} />;
@@ -199,6 +204,8 @@ interface Fixture {
   deletes: string[];
   replaceClient: (overrides: Partial<ApiClient>) => Promise<void>;
   pushRunners: (views: RunnerView[]) => Promise<void>;
+  /** The first frame of a reconnect: the inventory arrives in later pages. */
+  pushSnapshotHeader: () => Promise<void>;
   /** Drops the live connection after the snapshot: the store shows it reconnecting. */
   closeSocket: () => Promise<void>;
 }
@@ -330,6 +337,9 @@ async function mountFixture(
     pushRunners: async (views) => {
       await act(async () => { socket.push(snapshot(views)); });
       await act(settle);
+    },
+    pushSnapshotHeader: async () => {
+      await act(async () => { socket.push({ ...snapshot(runnerViews), sessions: [], sessionsComplete: false }); });
     },
     closeSocket: async () => {
       await act(async () => { socket.onclose?.({ code: 1006 }); });
@@ -1203,6 +1213,42 @@ test("a failed list request shows Couldn't Load Automations with Retry and the r
     await act(settle);
     assert.equal(pageError(fixture), null);
     assert.ok(cardToggle(fixture.container, "Alpha"));
+  } finally {
+    await unmountFixture(fixture);
+  }
+});
+
+test("a pull to refresh reads the list before it reports, and says when it couldn't (#5563)", async () => {
+  const items = [schedule("automation-a", "Alpha")];
+  const fixture = await mountFixture(items);
+  try {
+    items[0] = schedule("automation-a", "Renamed Elsewhere");
+    assert.doesNotMatch(fixture.container.textContent ?? "", /Renamed Elsewhere/);
+    let refreshed: boolean | undefined;
+    await act(async () => { refreshed = await refreshConnection(); });
+    assert.equal(refreshed, true);
+    assert.match(fixture.container.textContent ?? "", /Renamed Elsewhere/);
+
+    await fixture.replaceClient({ automations: async () => { throw new Error("unreachable"); } });
+    await act(async () => { refreshed = await refreshConnection(); });
+    assert.equal(refreshed, false);
+  } finally {
+    await unmountFixture(fixture);
+  }
+});
+
+test("a reconnect whose inventory arrives in pages keeps an unsaved draft (#5563)", async () => {
+  const fixture = await mountFixture();
+  try {
+    await openNew(fixture);
+    await setLabeledInput(fixture.container, "Name", "Unsaved Words");
+    const name = () => [...fixture.container.querySelectorAll<HTMLLabelElement>("label")]
+      .find((candidate) => candidate.childNodes[0]?.textContent?.trim() === "Name")?.querySelector("input")?.value;
+    assert.equal(name(), "Unsaved Words");
+    await fixture.pushSnapshotHeader();
+    assert.equal(name(), "Unsaved Words");
+    await fixture.pushRunners(runners);
+    assert.equal(name(), "Unsaved Words");
   } finally {
     await unmountFixture(fixture);
   }

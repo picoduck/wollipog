@@ -16,7 +16,7 @@ import {
   type ProjectSplitActions,
   type ProjectSplitActionsProps,
 } from "./ProjectSplitMenu.js";
-import { PullToRefreshRow } from "./PullToRefresh.js";
+import { PullToRefreshRow } from "./PullRow.js";
 import { SessionGroupMenuItem, SessionGroupName } from "./SessionGroupTabs.js";
 import { SessionsSearchField } from "./SessionsSearch.js";
 import { useRemovedFocus } from "./useRemovedFocus.js";
@@ -315,6 +315,7 @@ export function SessionsAppBar({
           cancelSearch();
         }}
       />
+      <ConnectionLine />
       <TryNowButton />
       <button type="button" className="btn ghost" onClick={cancelSearch}>Cancel</button>
     </div>

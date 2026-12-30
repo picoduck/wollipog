@@ -18,7 +18,7 @@ import { ApiProvider } from "../api-context.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import type { View, ViewNavigation } from "../navigation.js";
-import { StoreProvider } from "../store.js";
+import { StoreProvider, useStoreActions } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { periodLabel } from "../usage-view-model.js";
 import { FeedbackProvider } from "./FeedbackProvider.js";
@@ -1261,8 +1261,13 @@ class FleetSocket implements UiSocket {
 }
 
 let fleetSequence = 0;
+let refreshConnection: ReturnType<typeof useStoreActions>["refreshConnection"];
+function RefreshProbe() {
+  refreshConnection = useStoreActions().refreshConnection;
+  return null;
+}
 /** UsageView under a store that knows `runners`, as it renders in the shell. */
-async function renderWithFleet(client: ApiClient, runners: readonly RunnerView[]) {
+async function renderWithFleet(client: ApiClient, runners: readonly RunnerView[], tab: "api" | null = "api") {
   const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(container as never);
   const root = createRoot(container);
@@ -1279,7 +1284,7 @@ async function renderWithFleet(client: ApiClient, runners: readonly RunnerView[]
   await act(async () => {
     root.render(
       <ApiProvider client={client}>
-        <StoreProvider connection={connection} navigation={navigation}><UsageView tab="api" /></StoreProvider>
+        <StoreProvider connection={connection} navigation={navigation}><RefreshProbe /><UsageView {...(tab ? { tab } : {})} /></StoreProvider>
       </ApiProvider>,
     );
   });
@@ -1311,6 +1316,32 @@ const usageClient = (usage: UsageAggregationResponse, users: UserCostWindows[] =
 /** Each body row of the open Breakdown table, as its cells' text. */
 const breakdownCells = (container: HTMLElement) => [...container.querySelectorAll("#usage-breakdown-panel tbody tr")]
   .map((row) => [...row.children].map((cell) => cell.textContent ?? ""));
+
+test("a pull to refresh waits for the subscriptions on screen (#5563)", async () => {
+  let reads = 0;
+  let release = () => {};
+  const client = {
+    ...usageClient(response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day")),
+    subscriptionUsage: async () => {
+      reads += 1;
+      if (reads > 1) await new Promise<void>((resolve) => { release = resolve; });
+      return { sources: [], staleAfterMs: 600_000, generatedAt: Date.now() };
+    },
+  } as unknown as ApiClient;
+  const view = await renderWithFleet(client, fleet, null);
+  try {
+    const before = reads;
+    let refreshed: boolean | undefined;
+    await act(async () => { void refreshConnection().then((result) => { refreshed = result; }); });
+    await act(async () => { await settleLoad(); });
+    assert.equal(reads, before + 1);
+    assert.equal(refreshed, undefined, "not before the read has answered");
+    await act(async () => { release(); await settleLoad(); });
+    assert.equal(refreshed, true);
+  } finally {
+    await view.unmount();
+  }
+});
 
 test("By Agent and By Machine name what they count, and By Model uses the catalog's names (#3013)", async () => {
   const usage: UsageAggregationResponse = {

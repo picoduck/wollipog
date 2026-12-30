@@ -151,6 +151,7 @@ export function AssistantsView({ threadId, limits, delegation, newThread, rightP
       else setList((previous) => previous.kind === "ready"
         ? previous
         : { kind: "failed", message: cause instanceof Error ? cause.message : String(cause) });
+      return false;
     } finally {
       if (mine === generation.current) {
         reading.current = false;

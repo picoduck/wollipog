@@ -70,7 +70,7 @@ export function useConnectionStatusSource({
   const [since, setSince] = useState(0);
   const [stage, setStage] = useState<"hidden" | "reconnecting" | "offline">("hidden");
   const [attempt, setAttempt] = useState<"open" | "failed" | null>(null);
-  /** An attempt was made in this outage, so going back to "Offline since…" is not news. */
+  /** An attempt was made from "Offline since…", so going back to it is not news. */
   const [tried, setTried] = useState(false);
   /** The line has been on screen in this outage, so its end is worth a word. */
   const [shown, setShown] = useState(false);
@@ -111,9 +111,9 @@ export function useConnectionStatusSource({
   const tryNow = useCallback(() => {
     if (!reconnectNow()) return false;
     setAttempt("open");
-    setTried(true);
+    if (stage === "offline") setTried(true);
     return true;
-  }, [reconnectNow]);
+  }, [reconnectNow, stage]);
 
   const phase: ConnectionPhase = !lost ? (shown && conn === "online" ? "restored" : "idle")
     : stage === "hidden" ? "idle"

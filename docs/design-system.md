@@ -3163,7 +3163,8 @@ the same notice with Reload and Copy Error Details; a page-level error is center
 - **Status line (#5563).** The page's own title says what the connection is doing (`ConnectionLine`,
   `--type-small`, one line). There is no offline banner, and nothing outside the header moves when
   the line appears, changes or leaves. It sits beside the title on wide screens and under it on
-  phones, in every page header, detail bar, the phone Sessions bar and the session bar. The shell
+  phones, in every page header, detail bar, the phone Sessions bar (beside the field in Search) and
+  the session bar. The shell
   owns the one status (`useConnectionStatusSource`), so views never add a "Reconnecting…" line of
   their own.
 
@@ -3963,20 +3964,23 @@ per control, not a global reset. Focus rings are unaffected (§16.1).
 
 The shell is pinned to the screen (§4.1), so a browser never sees a page to pull and its own gesture
 does not run. Wollipog provides its own (`PullToRefresh.tsx`, #5563): a one-finger touch pull down
-from the top of any page that has a page header or detail bar, except an open session.
+from the top of any page that has a page header or detail bar, except an open session. The gesture
+loads after the shell, so it adds nothing to the Inbox's startup.
 
 - **Row.** The pull opens a `.pull-row` directly under the header, which pushes the content down as
   the finger moves: "Pull to Refresh", then "Release to Refresh" once far enough (56px of row). While
   the connection is lost they are "Pull to Reconnect" and "Release to Reconnect". After release the
   row rests at 48px with "Refreshing…" or "Connecting…", reports the result ("Updated just now",
   "Connected", "Couldn't refresh" or "Still can't connect"), and closes.
-- **What it does.** Offline it is Try Now. Online it opens a replacement connection beside the live
-  one, waits for a complete snapshot, then runs the loaders the page registered
-  (`useRefreshLoader`). The live connection is only given up once the new one is ready.
+- **What it does.** Offline it is Try Now. Online the control plane is asked to answer on the live
+  connection, which proves that what it pushes is current, and then the page's own reads run again
+  (`useRefreshLoader`, for every page that reads over HTTP). A connection that stays silent for 10s
+  has died and is given up; one that is delivering is kept. The row says "Updated just now" only when
+  all of that succeeded.
 - **What it keeps.** The route, drafts, selection and unsaved fields: it is never a document reload.
 - **What is not a pull.** A short pull, one that starts away from the top of the page or of any
-  scroller under the finger, a mostly horizontal drag, two fingers, and one that starts in a text
-  field, on a drag handle (`touch-action: none`) or in a session.
+  scroller under the finger, a mostly horizontal drag, a second finger anywhere, and one that starts
+  in a text field, a strip that scrolls sideways, a drag handle (`touch-action: none`) or a session.
 - Results are announced through the shell's one status region (§12.5). Reduced motion removes the
   spinner and the row's transitions; the row still follows the finger.
 - The gesture has no button of its own. Try Now covers a lost connection for keyboards and pointers,

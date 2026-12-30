@@ -241,7 +241,10 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
 
   const loadList = useCallback(() => {
     setListError(null);
-    return refreshList().catch((cause) => setListError((cause as Error).message));
+    return refreshList().catch((cause) => {
+      setListError((cause as Error).message);
+      return false;
+    });
   }, [refreshList]);
   useEffect(() => { void loadList(); }, [loadList]);
 
@@ -253,6 +256,7 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
     setDetailError(null);
     return refreshDetail(skillId).catch((cause) => {
       if (selectedRef.current === skillId) setDetailError({ skillId, message: (cause as Error).message });
+      return false;
     });
   }, [refreshDetail]);
 
@@ -267,7 +271,9 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
     void loadDetail(selectedId);
   }, [selectedId, loadDetail]);
 
-  useRefreshLoader(() => Promise.all([loadList(), selectedId && loadDetail(selectedId), refreshMachines()]));
+  useRefreshLoader(loadList);
+  useRefreshLoader(() => selectedId ? loadDetail(selectedId) : undefined);
+  useRefreshLoader(refreshMachines);
 
   // A group's rule can be the one that skips an agent; its notice then sends the person to Groups.
   // Unreadable rules leave the notice without a fix rather than blaming one of the skill's own.
