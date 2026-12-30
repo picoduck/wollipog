@@ -2511,8 +2511,9 @@ export class SessionManager {
 
   private capacityRevision = 0;
   private capacityAuthority: RunnerCapacityState["authority"] = "runner_local";
-  /** What each stored session contributes to the worktree guards, so neither an Orchestrator launch
-   * nor a protection change scans every retained meta.json (#5371). */
+  /** What each stored session contributes to the worktree guards and which ones have a worktree, so an
+   * Orchestrator launch, a protection change and pull request reconciliation do not scan every
+   * retained meta.json (#5371). */
   private readonly worktreeGuardInventory = new WorktreeGuardInventory(
     (session) => this.managedWorktreeProtections(session));
 
@@ -7154,16 +7155,20 @@ export class SessionManager {
    * journaled: a crash merely leaves the inventory row for the next read-only absence check. */
   private async reconcileMissingWorktrees(meta: SessionMeta): Promise<void> {
     for (const worktree of this.attributedWorktrees(meta)) {
-      if (worktree.source !== "created" || this.active.has(meta.sessionId) ||
-          // Terminal sessions can resume too. Without an explicit retirement request, retain
-          // every missing selection for launch-time recovery rather than using the primary tree.
-          (!!meta.worktreePath && sameWorktreePath(meta.context, meta.worktreePath, worktree.path)) ||
-          this.cleanupJournal.list().some((record) => record.sessionId === meta.sessionId &&
-            record.worktreeId === worktree.id) ||
-          this.launchingSelectionUsesPath(meta.sessionId, meta, worktree.path) ||
-          this.liveWorktreeUsesPath(meta.sessionId, worktree.path) ||
-          this.transitioningProviderUsesPath(meta.sessionId, meta.context, worktree.path) ||
-          this.listedByAnotherSession(meta.sessionId, meta.context, worktree.path)) continue;
+      const held = () => this.active.has(meta.sessionId) ||
+        // Terminal sessions can resume too. Without an explicit retirement request, retain
+        // every missing selection for launch-time recovery rather than using the primary tree.
+        (!!meta.worktreePath && sameWorktreePath(meta.context, meta.worktreePath, worktree.path)) ||
+        this.cleanupJournal.list().some((record) => record.sessionId === meta.sessionId &&
+          record.worktreeId === worktree.id) ||
+        this.launchingSelectionUsesPath(meta.sessionId, meta, worktree.path) ||
+        this.liveWorktreeUsesPath(meta.sessionId, worktree.path) ||
+        this.transitioningProviderUsesPath(meta.sessionId, meta.context, worktree.path);
+      if (worktree.source !== "created" || held()) continue;
+      // Nearly every row's worktree is still there. Only one that is gone is worth asking every
+      // stored session about (#5371). That proof can wait on Git, so what holds the row is asked again.
+      if (!await worktreeIsAbsent(meta.repoPath, worktree.path, { context: meta.context })) continue;
+      if (held() || this.listedByAnotherSession(meta.sessionId, meta.context, worktree.path)) continue;
       const leaseOwner = `${this.lockOwner}:missing:${randomUUID()}`;
       if (!this.store.acquireWorktreeLease(meta.sessionId, leaseOwner)) continue;
       try {
@@ -7223,17 +7228,14 @@ export class SessionManager {
     }
   }
 
-  async reconcileWorktreePullRequests(
-    options: { replayDeferredRetirements?: boolean; sessions?: readonly SessionMeta[] } = {},
-  ): Promise<void> {
+  async reconcileWorktreePullRequests(options: { replayDeferredRetirements?: boolean } = {}): Promise<void> {
     if (this.worktreePullRequestReconciling || this.shuttingDown) return;
     this.worktreePullRequestReconciling = true;
     try {
-      const candidates = (options.sessions ?? this.store.listSessions()).filter((candidate) =>
-        candidate.worktreePath != null || (candidate.worktrees?.length ?? 0) > 0,
-      );
+      // This only names the sessions to look at: each is read again before anything is decided.
+      const candidates = this.guardInventory().sessionsWithWorktrees();
       const unlinked = candidates.flatMap((candidate) => {
-        const meta = options.sessions ? candidate : this.store.readMeta(candidate.sessionId);
+        const meta = this.store.readMeta(candidate.sessionId);
         if (!meta || !this.sessionCanOpen(candidate.sessionId)) return [];
         return this.attributedWorktrees(meta)
           // An attached worktree (one a person or an agent attached, or a switch reused) is linked too,
@@ -8697,7 +8699,7 @@ export class SessionManager {
     // Startup already scheduled every pending record above, including records without a session
     // row and force cleanups. Only later periodic passes should sweep them again. Keep this at
     // the scheduling boundary: awaiting rollback/deletion callers must run their own reaper.
-    void this.reconcileWorktreePullRequests({ replayDeferredRetirements: false, sessions: reconciledSessions });
+    void this.reconcileWorktreePullRequests({ replayDeferredRetirements: false });
     this.resumeProviderAuthDismissals(reconciledSessions);
     // Keep archive/index work out of synchronous startup and provider command paths. One bounded
     // pass shortly after startup plus the periodic timer gradually drains legacy oversized logs.

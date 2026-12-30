@@ -33,8 +33,9 @@ function attributionReadsFilesystem(session: GuardedSession): boolean {
 }
 
 /**
- * What every stored session contributes to the managed-worktree guards, kept in step with the store
- * instead of rescanning it for each protection change (#5371).
+ * What every stored session contributes to the managed-worktree guards, and which sessions have a
+ * worktree at all, kept in step with the store instead of rescanning it for each protection change or
+ * pull request reconciliation (#5371).
  *
  * The runner holds the data-directory lease, so its own store is the only writer, and the store
  * reports each metadata write and each removed session. A session stays until its files are gone: a
@@ -93,6 +94,13 @@ export class WorktreeGuardInventory {
 
   orchestrators(): GuardedSession[] {
     return this.oldestFirst().map((entry) => entry.session).filter((session) => isOrchestratorLaunch(session));
+  }
+
+  /** Every session with a selected or recorded worktree, oldest first, whoever created the worktree. A
+   * deleted session is included until its files are gone. */
+  sessionsWithWorktrees(): GuardedSession[] {
+    return this.oldestFirst().map((entry) => entry.session)
+      .filter((session) => session.worktreePath != null || (session.worktrees?.length ?? 0) > 0);
   }
 
   /** Session ids break ties, so the order never depends on how the inventory was built. */
