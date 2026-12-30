@@ -16,8 +16,6 @@ const RESISTANCE = 0.55;
 const RING_RADIUS = 17;
 const RING_LENGTH = 2 * Math.PI * RING_RADIUS;
 const MIN_BUSY_MS = 500;
-/** A connection that answers and then stalls must not leave the row open. */
-const MAX_BUSY_MS = 20_000;
 const DONE_MS = 900;
 const FAILED_MS = 1_600;
 /** Matches `.pull-row`'s height transition in styles.css. */
@@ -120,11 +118,10 @@ export function PullToRefresh({ mainRef, online, enabled, onRefresh, onChange }:
       running = true;
       setRow({ phase: "running", label: asked.running });
       resize(REST_HEIGHT, 0.75);
-      const [ok] = await Promise.all([
-        Promise.race([latest.current.onRefresh(), wait(MAX_BUSY_MS).then(() => false)]),
-        wait(MIN_BUSY_MS),
-      ]);
+      const [refreshed] = await Promise.all([latest.current.onRefresh(), wait(MIN_BUSY_MS)]);
       if (disposed) return;
+      // The new connection can be gone again by the time the row says how it went.
+      const ok = refreshed && latest.current.online;
       setRow(ok ? { phase: "done", label: asked.done } : { phase: "failed", label: asked.failed });
       resize(REST_HEIGHT, 1);
       await wait(ok ? DONE_MS : FAILED_MS);

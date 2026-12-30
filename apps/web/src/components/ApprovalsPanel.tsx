@@ -35,7 +35,7 @@ export function ApprovalsPanel({ policyId }: { policyId?: string }) {
   const [attempt, setAttempt] = useState(0);
   const [showSkeleton, setShowSkeleton] = useState(false);
 
-  /** Only the newest read counts, and none that started before a save. */
+  /** Only the newest read counts. */
   const generation = useRef(0);
   const read = useCallback(async () => {
     const mine = ++generation.current;
@@ -65,12 +65,13 @@ export function ApprovalsPanel({ policyId }: { policyId?: string }) {
   }, [read, attempt]);
 
   const onSaved = useCallback((saved: GovernancePolicy) => {
-    generation.current += 1;
     setLoad((current) => current.status !== "ready" ? current : {
       ...current,
       policies: [...current.policies.filter((policy) => policy.policyId !== saved.policyId), saved],
     });
-  }, []);
+    // Replaces a read that started before the save, which would undo it on screen.
+    void read();
+  }, [read]);
 
   useScrollToPolicy(policyId, load.status === "ready");
 

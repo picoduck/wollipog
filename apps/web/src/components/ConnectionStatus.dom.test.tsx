@@ -398,6 +398,28 @@ test("pulling down past the threshold refreshes, waits for the new connection, a
   });
 });
 
+test("a pull waits out a slow inventory, and does not report a connection that is gone again", async () => {
+  await withView({}, async (view) => {
+    await view.drag(".content", 200);
+    await advance(6_000);
+    await view.online(view.latest(), { sessionsComplete: false });
+    for (let page = 0; page < 3; page += 1) {
+      await advance(6_000);
+      assert.equal(view.pull()!.textContent, "Refreshing…");
+      await view.push({ type: "session_snapshot_page", sessions: [], complete: page === 2 });
+    }
+    await advance(0);
+    assert.equal(view.pull()!.textContent, "Updated just now");
+  });
+  await withView({}, async (view) => {
+    await view.drag(".content", 200);
+    await view.online();
+    await view.fail(view.latest(), 1013);
+    await advance(500);
+    assert.equal(view.pull()!.textContent, "Couldn't refresh");
+  });
+});
+
 test("while disconnected a pull reconnects and reports how that went", async () => {
   await withView({}, async (view) => {
     await view.lose(11_000);

@@ -227,9 +227,11 @@ export function useSubscriptionUsage(active = true) {
         ? await refreshEveryMachine(account.targets, api.refreshSubscriptionUsage)
         : await api.refreshSubscriptionUsage(undefined);
       if (!mounted.current) return;
-      dataRef.current = refreshed;
       lastAutoAttempt.current = null;
-      setData(refreshed);
+      if (!dataRef.current || refreshed.generatedAt >= dataRef.current.generatedAt) {
+        dataRef.current = refreshed;
+        setData(refreshed);
+      }
       setError(null);
       const result = refreshed.refresh;
       if (result?.attempted === 0) {

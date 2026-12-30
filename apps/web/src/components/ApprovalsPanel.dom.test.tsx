@@ -307,6 +307,21 @@ test("a reconnect reads the policies again and keeps the ones on screen when tha
   await replaceConnection();
   await snapshot();
   assert.equal(api.loads, 3);
+
+  // A first page that never completes, then a retry: the read waits for the connection.
+  const header = () => act(async () => {
+    socket.onmessage?.({ data: JSON.stringify({ type: "snapshot", runners: [], sessions: [], sessionsComplete: false }) });
+  });
+  await replaceConnection();
+  await header();
+  await settle();
+  assert.equal(api.loads, 4);
+  await act(async () => { socket.onclose?.({ code: 1006 }); });
+  await act(async () => { void reconnect(); });
+  await settle();
+  assert.equal(api.loads, 4, "not while the retry is still opening");
+  await snapshot();
+  assert.equal(api.loads, 5);
   assert.match(container.textContent ?? "", /Added Elsewhere/);
   assertNoDomNode(container.querySelector(".notice"));
   await unmount();
