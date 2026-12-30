@@ -1,6 +1,6 @@
 import { useAccountEmailPrivacy } from "../account-email-privacy.js";
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { State, useSnapshotState } from "./State.js";
+import { State, useOnReconnect } from "./State.js";
 import { runnerSupportsProtocol, type RunnerView, type SkillDriftState, type SkillFile, type SkillInvocationPolicy } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
 import { useStoreActions, useStoreSelector } from "../store.js";
@@ -267,17 +267,11 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
     loadDetail(selectedId);
   }, [selectedId, loadDetail]);
 
-  // The library is read over HTTP, so a reconnect may have missed changes. The machines are read
-  // again with the runners it delivers.
-  const { offline } = useSnapshotState();
-  const wasOffline = useRef(offline);
-  useEffect(() => {
-    if (wasOffline.current && !offline) {
-      loadList();
-      if (selectedRef.current) loadDetail(selectedRef.current);
-    }
-    wasOffline.current = offline;
-  }, [offline, loadList, loadDetail]);
+  // The machines are read again with the runners a reconnect delivers.
+  useOnReconnect(() => {
+    loadList();
+    if (selectedId) loadDetail(selectedId);
+  });
 
   // A group's rule can be the one that skips an agent; its notice then sends the person to Groups.
   // Unreadable rules leave the notice without a fix rather than blaming one of the skill's own.

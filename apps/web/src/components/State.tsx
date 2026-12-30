@@ -1,4 +1,4 @@
-import React, { useId, useState, type ReactNode } from "react";
+import React, { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useOptionalStoreSelector } from "../store.js";
 import { Notice } from "./Notice.js";
 import { Spinner } from "./common.js";
@@ -21,6 +21,31 @@ export function useSnapshotState(): { offline: boolean; loading: boolean } {
     offline: conn === "offline" || conn === "unauthorized" || (loaded === true && conn === "connecting"),
     loading: !loaded,
   };
+}
+
+/**
+ * Whether a snapshot has loaded since this mounted. A reconnect may deliver the sessions in pages, and
+ * until the last one `snapshotLoaded` is false again. Projects and machines arrive with the first
+ * frame, so a page about them keeps what it shows, and what is half-typed in it, meanwhile.
+ */
+export function useSnapshotEverLoaded(): boolean {
+  const loaded = useOptionalStoreSelector((state) => state.snapshotLoaded) ?? true;
+  const [ever, setEver] = useState(loaded);
+  if (loaded && !ever) setEver(true);
+  return loaded || ever;
+}
+
+/** Runs `read` when the connection is back, for what a page reads over HTTP: it may have missed
+ * changes. Pull to refresh relies on it too, since it replaces the connection (§15.4). */
+export function useOnReconnect(read: () => void): void {
+  const { offline } = useSnapshotState();
+  const latest = useRef(read);
+  useLayoutEffect(() => { latest.current = read; });
+  const wasOffline = useRef(offline);
+  useEffect(() => {
+    if (wasOffline.current && !offline) latest.current();
+    wasOffline.current = offline;
+  }, [offline]);
 }
 
 export interface StateProps {

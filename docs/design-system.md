@@ -3973,8 +3973,8 @@ loads after the shell, so it adds nothing to the Inbox's startup.
   row rests at 48px with "Refreshing…" or "Connecting…", reports the result ("Updated just now",
   "Connected", "Couldn't refresh" or "Still can't connect"), and closes.
 - **What it does.** Offline it is Try Now. Online it replaces the connection with a new one, so
-  everything the control plane pushes arrives again, pages that read over HTTP read again as after any
-  reconnect, and a connection that died silently is found. Last-known content dims meanwhile, as it
+  everything the control plane pushes arrives again, pages that list what they read over HTTP read it
+  again as after any reconnect (`useOnReconnect`; a form keeps its values), and a connection that died silently is found. Last-known content dims meanwhile, as it
   does whenever the connection is away (§12.5). The row says "Updated just now" once the new
   connection has delivered; a page's own failed read shows where that page always shows it.
 - **What it keeps.** The route, drafts, selection and unsaved fields: it is never a document reload.

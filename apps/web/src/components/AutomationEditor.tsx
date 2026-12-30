@@ -43,7 +43,7 @@ import { AutomationsIcon } from "./Icons.js";
 import { Notice } from "./Notice.js";
 import { DetailBar } from "./PageHeader.js";
 import { SaveBar } from "./SaveBar.js";
-import { State } from "./State.js";
+import { State, useSnapshotEverLoaded } from "./State.js";
 import { Checkbox, ChoiceRows, Select, type ChoiceRowOption, type SelectOption } from "./ui/ChoiceControls.js";
 
 type ActionKind = AutomationAction["kind"];
@@ -158,9 +158,7 @@ export function AutomationEditor({ route }: { route: AutomationEditorRoute }) {
   const api = useApi();
   const { navigate } = useStoreActions();
   // Once: a reconnect loads the inventory again, and the form keeps its unsaved changes meanwhile.
-  const snapshotLoaded = useStoreSelector((state) => state.snapshotLoaded);
-  const [everLoaded, setEverLoaded] = useState(snapshotLoaded);
-  if (snapshotLoaded && !everLoaded) setEverLoaded(true);
+  const everLoaded = useSnapshotEverLoaded();
   const automationId = route.kind === "edit" ? route.automationId : null;
   const [stored, setStored] = useState<
     | { state: "loading" }

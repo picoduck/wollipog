@@ -10,6 +10,8 @@ import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import { approvalsPolicyAnchorId } from "../navigation.js";
 import { QUESTION_RESPONSE_STYLE_STORAGE_KEY } from "../question-response-style.js";
+import { StoreProvider, useStoreActions } from "../store.js";
+import type { UiConnectionRuntime, UiSocket } from "../ui-transport.js";
 import { ApprovalsPanel } from "./ApprovalsPanel.js";
 import { BehaviorPanel } from "./SettingsView.js";
 
@@ -270,6 +272,44 @@ test("a failed load is one danger notice with Retry at the top, and Answering Qu
   assert.equal(api.loads, 2);
   assertNoDomNode(container.querySelector(".notice"), "the notice leaves once the policies load");
   assert.ok(group(container, "Tool Policies"));
+});
+
+test("a reconnect reads the policies again and keeps the ones on screen when that fails (#5563)", async () => {
+  const policies = [...TOOL_POLICIES];
+  const api = stub(policies);
+  let socket!: UiSocket;
+  const connection: UiConnectionRuntime = {
+    instanceId: "approvals", runtimeKey: "approvals:1", close() {},
+    createSocket: () => socket = { readyState: 1, onopen: null, onmessage: null, onclose: null, onerror: null, send() {}, close() {} },
+  };
+  const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 0)); });
+  const snapshot = async () => {
+    await act(async () => { socket.onmessage?.({ data: JSON.stringify({ type: "snapshot", runners: [], sessions: [] }) }); });
+    await settle();
+  };
+  let reconnect!: () => Promise<boolean>;
+  function Reconnect() {
+    reconnect = useStoreActions().refreshConnection;
+    return null;
+  }
+  const replaceConnection = () => act(async () => { void reconnect(); });
+  const { container, unmount } = await mount(
+    <StoreProvider connection={connection}><Reconnect /><ApprovalsPanel /></StoreProvider>, api.client);
+  await snapshot();
+  assert.doesNotMatch(container.textContent ?? "", /Added Elsewhere/);
+
+  policies.push(policy({ policyId: "added", name: "Added Elsewhere", scope: { toolName: "Bash" } }));
+  await replaceConnection();
+  await snapshot();
+  assert.match(container.textContent ?? "", /Added Elsewhere/);
+
+  api.failLoads = 1;
+  await replaceConnection();
+  await snapshot();
+  assert.equal(api.loads, 3);
+  assert.match(container.textContent ?? "", /Added Elsewhere/);
+  assertNoDomNode(container.querySelector(".notice"));
+  await unmount();
 });
 
 test("a linked policy id brings its row into view and focus", async () => {

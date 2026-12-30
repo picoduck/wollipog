@@ -1,5 +1,5 @@
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { State, useSnapshotState } from "./State.js";
+import { State, useSnapshotState, useSnapshotEverLoaded } from "./State.js";
 import { TabList } from "./Tabs.js";
 import {
   type IdentityAdministrationView,
@@ -192,7 +192,8 @@ function connectionsPageClass(section: ConnectionSection): string {
 export function RunnersView() {
   const api = useApi();
   const { runners, boxes, sessions, view, navigate } = useStore();
-  const snapshot = useSnapshotState();
+  const { offline } = useSnapshotState();
+  const snapshot = { offline, loading: !useSnapshotEverLoaded() };
   const instances = useInstances();
   const bundledLocalRunner = hasBundledLocalRunner();
   const [onboarding, setOnboarding] = useState<"local" | "manual" | null>(null);

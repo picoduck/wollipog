@@ -1344,6 +1344,33 @@ test("a reconnect reads the subscriptions on screen again (#5563)", async () => 
   }
 });
 
+test("a By Person read that started before a reconnect can't replace the one after it (#5563)", async () => {
+  const person = (userName: string): UserCostWindows => ({ userId: userName, userName, todayUsd: 1, last7DaysUsd: 1,
+    last30DaysUsd: 1, dailyBudgetUsd: null });
+  const answers: ((users: UserCostWindows[]) => void)[] = [];
+  const client = {
+    ...usageClient(response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day")),
+    usageUsers: () => new Promise((resolve) => { answers.push((users) => resolve({ users })); }),
+  } as unknown as ApiClient;
+  const view = await renderWithFleet(client, fleet);
+  try {
+    await act(async () => { view.socket.onclose?.({ code: 1006 }); });
+    await act(async () => { void refreshConnection(); });
+    await act(async () => {
+      view.socket.push({ type: "snapshot", runners: fleet, boxes: [], sessions: [] } as unknown as UiSnapshotMessage);
+      await settleLoad();
+    });
+    assert.equal(answers.length, 2);
+    await chooseBreakdown(view.container, "By Person");
+    await act(async () => { answers[1]!([person("After")]); await settleLoad(); });
+    await act(async () => { answers[0]!([person("Before")]); await settleLoad(); });
+    assert.match(view.container.textContent ?? "", /After/);
+    assert.doesNotMatch(view.container.textContent ?? "", /Before/);
+  } finally {
+    await view.unmount();
+  }
+});
+
 test("By Agent and By Machine name what they count, and By Model uses the catalog's names (#3013)", async () => {
   const usage: UsageAggregationResponse = {
     ...response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day"),

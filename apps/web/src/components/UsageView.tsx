@@ -66,7 +66,7 @@ import { useColumnAtLeast } from "./usePanelWidth.js";
 import { BudgetHistoryDialog } from "./BudgetHistoryDialog.js";
 import { Notice } from "./Notice.js";
 import { StaleContent } from "./StaleContent.js";
-import { State, useSnapshotState } from "./State.js";
+import { State, useSnapshotState, useOnReconnect } from "./State.js";
 import { BusyButton } from "./ui/BusyButton.js";
 
 const RANGES = [7, 30, 90, 365] as const;
@@ -524,9 +524,12 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
     }
   };
 
+  const usersGeneration = useRef(0);
   const loadUsers = useCallback(async () => {
+    const generation = ++usersGeneration.current;
     // Settled apart, so a people list that fails never withholds the budget Budget and History needs.
     const [budget, list] = await Promise.allSettled([api.usageDailyBudget(), api.usageUsers()]);
+    if (generation !== usersGeneration.current) return;
     if (budget.status === "fulfilled") setDailyBudget(budget.value.dailyBudget);
     if (list.status === "fulfilled") setUsers(list.value.users);
     const failure = budget.status === "rejected" ? budget : list.status === "rejected" ? list : null;
@@ -541,14 +544,10 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
 
   // Back online, the figures kept while disconnected are reloaded: they may be out of date, and a
   // request that failed while the plane was unreachable never said so.
-  const wasOffline = useRef(offline);
-  useEffect(() => {
-    if (wasOffline.current && !offline) {
-      void load(daysRef.current, granularityRef.current);
-      void loadUsers();
-    }
-    wasOffline.current = offline;
-  }, [offline, load, loadUsers]);
+  useOnReconnect(() => {
+    void load(daysRef.current, granularityRef.current);
+    void loadUsers();
+  });
 
   /** A saved budget shows in By Person's sentence at once, and its rows reload with the new limit. */
   const budgetSaved = (budget: UsageDailyBudgetPolicy) => {

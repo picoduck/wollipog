@@ -3123,7 +3123,7 @@ function supersedePaletteCatalog(msg: ControlPlaneToUi): void {
 
 const StoreContext = createContext<Store | null>(null);
 
-/** How long an attempt a person asked for may go unanswered before it counts as failed (§12.5). */
+/** How long a connection a person asked for may stay silent before it counts as failed (§12.5). */
 export const REQUESTED_ATTEMPT_MS = 10_000;
 
 const defaultUiConnection = createBrowserUiConnection({
@@ -3207,21 +3207,17 @@ export function StoreProvider({
       window.clearTimeout(timer);
       settle(ok);
     };
+    // A browser can leave a silent connection open for minutes, and closing it can wait as long for the
+    // peer, so its end is reported here instead. One that is still delivering may take its time.
+    const silenceTimer = () => window.setTimeout(() => {
+      const lost = wsRef.current?.onclose;
+      discardSocket(wsRef.current);
+      lost?.({ code: 1006 });
+    }, REQUESTED_ATTEMPT_MS);
     const awaitConnection = (): Promise<boolean> => {
       let settle!: (ok: boolean) => void;
       const result = new Promise<boolean>((resolve) => { settle = resolve; });
-      request = {
-        result, settle,
-        timer: window.setTimeout(() => {
-          // It has answered and is still delivering, so only the wait ends.
-          if (store.getState().conn === "online") return settleRequest(false);
-          // A browser can leave an unanswered attempt open for minutes, and closing it can wait as long
-          // for the peer, so its end is reported here instead.
-          const lost = wsRef.current?.onclose;
-          discardSocket(wsRef.current);
-          lost?.({ code: 1006 });
-        }, REQUESTED_ATTEMPT_MS),
-      };
+      request = { result, settle, timer: silenceTimer() };
       return result;
     };
     const subscriptionSync = new UiSubscriptionSynchronizer();
@@ -3342,6 +3338,10 @@ export function StoreProvider({
           }
           store.receiveFrame(msg, Date.now());
           if (request && store.getState().inventoryCurrent) settleRequest(true);
+          else if (request) {
+            window.clearTimeout(request.timer);
+            request.timer = silenceTimer();
+          }
           if (msg.type === "assistant_thread_upsert") announceAssistantThread(msg.thread);
           const sessions: readonly SessionView[] = msg.type === "snapshot" || msg.type === "session_snapshot_page"
             ? msg.sessions

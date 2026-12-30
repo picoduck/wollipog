@@ -355,14 +355,22 @@ test("a refresh that gets no answer ends within 10s, and a later one starts afre
   });
   await withView({}, async (view) => {
     const partial = await refresh(view);
+    await advance(6_000);
     await view.online(view.latest(), { sessionsComplete: false });
-    await advance(10_000);
-    assert.equal(partial(), false);
-    assert.equal(view.conns.at(-1), "online", "a connection that has answered stays");
+    await advance(6_000);
+    await view.push({ type: "session_snapshot_page", sessions: [], complete: false });
+    await advance(9_900);
+    assert.equal(partial(), undefined, "a connection that is delivering may take its time");
+    assert.equal(view.conns.at(-1), "online");
+    await advance(100);
+    assert.equal(partial(), false, "one that stalls midway is given up");
+    assert.equal(view.conns.at(-1), "offline");
+    await advance(1_500);
+    await view.online();
+    assert.equal(view.sockets.length, 3, "and one retry recovers it");
     const again = await refresh(view);
     await view.online();
     assert.equal(again(), true);
-    assert.equal(view.sockets.length, 3);
   });
   await withView({}, async (view) => {
     const refused = await refresh(view);
