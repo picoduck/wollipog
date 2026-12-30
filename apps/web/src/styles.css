@@ -1522,6 +1522,157 @@ kbd {
   .main:has(> .notice.page-banner) .detail-bar { height: var(--bar-h); }
 }
 
+/* ------------------------- Connection status line ------------------------
+   docs/design-system.md §12.5: the state of the connection, in the page's own title. Beside the title
+   on wider screens and under it on phones, always inside the header's height, so nothing outside the
+   header moves when it appears or leaves. Where the header is narrow the time drops out first: its
+   part wraps to a second line that the box, one line tall, does not show. */
+.page-title-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  min-width: 0;
+}
+.page-title-row > .page-title { min-width: 0; }
+.topbar-heading { flex: 1; min-width: 0; }
+.connection-line,
+.detail-bar-heading > .connection-line {
+  display: flex;
+  flex: 0 4 auto;
+  flex-wrap: wrap;
+  column-gap: 0.3em;
+  min-width: 0;
+  height: 16px;
+  overflow: hidden;
+  color: var(--text-dim);
+  font: var(--type-small);
+  white-space: nowrap;
+  animation: connection-line-enter var(--dur-slow) var(--ease-out);
+}
+.connection-line > span {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+/* The session title shrinks before anything else in its bar; the line gives way before the title. */
+.session-bar > .connection-line {
+  flex-shrink: 4000;
+  min-width: var(--space-16);
+}
+.connection-line:is([data-phase="offline"], [data-phase="failed"]) { color: var(--yellow); }
+.connection-line[data-phase="restored"] {
+  color: var(--green);
+  animation: connection-line-leave var(--dur-base) var(--ease-out) 1.82s forwards;
+}
+.icon-btn.connection-try-now { color: var(--yellow); }
+.connection-try-now[aria-busy="true"] > svg { animation: spin 0.9s linear infinite; }
+@keyframes connection-line-enter { from { opacity: 0; transform: translateY(4px); } }
+@keyframes connection-line-leave { to { opacity: 0; } }
+
+/* ---------------------------- Pull to refresh ----------------------------
+   docs/design-system.md §15.4: the row a pull opens under the header. PullToRefresh.tsx sets its
+   height as the finger moves; CSS only settles it. It opens from the header's own edge, so it takes
+   back the header's bottom margin and leaves the same one under itself. */
+.pull-row,
+.page.fill > .pull-row {
+  display: flex;
+  flex: none;
+  flex-direction: column;
+  justify-content: flex-end;
+  height: 0;
+  overflow: hidden;
+  color: var(--text-dim);
+  font: var(--type-label);
+  transition: height var(--dur-base) var(--ease-out);
+}
+.pull-row[data-phase="pulling"] { transition: none; }
+.page:not(.fill) > .page-header + .pull-row {
+  margin-top: calc(-1 * var(--space-6));
+  margin-bottom: var(--space-6);
+}
+.pull-row-content {
+  display: flex;
+  flex: 1 0 48px;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+}
+.pull-row-mark {
+  position: relative;
+  display: grid;
+  width: 40px;
+  height: 40px;
+  place-items: center;
+}
+.pull-row-mark > .brand-mark { width: 20px; height: 20px; border-radius: var(--radius-xs); }
+.pull-row-ring { position: absolute; inset: 0; }
+.pull-row-ring > circle {
+  fill: none;
+  stroke: var(--border);
+  stroke-width: 2.5;
+}
+.pull-row-ring > .pull-row-ring-fill {
+  stroke: var(--accent);
+  stroke-linecap: round;
+  transform: rotate(-90deg);
+  transform-origin: center;
+}
+.pull-row[data-phase="running"] .pull-row-ring { animation: spin 0.9s linear infinite; }
+.pull-row[data-phase="done"] .pull-row-ring-fill { stroke: var(--green); }
+.pull-row[data-phase="failed"] { color: var(--yellow); }
+.pull-row[data-phase="failed"] .pull-row-ring-fill { stroke: var(--yellow); }
+
+@media (max-width: 760px) {
+  /* 24px of title and 16px of line fit the 48px bar: the title moves up for the line to sit under it. */
+  :is(.page-title-row, .topbar-heading, .detail-bar-heading, .sessions-group-heading) {
+    transition: padding-bottom var(--dur-base) var(--ease-out);
+  }
+  :is(.page-title-row, .detail-bar-heading, .sessions-group-heading) { position: relative; }
+  :is(.page-title-row, .topbar-heading, .detail-bar-heading):has(> .connection-line) { padding-bottom: var(--space-4); }
+  /* In the flow: a positioned heading would cover the touch target Back borrows beside it. */
+  .topbar-heading > .connection-line {
+    margin-bottom: calc(-1 * var(--space-4));
+    pointer-events: none;
+  }
+  :is(.page-title-row, .detail-bar-heading, .sessions-group-heading) > .connection-line {
+    position: absolute;
+    bottom: 0;
+    inset-inline-start: 0;
+    max-width: 100%;
+    pointer-events: none;
+  }
+  /* A title that is itself a control keeps its full height, so only its text moves. */
+  :is(.sessions-group-picker, .assistant-bar-title .detail-bar-title) {
+    transition: padding-bottom var(--dur-base) var(--ease-out);
+  }
+  .sessions-group-heading:has(> .connection-line) > .sessions-group-picker,
+  .detail-bar-heading:has(> .connection-line) > .assistant-bar-title .detail-bar-title { padding-bottom: var(--space-4); }
+  .detail-bar-heading:has(> .connection-line):has(> .assistant-bar-title) { padding-bottom: 0; }
+  .detail-bar-heading:has(> .assistant-bar-title):has(> .connection-line) > .detail-bar-status { margin-bottom: 16px; }
+  :is(.sessions-group-heading, .detail-bar-heading:has(> .assistant-bar-title)) > .connection-line {
+    bottom: calc((var(--control-h) - 40px) / 2);
+  }
+  .page:not(.fill) > .page-header + .pull-row {
+    margin-top: calc(-1 * var(--space-4));
+    margin-bottom: var(--space-4);
+  }
+}
+.page.archive-view:not(.fill) > .page-header + .pull-row {
+  margin-top: calc(-1 * var(--space-2));
+  margin-bottom: var(--space-2);
+}
+@media (prefers-reduced-motion: reduce) {
+  .connection-line,
+  .detail-bar-heading > .connection-line,
+  .connection-line[data-phase="restored"],
+  .connection-try-now[aria-busy="true"] > svg,
+  .pull-row[data-phase="running"] .pull-row-ring { animation: none; }
+  .pull-row,
+  .page.fill > .pull-row,
+  :is(.page-title-row, .topbar-heading, .detail-bar-heading, .sessions-group-heading),
+  :is(.sessions-group-picker, .assistant-bar-title .detail-bar-title) { transition: none; }
+}
+
 /* ----------------------------- Master-detail ------------------------------
    docs/design-system.md §6: a list pane beside the selected item's detail, filling the height under
    the page header inside a `.page.full.fill` page. Agent Skills is the first consumer; Projects and
@@ -2087,10 +2238,8 @@ button.status { cursor: pointer; }
 .notice-body > p + p { margin-top: var(--space-1); }
 /* Secondary facts under the body: an attempt count, a raw reason. */
 .notice-meta { color: var(--text-dim); font: var(--type-small); }
-/* Raw detail stays behind a disclosure: one sentence in the notice, the rest on request (§13.2). */
-.notice-details > summary { color: var(--text-dim); cursor: pointer; }
-.notice-details[open] > summary { margin-bottom: var(--space-1); }
-/* Opened by the action row's Show Details. */
+/* Raw detail stays behind a disclosure: one sentence in the notice, the rest on request (§13.2).
+   Opened by the action row's Show Details. */
 .notice-details-body { display: grid; gap: var(--space-2); min-width: 0; margin-top: var(--space-1); }
 .notice-details-body > p { margin: 0; }
 /* A render failure stands in for the view it replaced, at the top left of the content area. */
@@ -11429,7 +11578,6 @@ textarea {
 }
 /* The tab's one line before its lists can load: Reconnecting…, or waiting to be paired. */
 .state.access-state { padding-top: 0; }
-.access-state + .is-stale { margin-top: var(--space-6); }
 .skeleton.access-skeleton {
   gap: 0;
   min-height: 0;
@@ -12243,16 +12391,14 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   .held-children .facts > div + div > dt { margin-top: var(--space-2); }
 }
 
-/* The Sessions notice and Reconnecting line (#2221, §13.2, §6.3): inset at the
-   list's edges and 8px from the top as the rows are. Together they take whole stacked-list rows. */
-.inbox-list-head,
+/* The Sessions notices (#2221, §13.2, §6.3): inset at the list's edges and 8px from the top as the
+   rows are. They take whole stacked-list rows. */
 .inbox-list-notices {
   display: grid;
   flex: none;
   gap: var(--space-2);
   padding: var(--space-2) var(--space-3) 0;
 }
-.inbox-list-head:empty,
 .inbox-list-notices:has(> .inbox-notice-errors:only-child:empty) { display: none; }
 .inbox-notice-errors { display: contents; }
 .campaign-closure-report-material {
@@ -12332,7 +12478,6 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
 }
 .history-settings-grid .ui-select-trigger { height: auto; }
-.inbox-list-head > .inbox-list-status { padding: 0; }
 /* Late library recommendations take space from the bottom, preserving the phone's top rows.
    Cap and scroll the slot so the list/Board/state keeps room even with a short visual viewport. */
 @media (max-width: 760px) {
@@ -12467,8 +12612,6 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   }
   .machine-settings-delete-note { text-align: center; }
 }
-
-.list-reconnecting { margin-bottom: var(--space-3); }
 
 /* ------------------------------- Dialog ---------------------------------- */
 /* One dialog anatomy (docs/design-system.md §7). Every dialog is portalled to <body>: the backdrop
@@ -14697,12 +14840,12 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
    swaps the row for the full-width field and Cancel. While Snoozed is on, a strip under the bar
    says so and offers Show Active, whose button makes it 44px on touch. */
 .page-header.sessions-app-bar { margin-bottom: 0; }
+.sessions-group-heading { flex: 1; min-width: 0; }
 .sessions-group-picker {
   display: flex;
-  flex: 1;
   align-items: center;
   gap: var(--space-1);
-  min-width: 0;
+  width: 100%;
   height: var(--control-h);
   padding: 0;
   border: 0;
@@ -15248,8 +15391,8 @@ button.chip[aria-pressed="true"] { background: var(--surface-selected); }
   display: grid;
   padding-top: var(--space-12);
 }
-/* A neutral line above the list (§12.3, §12.5): "Loading 8 sessions…" over the skeleton, or
-   "Reconnecting…" over the last-known rows. It takes list height, as a notice does. */
+/* A neutral line above the list (§12.3): "Loading 8 sessions…" over the skeleton. It takes list
+   height, as a notice does. */
 .inbox-list-status {
   flex: none;
   margin: 0;

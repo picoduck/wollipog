@@ -442,13 +442,8 @@ export function OutboundEventSubscriptions({
 
   let body: ReactNode;
   if (reconnecting) {
-    // The last-known rows stay, dimmed and still operable, under one line that says why (§12.5).
-    body = (
-      <>
-        <Notice compact tone="neutral" role="status">Reconnecting…</Notice>
-        {subscriptions.length > 0 && rows(true)}
-      </>
-    );
+    // The last-known rows stay, dimmed and still operable; the header's line says why (§12.5).
+    body = subscriptions.length > 0 ? rows(true) : <State variant="offline">Reconnecting…</State>;
   } else if (!loaded && !loadError) {
     body = <SubscriptionsSkeleton />;
   } else if (empty) {

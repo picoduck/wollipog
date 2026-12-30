@@ -36,6 +36,7 @@ import {
   useAccessibleMenu,
   useDismissiblePopover,
 } from "./interactions.js";
+import { ConnectionLine, TryNowButton } from "./ConnectionStatus.js";
 import { MenuItem, MenuNote, MenuSeparator, MenuSurface } from "./Menu.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { TranscriptShareDialog } from "./TranscriptShareDialog.js";
@@ -749,6 +750,7 @@ export function SessionHeader({
             <SessionTypeIcon session={session} />
             {displayTitle}
           </h1>
+          <ConnectionLine />
         </>
       )}
       <SessionStatusButton
@@ -788,6 +790,8 @@ export function SessionHeader({
         {visibleBackgroundWorkState ? `Background Work: ${visibleBackgroundWorkState === "orphaned" ? "Lost" : backgroundWorkCondition(session, runnerOnline)?.meta.label}` : ""}
       </span>
       <div className="detail-actions">
+        {/* A phone's Session top bar offers it instead. */}
+        {!isMobile && <TryNowButton />}
         <div className="overflow-menu">
           <button
             ref={shareMenu.triggerRef}

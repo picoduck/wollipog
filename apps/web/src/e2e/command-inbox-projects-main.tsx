@@ -1803,13 +1803,15 @@ class FixtureSocket implements UiSocket {
 }
 
 /**
- * `?offlineBanner=1` loses the connection once the snapshot has landed and never gets it back, so the
- * shell keeps the snapshot and shows its offline page banner above the page (#2105). Every later
- * socket stays connecting.
+ * `?connectionLost=1` loses the connection once the snapshot has landed, so the shell keeps the
+ * snapshot and shows its connection status. `?connectionLost=refused` loses it to a refused pairing,
+ * whose page banner sits above the loaded page (#2105). Every later socket stays connecting until the
+ * window hook fails or restores it; `loseConnection` starts the same thing at any time.
  */
-const OFFLINE_BANNER = FIXTURE_QUERY.get("offlineBanner") === "1";
-let offlineBannerLost = false;
-let offlineBannerSocket: NeverOpenSocket | null = null;
+const CONNECTION_LOST = FIXTURE_QUERY.get("connectionLost");
+let connectionLost = false;
+let unansweredSocket: NeverOpenSocket | null = null;
+let connectionAttempts = 0;
 
 class NeverOpenSocket implements UiSocket {
   readonly readyState = 0;
@@ -1821,11 +1823,19 @@ class NeverOpenSocket implements UiSocket {
   close() {}
 }
 
+/** A socket closes once: a second close would schedule a second retry, which no browser does. */
+function failUnansweredSocket() {
+  const failed = unansweredSocket;
+  unansweredSocket = null;
+  failed?.onclose?.({ code: 1006 });
+}
+
 const connection: UiConnectionRuntime = {
   instanceId: "project-inbox-e2e",
   runtimeKey: "project-inbox-e2e:1",
   createSocket() {
-    if (offlineBannerLost) return offlineBannerSocket = new NeverOpenSocket();
+    connectionAttempts += 1;
+    if (connectionLost) return unansweredSocket = new NeverOpenSocket();
     if (PAIRING_REQUIRED && deviceToken() !== PAIRING_ACCEPTED_CODE) {
       const unpaired = new NeverOpenSocket();
       window.setTimeout(() => unpaired.onclose?.({ code: 1008 }), 0);
@@ -1833,13 +1843,13 @@ const connection: UiConnectionRuntime = {
     }
     const opened = new FixtureSocket();
     socket = opened;
-    if (OFFLINE_BANNER) {
+    if (CONNECTION_LOST) {
       // After the snapshot, and only for a socket the store still holds: StrictMode's first mount
       // detaches its socket's handlers, and losing that one would lose nothing.
       window.setTimeout(() => {
-        if (!opened.onclose || offlineBannerLost) return;
-        offlineBannerLost = true;
-        opened.onclose({ code: 1006 });
+        if (!opened.onclose || connectionLost) return;
+        connectionLost = true;
+        opened.onclose({ code: CONNECTION_LOST === "refused" ? 1008 : 1006 });
       }, 50);
     }
     return opened;
@@ -3721,7 +3731,10 @@ declare global {
     __WOLLIPOG_PROJECT_INBOX_E2E__: {
       sessionDetailLookups(): number;
       reconnectSessionSummaries(): void;
-      failOfflineAttempt(): void;
+      loseConnection(): void;
+      failAttempt(): void;
+      restoreConnection(): void;
+      connectionAttempts(): number;
       failNextProjectUpdate(message?: string): void;
       updateProject(id: string, patch: Partial<Pick<ProjectView, "name" | "hidden" | "childSessionDefaults" | "memorySharing">>): void;
       updateSession(
@@ -3864,7 +3877,17 @@ window.__WOLLIPOG_PROJECT_INBOX_E2E__ = {
     socket?.push({ type: "session_snapshot_page",sessions: summaries.slice(0,1),complete: false });
     window.setTimeout(() => socket?.push({ type: "session_snapshot_page",sessions: summaries.slice(1),complete: true }),250);
   },
-  failOfflineAttempt() { offlineBannerSocket?.onclose?.({ code: 1006 }); },
+  loseConnection() {
+    connectionLost = true;
+    socket?.onclose?.({ code: 1006 });
+  },
+  failAttempt: failUnansweredSocket,
+  /** Answers the attempt that is open, or lets the next one be answered. */
+  restoreConnection() {
+    connectionLost = false;
+    failUnansweredSocket();
+  },
+  connectionAttempts: () => connectionAttempts,
   workspaceMoveCount: () => workspaceMoveCount,
   setIdentityTeams(teams) {
     identityTeams = structuredClone(teams);

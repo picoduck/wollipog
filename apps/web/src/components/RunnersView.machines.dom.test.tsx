@@ -378,13 +378,11 @@ test("before the first snapshot the list shows skeleton rows and the detail its 
   }
 });
 
-test("disconnected with machines, the rows stay, dimmed under Reconnecting…; with none, the Reconnecting… state", async () => {
+test("disconnected with machines, the rows stay, dimmed; with none, the Reconnecting… state", async () => {
   const view = await mount();
   try {
     await view.disconnect();
-    const notice = list(view.body).querySelector(".master-detail-list-head .notice")!;
-    assert.equal(notice.textContent, "Reconnecting…");
-    assertNoDomNode(notice.closest(".is-stale"), "the line is never dimmed itself");
+    assertNoDomNode(list(view.body).querySelector(".master-detail-list-head"), "nothing is added above the rows");
     const stale = list(view.body).querySelector(".is-stale")!;
     assert.ok(stale, "the last-known rows are dimmed");
     assert.deepEqual([...stale.querySelectorAll(".row-title")].map((title) => title.textContent),

@@ -1158,17 +1158,15 @@ test("a toggle that settles after the list unmounts changes nothing on screen", 
   }
 });
 
-test("with the connection lost after a load, the rows stay dimmed under Reconnecting and no empty state renders", async () => {
+test("with the connection lost after a load, the rows stay dimmed and no empty state renders", async () => {
   const fixture = await mountFixture([schedule("automation-a", "Alpha")]);
   try {
     await fixture.closeSocket();
     const list = fixture.container.querySelector(".automation-list")!;
-    const line = list.querySelector('.notice[role="status"]');
-    assert.equal(line?.textContent, "Reconnecting…");
+    assertNoDomNode(list.querySelector(".notice"), "the page header says why (§12.5)");
     const stale = list.querySelector(".is-stale");
     assert.ok(stale?.classList.contains("automation-groups"), "the groups keep their one wrapper while stale");
     assert.ok(stale?.contains(cardToggle(fixture.container, "Alpha")), "the last-known row is inside StaleContent");
-    assert.ok(!stale?.contains(line!), "the Reconnecting line is not dimmed");
     assert.ok(!cardToggle(fixture.container, "Alpha").disabled, "the stale row still opens");
     assertNoDomNode(fixture.container.querySelector(".state"), "never an empty state");
   } finally {
@@ -1177,8 +1175,8 @@ test("with the connection lost after a load, the rows stay dimmed under Reconnec
   const empty = await mountFixture([]);
   try {
     await empty.closeSocket();
-    assert.equal(empty.container.querySelector('.automation-list .notice[role="status"]')?.textContent, "Reconnecting…");
-    assertNoDomNode(empty.container.querySelector(".state"), "an empty list proves nothing while reconnecting");
+    assert.equal(empty.container.querySelector(".automation-list .state.offline")?.textContent, "Reconnecting…",
+      "an empty list proves nothing while reconnecting");
   } finally {
     await unmountFixture(empty);
   }

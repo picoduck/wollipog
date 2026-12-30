@@ -3,7 +3,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useSta
 import { State } from "./State.js";
 import { runnerSupportsProtocol, type RunnerView, type SkillDriftState, type SkillFile, type SkillInvocationPolicy } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
-import { useStoreActions, useStoreSelector } from "../store.js";
+import { useRefreshLoader, useStoreActions, useStoreSelector } from "../store.js";
 import { machineOptionLabels } from "../runners.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { DetailSkeleton } from "./common.js";
@@ -241,9 +241,9 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
 
   const loadList = useCallback(() => {
     setListError(null);
-    refreshList().catch((cause) => setListError((cause as Error).message));
+    return refreshList().catch((cause) => setListError((cause as Error).message));
   }, [refreshList]);
-  useEffect(loadList, [loadList]);
+  useEffect(() => { void loadList(); }, [loadList]);
 
   useEffect(() => {
     refreshMachines().catch((cause) => setError((cause as Error).message));
@@ -251,7 +251,7 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
 
   const loadDetail = useCallback((skillId: string) => {
     setDetailError(null);
-    refreshDetail(skillId).catch((cause) => {
+    return refreshDetail(skillId).catch((cause) => {
       if (selectedRef.current === skillId) setDetailError({ skillId, message: (cause as Error).message });
     });
   }, [refreshDetail]);
@@ -264,8 +264,10 @@ export function SkillsView({ route = { name: "skills" } }: { route?: SkillsRoute
       setAssignments([]);
       return;
     }
-    loadDetail(selectedId);
+    void loadDetail(selectedId);
   }, [selectedId, loadDetail]);
+
+  useRefreshLoader(() => Promise.all([loadList(), selectedId && loadDetail(selectedId), refreshMachines()]));
 
   // A group's rule can be the one that skips an agent; its notice then sends the person to Groups.
   // Unreadable rules leave the notice without a fix rather than blaming one of the skill's own.

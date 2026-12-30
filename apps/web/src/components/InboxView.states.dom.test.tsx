@@ -421,7 +421,7 @@ test("before the first snapshot the list is skeleton rows, never an empty state"
   assertNoDomNode(container.querySelector(".inbox-state"));
 });
 
-test("disconnecting keeps the last-known rows, dimmed under Reconnecting, and never an empty state", async () => {
+test("disconnecting keeps the last-known rows, dimmed and with nothing added above them, and never an empty state", async () => {
   const { container, socket } = await mount();
   await act(async () => { socket.push(snapshot({ sessions: [session("one"), session("two")] })); });
   const grid = container.querySelector<HTMLElement>(".inbox-list")!;
@@ -431,9 +431,7 @@ test("disconnecting keeps the last-known rows, dimmed under Reconnecting, and ne
   assert.ok(container.querySelector(".inbox-list") === grid, "the same grid stays, with its scroll and focus");
   assert.ok(grid.closest(".inbox-list-stale.is-stale"), "the rows are dimmed");
   assert.equal(container.querySelectorAll(".inbox-row").length, 2, "the rows stay");
-  const line = container.querySelector<HTMLElement>(".inbox-list-pane > .inbox-list-head > .inbox-list-status")!;
-  assert.equal(line.textContent, "Reconnecting…");
-  assert.ok(!line.closest(".is-stale"), "the Reconnecting line is not dimmed");
+  assertNoDomNode(container.querySelector(".inbox-list-status"), "the page header says why (§12.5)");
   assertNoDomNode(container.querySelector(".inbox-state"));
   assert.doesNotMatch(container.textContent ?? "", /No Sessions Yet|All Agents Unblocked/);
   assert.ok(headerNewSession(container));

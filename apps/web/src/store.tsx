@@ -4,6 +4,7 @@ import {
   useContext,
   useEffect,
   useInsertionEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useSyncExternalStore,
@@ -2000,7 +2001,9 @@ export class Store {
   private cancelScheduledPublish: (() => void) | null = null;
   private inboxPersistenceEnabled = true;
   private attentionActivation = 0;
-  private reconnectHandler: (() => boolean) | null = null;
+  private reconnectHandler: ((replaceOnline: boolean) => boolean) | null = null;
+  private refresh: { result: Promise<boolean>; settle: (refreshed: boolean) => void } | null = null;
+  private readonly refreshLoaders = new Set<() => Promise<unknown> | void>();
   /** Inactive readers retain one contiguous loaded slice, without remaining subscribed. Bounds
    * apply to the entire slice: keeping a head and tail would silently lose the middle. */
   private readonly readerCache = new Map<string, {
@@ -2450,16 +2453,60 @@ export class Store {
   }
 
   /** The provider's socket lifecycle owns the retry timer, so it registers how to bring it forward. */
-  setReconnectHandler = (handler: (() => boolean) | null): void => {
+  setReconnectHandler = (handler: ((replaceOnline: boolean) => boolean) | null): void => {
     this.reconnectHandler = handler;
+    if (!handler) this.refresh?.settle(false);
   };
 
   /**
-   * Retry Now (docs/design-system.md §12.5): cancel the pending retry and connect immediately.
-   * Returns whether an attempt started; while a connection is opening or online there is no pending
-   * retry, so this does nothing.
+   * Try Now (docs/design-system.md §12.5): cancel the pending retry and connect immediately, or adopt
+   * the attempt that is already opening. Either way the attempt ends within `REQUESTED_ATTEMPT_MS`.
+   * Returns whether an attempt is now open for the person; online there is nothing to retry.
    */
-  reconnectNow = (): boolean => this.reconnectHandler?.() ?? false;
+  reconnectNow = (): boolean => this.reconnectHandler?.(false) ?? false;
+
+  /**
+   * Pull to refresh (§15.4): reconnect as Try Now does, or while online replace the connection with a
+   * new one, which reloads every list and finds a connection that has died silently, and has the open
+   * page read its own data again. Resolves true once all of that has settled, false once the attempt
+   * has failed.
+   */
+  refreshConnection = (): Promise<boolean> => {
+    if (this.refresh) return this.refresh.result;
+    const { snapshotRevision: before, conn: connBefore } = this.getState();
+    if (!this.reconnectHandler?.(true)) return Promise.resolve(false);
+    let settle!: (refreshed: boolean) => void;
+    const result = new Promise<boolean>((resolve) => { settle = resolve; }).then(async (refreshed) => {
+      // After an outage every page already reads its data again by itself.
+      if (refreshed && connBefore === "online") {
+        await Promise.allSettled([...this.refreshLoaders].map(async (load) => load()));
+      }
+      return refreshed;
+    });
+    const unsubscribe = this.subscribe(() => {
+      const { conn, snapshotRevision, inventoryCurrent } = this.getState();
+      if (conn === "offline" || conn === "unauthorized") this.refresh?.settle(false);
+      else if (conn === "online" && snapshotRevision > before && inventoryCurrent) this.refresh?.settle(true);
+    });
+    this.refresh = {
+      result,
+      settle: (refreshed) => {
+        this.refresh = null;
+        unsubscribe();
+        settle(refreshed);
+      },
+    };
+    return result;
+  };
+
+  /** Registers what a page reads over HTTP, which a new connection does not deliver. */
+  onRefresh = (load: () => Promise<unknown> | void): (() => void) => {
+    this.refreshLoaders.add(load);
+    return () => { this.refreshLoaders.delete(load); };
+  };
+
+  /** The server refused a refresh's extra connection, so the live one stays and nothing was reloaded. */
+  refuseRefresh = (): void => this.refresh?.settle(false);
 
   /**
    * A view that asks for something to be focused — a session's attention target, a Settings
@@ -3116,6 +3163,9 @@ function supersedePaletteCatalog(msg: ControlPlaneToUi): void {
 
 const StoreContext = createContext<Store | null>(null);
 
+/** How long an attempt a person asked for may go unanswered before it counts as failed (§12.5). */
+export const REQUESTED_ATTEMPT_MS = 10_000;
+
 const defaultUiConnection = createBrowserUiConnection({
   instanceId: "local",
   runtimeKey: "local:0",
@@ -3183,6 +3233,18 @@ export function StoreProvider({
     let closed = false;
     let reconnectDelay = 1_500;
     let cancelBackgroundObservations = () => {};
+    // A refresh opens the new socket beside the live one, which serves until the new one delivers.
+    let replacement: UiSocket | null = null;
+    let requestedAttempt: { socket: UiSocket; timer: number } | null = null;
+    const discardSocket = (ws: UiSocket | null) => {
+      if (!ws) return;
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      ws.close();
+    };
+    const discardReplacement = () => {
+      discardSocket(replacement);
+      replacement = null;
+    };
     const subscriptionSync = new UiSubscriptionSynchronizer();
     // Lives as long as the store, not the socket: the server's admission window survives reconnects.
     const subscriptionPacer = new UiSubscriptionPacer();
@@ -3217,12 +3279,16 @@ export function StoreProvider({
         ws.close();
       }
     };
-    const open = () => {
-      cancelBackgroundObservations();
-      dispatch({ type: "conn", conn: "connecting", credential: deviceToken() });
+    const open = (replacing = false) => {
+      const credential = deviceToken();
+      if (!replacing) {
+        cancelBackgroundObservations();
+        dispatch({ type: "conn", conn: "connecting", credential });
+      }
       // Browsers can't set headers on WS — a paired device authenticates via query param.
       const ws = connection.createSocket();
-      wsRef.current = ws;
+      if (replacing) replacement = ws;
+      else wsRef.current = ws;
       // These bases belong to this socket alone. A REST response or a paged snapshot may have
       // a different inventory, so restore compact frames before they reach the store or observers.
       // Cover the Hub's 1,024 dispatched bases plus 512 queued frames that may already
@@ -3238,7 +3304,18 @@ export function StoreProvider({
         }
         backgroundObservations.clear();
       };
-      cancelBackgroundObservations = cancelObservations;
+      if (!replacing) cancelBackgroundObservations = cancelObservations;
+      /** This socket stops being a replacement and becomes the connection; the old one is dropped. */
+      const takeOver = () => {
+        replacement = null;
+        cancelBackgroundObservations();
+        discardSocket(wsRef.current);
+        wsRef.current = ws;
+        cancelBackgroundObservations = cancelObservations;
+        subscriptionSync.resetConnection();
+        // Shell output sent between the two connections reached neither.
+        dispatch({ type: "shell_stream_incomplete" });
+      };
       const scheduleObservationRetry = () => {
         if (backgroundObservationRetryTimer != null) window.clearTimeout(backgroundObservationRetryTimer);
         const nextRetryAt = backgroundObservations.nextRetryAt();
@@ -3263,6 +3340,7 @@ export function StoreProvider({
         }
       };
       ws.onopen = () => {
+        if (replacement === ws) return;
         subscriptionSync.resetConnection();
         syncSubscriptions();
       };
@@ -3278,6 +3356,12 @@ export function StoreProvider({
         if (!receivedFrame) {
           receivedFrame = true;
           reconnectDelay = 1_500;
+          if (replacement === ws) {
+            takeOver();
+            // Resets what belongs to one socket, as any reconnect does. "online" follows in the same
+            // task, so nothing renders in between.
+            dispatch({ type: "conn", conn: "connecting", credential });
+          }
           dispatch({ type: "conn", conn: "online" });
         }
         try {
@@ -3316,6 +3400,17 @@ export function StoreProvider({
       };
       ws.onclose = (ev) => {
         if (closed) return;
+        if (replacement === ws && ev.code === 1013) {
+          // The server answered and is only too busy for a second connection.
+          discardReplacement();
+          store.refuseRefresh();
+          return;
+        }
+        // A replacement that fails otherwise says the live socket can't be trusted either: it may have
+        // died without closing. A live socket that closes first takes its replacement with it, so
+        // there is one attempt and one retry timer.
+        if (replacement === ws) takeOver();
+        else discardReplacement();
         cancelObservations();
         subscriptionSync.resetConnection();
         if (shellStreamMayBeIncomplete(ev.code)) dispatch({ type: "shell_stream_incomplete" });
@@ -3348,23 +3443,42 @@ export function StoreProvider({
       if (reconnectRef.current) window.clearTimeout(reconnectRef.current);
       reconnectRef.current = null;
       cancelBackgroundObservations();
-      const ws = wsRef.current;
-      if (ws) {
-        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-        ws.close();
-        wsRef.current = null;
-      }
+      discardReplacement();
+      discardSocket(wsRef.current);
+      wsRef.current = null;
       open();
     };
     const unsubscribeCredentialChanges = connection.onCredentialChange?.(onTokenChanged);
-    // Only a pending retry can be brought forward. While a socket is opening or online there is
-    // none, so a second Retry Now never opens a second socket; automatic retries retain backoff.
-    store.setReconnectHandler(() => {
+    // An attempt already opening is adopted, so a second Try Now or pull never opens a second socket;
+    // automatic retries retain backoff.
+    store.setReconnectHandler((replaceOnline) => {
+      if (closed) return false;
       const conn = store.getState().conn;
-      if (closed || reconnectRef.current === null || conn === "connecting" || conn === "online") return false;
-      window.clearTimeout(reconnectRef.current);
-      reconnectRef.current = null;
-      open();
+      if (conn === "online") {
+        if (!replaceOnline) return false;
+        if (!replacement) open(true);
+      } else if (conn !== "connecting") {
+        if (reconnectRef.current === null) return false;
+        window.clearTimeout(reconnectRef.current);
+        reconnectRef.current = null;
+        open();
+      }
+      const socket = replacement ?? wsRef.current;
+      if (!socket || requestedAttempt?.socket === socket) return true;
+      if (requestedAttempt) window.clearTimeout(requestedAttempt.timer);
+      // A browser can leave an unanswered attempt open for minutes, and closing one can wait as long
+      // for the peer, so the attempt a person is waiting for is ended here instead.
+      requestedAttempt = {
+        socket,
+        timer: window.setTimeout(() => {
+          const unanswered = socket === replacement ||
+            (socket === wsRef.current && store.getState().conn === "connecting");
+          if (closed || !unanswered) return;
+          const fail = socket.onclose;
+          discardSocket(socket);
+          fail?.({ code: 1006 });
+        }, REQUESTED_ATTEMPT_MS),
+      };
       return true;
     });
     open();
@@ -3376,14 +3490,12 @@ export function StoreProvider({
       cancelBackgroundObservations();
       if (reconnectRef.current) window.clearTimeout(reconnectRef.current);
       reconnectRef.current = null;
+      if (requestedAttempt) window.clearTimeout(requestedAttempt.timer);
       if (subscriptionPaceTimer !== null) window.clearTimeout(subscriptionPaceTimer);
       subscriptionPaceTimer = null;
-      const ws = wsRef.current;
-      if (ws) {
-        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-        ws.close();
-        wsRef.current = null;
-      }
+      discardReplacement();
+      discardSocket(wsRef.current);
+      wsRef.current = null;
     };
   }, [connection.runtimeKey, store]);
 
@@ -3482,7 +3594,7 @@ export function useHasStore(): boolean {
 }
 
 /** Stable action handles (never cause re-renders). */
-export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadPromptWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "streamCoverageThrough" | "streamCoverageGapAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
+export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadPromptWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "streamCoverageThrough" | "streamCoverageGapAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow" | "refreshConnection"> {
   return useStoreHandle();
 }
 
@@ -3535,6 +3647,14 @@ export function useStoreSelectorUnlessQuiet<T>(
  * a link that leads into the app only where the app is there to open it. */
 export function useOptionalNavigate(): Store["navigate"] | undefined {
   return useContext(StoreContext)?.navigate;
+}
+
+/** Has a pull to refresh (§15.4) also run `load`, for a page's own data read over HTTP. */
+export function useRefreshLoader(load: () => Promise<unknown> | void): void {
+  const store = useContext(StoreContext);
+  const latest = useRef(load);
+  useLayoutEffect(() => { latest.current = load; });
+  useEffect(() => store?.onRefresh(() => latest.current()), [store]);
 }
 
 /** Store-backed enhancement for components that also have intentional standalone renderers. */

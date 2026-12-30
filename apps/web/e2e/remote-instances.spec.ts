@@ -447,7 +447,7 @@ test("the active row says what the banner says, for This Machine and a remote, i
   await expect(local.locator(".instance-row-current")).toHaveText("Current");
   const green = (await dotStyle("This Machine")).background;
   await page.evaluate(() => window.__WOLLIPOG_INSTANCE_E2E__.setConnection("reconnecting"));
-  await expect(page.getByRole("status").filter({ hasText: "Can't reach Wollipog" })).toBeVisible();
+  await expect(page.locator(".page-header .connection-line")).toHaveText("Offline since 11:42 AM");
   await expect(local.locator(".status")).toHaveText("Offline");
   await expect(local.locator(".instance-tile-dot")).toHaveClass(/t-neutral/);
   await expect(local.locator(".instance-tile-dot")).toHaveClass(/hollow/);

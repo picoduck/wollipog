@@ -2708,7 +2708,7 @@ fn reconfigure_sidecar_operation<C>(
 }
 
 /// Start the control-plane sidecar unless one is already running. Failures are logged,
-/// not fatal — the UI then shows its offline banner instead of crashing the shell.
+/// not fatal — the UI then says it is offline instead of crashing the shell.
 fn start_sidecar(app: &tauri::AppHandle) {
     let settings = read_settings(app);
     let sidecar = app.state::<Sidecar>();

@@ -483,7 +483,7 @@ test("an unpaired device shows one line and no error or Retry", async () => {
   }
 });
 
-test("offline, the last lists stay on screen dimmed under Reconnecting…, without errors", async () => {
+test("offline, the last lists stay on screen, dimmed and without errors", async () => {
   let offline = false;
   const view = await mount({
     listDevices: async () => {
@@ -496,10 +496,9 @@ test("offline, the last lists stay on screen dimmed under Reconnecting…, witho
     await act(async () => view.sockets[0]!.onclose?.({ code: 1006 }));
     await settle();
     const panel = view.panel();
-    assert.equal(panel.querySelector(".state.offline")?.textContent, "Reconnecting…");
+    assertNoDomNode(panel.querySelector(".state.offline"), "the page header says why (§12.5)");
     const stale = panel.querySelector(".is-stale")!;
     assert.ok(stale, "the lists are kept as stale content");
-    assert.equal(stale.contains(panel.querySelector(".state.offline")), false, "the line itself is not dimmed");
     assert.equal(rows(stale, "person").length, 4);
     assert.equal(rows(stale, "device").length, 2, "the last device list stays");
     assertNoDomNode(panel.querySelector(".notice.t-danger"));

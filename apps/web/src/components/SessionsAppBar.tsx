@@ -5,6 +5,7 @@ import type { ReminderInboxMode } from "../session-reminders.js";
 import { sessionGroupAttentionWords, sessionGroupFullName, type SessionGroupLabel } from "../session-groups.js";
 import type { SessionsViewMode } from "../sessions-view-mode.js";
 import { windowDragRegion } from "../desktop-window.js";
+import { ConnectionLine, TryNowButton } from "./ConnectionStatus.js";
 import { CountBadge } from "./CountBadge.js";
 import { ChevronDownIcon, MoreHorizontalIcon, PlusIcon, SearchIcon } from "./Icons.js";
 import { useAccessibleMenu } from "./interactions.js";
@@ -15,6 +16,7 @@ import {
   type ProjectSplitActions,
   type ProjectSplitActionsProps,
 } from "./ProjectSplitMenu.js";
+import { PullToRefreshRow } from "./PullToRefresh.js";
 import { SessionGroupMenuItem, SessionGroupName } from "./SessionGroupTabs.js";
 import { SessionsSearchField } from "./SessionsSearch.js";
 import { useRemovedFocus } from "./useRemovedFocus.js";
@@ -313,12 +315,17 @@ export function SessionsAppBar({
           cancelSearch();
         }}
       />
+      <TryNowButton />
       <button type="button" className="btn ghost" onClick={cancelSearch}>Cancel</button>
     </div>
   ) : (
     <div className="page-header-row">
-      <GroupPicker splits={splits} labels={labels} activeKey={activeKey} snoozed={snoozed} onSelectGroup={onSelectGroup} />
+      <div className="sessions-group-heading">
+        <GroupPicker splits={splits} labels={labels} activeKey={activeKey} snoozed={snoozed} onSelectGroup={onSelectGroup} />
+        <ConnectionLine />
+      </div>
       <div className="page-actions">
+        <TryNowButton />
         <button
           ref={searchButtonRef}
           type="button"
@@ -347,6 +354,7 @@ export function SessionsAppBar({
     </div>
   );
   return (
+    <>
     <header ref={headerRef} className="page-header sessions-app-bar" {...windowDragRegion()}>
       <h1 id="page-title" className="sr-only" tabIndex={-1}>{title}</h1>
       {bar}
@@ -370,5 +378,7 @@ export function SessionsAppBar({
       )}
       {boardFilterStrip}
     </header>
+    <PullToRefreshRow />
+    </>
   );
 }

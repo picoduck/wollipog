@@ -15,7 +15,7 @@ import { agentDisplayName } from "../agent-presentation.js";
 import { runnerDisplay } from "../runners.js";
 import { statusMeta } from "../status-meta.js";
 import { StatusBadge } from "./StatusBadge.js";
-import { useHasStore, useOptionalNavigate, useOptionalStoreSelector, useStoreSelector } from "../store.js";
+import { useHasStore, useOptionalNavigate, useOptionalStoreSelector, useRefreshLoader, useStoreSelector } from "../store.js";
 import {
   PERIOD_ROWS_SHOWN,
   activeDrivers,
@@ -432,7 +432,7 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
   // Budget and History (#3015): open, and whether Change Budget… opened it at the budget field.
   const [budgetHistory, setBudgetHistory] = useState<{ focusBudget: boolean } | null>(null);
   const subscriptions = useSubscriptionUsage(tab !== "api");
-  // §12.5: while the control plane is unreachable the last figures stay, dimmed, under Reconnecting…
+  // §12.5: while the control plane is unreachable the last figures stay, dimmed.
   const { offline } = useSnapshotState();
   const navigate = useOptionalNavigate();
   const [showSkeleton, setShowSkeleton] = useState(false);
@@ -546,6 +546,7 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
+  useRefreshLoader(() => Promise.all([load(daysRef.current, granularityRef.current), loadUsers()]));
 
   /** A saved budget shows in By Person's sentence at once, and its rows reload with the new limit. */
   const budgetSaved = (budget: UsageDailyBudgetPolicy) => {
@@ -894,8 +895,6 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
               Wollipog didn't answer. Recording continues, and nothing is lost.
             </State>
           ) : data && (
-            <>
-            {offline && <Notice compact tone="neutral" role="status" className="list-reconnecting">Reconnecting…</Notice>}
             <StaleContent stale={offline}>
             {/* Refetches keep the previous render in place instead of flashing a skeleton: the frame
                holds and the numbers update where they stand. */}
@@ -1072,7 +1071,6 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
 
             </div>
             </StaleContent>
-            </>
           )}
         </div>
       )}

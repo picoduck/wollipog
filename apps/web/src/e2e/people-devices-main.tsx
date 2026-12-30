@@ -10,7 +10,7 @@ import type {
 import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
-import { OfflineBanner } from "../components/OfflineBanner.js";
+import { ConnectionStatusProvider, useConnectionStatusSource } from "../components/ConnectionStatus.js";
 import { PairingBanner } from "../components/PairingBanner.js";
 import { RunnersView } from "../components/RunnersView.js";
 import { InstanceScopeProvider } from "../instance-scope.js";
@@ -274,13 +274,16 @@ window.__WOLLIPOG_PEOPLE_DEVICES_E2E__ = {
   },
 };
 
-/** The shell's banners, as App places them above the page, so evidence shows the tab under each. */
-function FixtureBanner() {
+/** The shell's pairing banner and connection status, so evidence shows the tab with each. */
+function FixtureShell({ children }: { children: React.ReactNode }) {
   const conn = useStoreSelector((state) => state.conn);
-  const snapshotLoaded = useStoreSelector((state) => state.snapshotLoaded);
-  if (conn === "unauthorized") return <PairingBanner conn={conn} nativePairingFailure={null} />;
-  if (snapshotLoaded && conn !== "online") return <OfflineBanner connecting={conn === "connecting"} onRetryNow={() => false} />;
-  return null;
+  const status = useConnectionStatusSource({ enabled: conn !== "unauthorized" });
+  return (
+    <ConnectionStatusProvider value={status}>
+      {conn === "unauthorized" && <PairingBanner conn={conn} nativePairingFailure={null} />}
+      {children}
+    </ConnectionStatusProvider>
+  );
 }
 
 const root = document.getElementById("root");
@@ -295,10 +298,11 @@ createRoot(root).render(
                 takes its real width rather than shrinking to its content. */}
             <div className="app" style={{ minHeight: "100vh" }}>
               <main className="main">
-                <FixtureBanner />
-                <div className="main-body">
-                  <RunnersView />
-                </div>
+                <FixtureShell>
+                  <div className="main-body">
+                    <RunnersView />
+                  </div>
+                </FixtureShell>
               </main>
             </div>
           </StoreProvider>

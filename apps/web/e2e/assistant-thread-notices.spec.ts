@@ -81,7 +81,6 @@ for (const theme of ["light", "dark"] as const) {
           await expect(notice.getByRole("button")).toHaveText(actions);
           if (fixture === "reconnecting") {
             await expect(notice).toHaveClass(/compact/);
-            await expect(page.getByText("Showing cached activity while disconnected.")).toHaveCount(0);
           }
           if (fixture === "turn_failed") {
             await expect(notice.getByRole("button", { name: "Retry Turn" })).toHaveClass(/primary/);

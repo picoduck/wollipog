@@ -538,7 +538,7 @@ test("a failed read says Couldn't Load Outbound Events with Retry, and Retry rea
   }
 });
 
-test("while reconnecting the last-known rows stay, dimmed under Reconnecting…, in the same wrapper", async () => {
+test("while reconnecting the last-known rows stay, dimmed, in the same wrapper with nothing added above it", async () => {
   const fixture = await mount([subscription("hooks")]);
   try {
     const wrapper = fixture.container.querySelector(".outbound-subscriptions-list");
@@ -549,7 +549,7 @@ test("while reconnecting the last-known rows stay, dimmed under Reconnecting…,
     const stale = fixture.container.querySelector(".outbound-subscriptions-list");
     assert.ok(stale?.classList.contains("is-stale"), "the rows are dimmed");
     assert.ok(stale?.querySelector('[data-subscription-id="hooks"]'), "the last-known row stays");
-    assert.match(fixture.container.textContent ?? "", /Reconnecting…/);
+    assert.doesNotMatch(fixture.container.textContent ?? "", /Reconnecting…/, "the page header says why (§12.5)");
     assert.doesNotMatch(fixture.container.textContent ?? "", /No Outbound Events Yet/);
   } finally {
     await unmount(fixture);

@@ -18,9 +18,9 @@ export function useConnectionLost(conn: ConnState): boolean {
 }
 
 /**
- * True once the connection has been lost for `delayMs` (docs/design-system.md §12.5: the offline
- * banner appears only after 2s of disconnection, so a cold load's first attempt never flashes it).
- * Every retry would otherwise restart the hold and the banner would never appear.
+ * True once the connection has been lost for `delayMs` (docs/design-system.md §12.5: a remote
+ * instance's banner appears only after 2s of disconnection, so a cold load's first attempt never
+ * flashes it). Every retry would otherwise restart the hold and the banner would never appear.
  */
 export function useConnectionLostFor(conn: ConnState, delayMs: number): boolean {
   const active = useConnectionLost(conn);

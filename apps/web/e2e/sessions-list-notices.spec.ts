@@ -43,7 +43,6 @@ async function split(page: Page): Promise<Split> {
     const list = view.querySelector<HTMLElement>(".inbox-list")!;
     const pane = view.querySelector<HTMLElement>(".inbox-list-pane")!.getBoundingClientRect();
     const scroller = list.getBoundingClientRect();
-    const listHead = view.querySelector<HTMLElement>(".inbox-list-head")!.getBoundingClientRect();
     const notices = view.querySelector<HTMLElement>(".inbox-list-notices")!.getBoundingClientRect();
     const line = pane.bottom;
     // What shows of the list ends at the scroll box or the divider, whichever comes first; a row the
@@ -59,8 +58,7 @@ async function split(page: Page): Promise<Split> {
       firstTop: Math.min(...rows.map((row) => row.top)),
       rowHeight: Number.parseFloat(getComputedStyle(view).getPropertyValue("--row-h-2")),
       // An empty head is not displayed; the rows then start at the list's own top.
-      headBottom: Math.max(listHead.height > 0 ? listHead.bottom : scroller.top,
-        notices.height > 0 ? notices.bottom : scroller.top),
+      headBottom: notices.height > 0 ? notices.bottom : scroller.top,
       listTop: scroller.top,
     };
   });

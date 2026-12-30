@@ -83,21 +83,3 @@ test("the history notice says how much loaded and from where", () => {
   assert.equal(transcriptHistoryLoadedSentence(1, 1, undefined), "Loaded 1 event.");
   assert.equal(transcriptHistoryLoadedSentence(0, undefined, undefined), "No activity loaded.");
 });
-
-test("cached content shown while disconnected is one neutral sentence with no action", async () => {
-  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
-  domWindow.document.body.append(container as never);
-  const root = createRoot(container);
-  try {
-    await act(async () => root.render(
-      <TranscriptHistoryNotice kind="stale" error={null} loaded={9} canRetry={false} onRetry={() => {}} />,
-    ));
-    const notice = container.querySelector(".notice") as HTMLElement;
-    assert.ok(notice.classList.contains("t-neutral") && notice.classList.contains("compact"));
-    assert.equal(notice.textContent, "Showing cached activity while disconnected.");
-    assert.equal(notice.querySelectorAll("button").length, 0);
-  } finally {
-    await act(async () => root.unmount());
-    container.remove();
-  }
-});

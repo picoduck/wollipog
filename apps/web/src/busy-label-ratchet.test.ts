@@ -36,7 +36,6 @@ export const LABEL_SWAP = new RegExp(
 /** The inventory, exact: production file → label-swapping sites it still has. */
 const BASELINE: Readonly<Record<string, number>> = {
   "components/Board.tsx": 1,
-  "components/OfflineBanner.tsx": 1,
   "components/PendingPromptBubbles.tsx": 3,
 };
 

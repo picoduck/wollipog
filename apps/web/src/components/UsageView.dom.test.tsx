@@ -1961,7 +1961,7 @@ test("a first load shows the overview's skeleton only after 300ms; a refetch kee
   await unmount();
 });
 
-test("while disconnected the last figures stay, dimmed, under Reconnecting…, and they reload once it is back (#3016)", async () => {
+test("while disconnected the last figures stay, dimmed, and they reload once it is back (#3016)", async () => {
   let calls = 0;
   let unreachable = false;
   const usage = response([bucket(Date.UTC(2026, 0, 1), 6, 0.06)]);
@@ -1978,12 +1978,10 @@ test("while disconnected the last figures stay, dimmed, under Reconnecting…, a
   assertNoDomNode(panel.querySelector(".is-stale"));
 
   await act(async () => { view.socket.onclose?.({ code: 1006 }); await drain(); });
-  const reconnecting = [...panel.querySelectorAll('[role="status"]')].find((node) => node.textContent === "Reconnecting…");
-  assert.ok(reconnecting, "one Reconnecting… line");
+  assert.doesNotMatch(panel.textContent ?? "", /Reconnecting…/, "the page header says why (§12.5)");
   const stale = panel.querySelector(".is-stale");
   assert.ok(stale, "the last figures are dimmed");
   assert.equal(stale!.querySelector(".usage-headline-value")?.textContent, "$0.06", "and still there");
-  assert.equal(stale!.contains(reconnecting!), false, "the Reconnecting… line itself is not dimmed");
   assertNoDomNode(panel.querySelector('[role="alert"]'), "never an error while disconnected");
 
   // A request that fails while the plane is unreachable leaves the dimmed figures, not an error.

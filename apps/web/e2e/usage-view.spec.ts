@@ -398,11 +398,10 @@ test("a first load shows the overview's skeleton, and a failed one Couldn't Load
   await expect(alert).toContainText("502 Bad Gateway");
 });
 
-test("when the connection drops the last figures stay, dimmed, under Reconnecting… (#3016)", async ({ page }) => {
+test("when the connection drops the last figures stay, dimmed (#3016)", async ({ page }) => {
   await page.setViewportSize({ width: 1440, height: 900 });
   await page.goto("/usage-view-e2e.html?offline=1");
   const panel = page.locator("#usage-api-panel");
-  await expect(panel.getByRole("status").filter({ hasText: "Reconnecting…" })).toBeVisible();
   await expect(panel.locator(".is-stale .usage-headline-value")).toBeVisible();
   await expect(panel.getByRole("alert")).toHaveCount(0);
 });

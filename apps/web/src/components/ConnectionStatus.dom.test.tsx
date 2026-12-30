@@ -1,0 +1,445 @@
+import assert from "node:assert/strict";
+import { afterEach, beforeEach, mock, test } from "node:test";
+import React, { act, useRef } from "react";
+import { createRoot } from "react-dom/client";
+import { Window } from "happy-dom";
+import { assertNoDomNode } from "../dom-test-assertions.js";
+import { installDomTestCleanup } from "../dom-test-cleanup.js";
+import { formatClock } from "../format.js";
+import { StoreProvider, useRefreshLoader, useStoreActions, useStoreSelector } from "../store.js";
+import type { UiConnectionRuntime, UiSocket } from "../ui-transport.js";
+import { ConnectionStatusProvider, useConnectionStatusSource } from "./ConnectionStatus.js";
+import { PageHeader } from "./PageHeader.js";
+import { PullRowProvider, usePullToRefresh } from "./PullToRefresh.js";
+
+/**
+ * docs/design-system.md §12.5 and §15.4: the connection status line, Try Now, and pull to refresh,
+ * wired as the Shell wires them against the real StoreProvider and its socket lifecycle.
+ */
+
+const domWindow = new Window({ url: "http://localhost/" });
+installDomTestCleanup(domWindow);
+for (const [name, value] of Object.entries({
+  window: domWindow,
+  document: domWindow.document,
+  navigator: domWindow.navigator,
+  localStorage: domWindow.localStorage,
+  getComputedStyle: domWindow.getComputedStyle.bind(domWindow),
+  Element: domWindow.Element,
+  HTMLElement: domWindow.HTMLElement,
+  Node: domWindow.Node,
+  Event: domWindow.Event,
+  React,
+  IS_REACT_ACT_ENVIRONMENT: true,
+})) Object.defineProperty(globalThis, name, { configurable: true, writable: true, value });
+
+// happy-dom binds its timers to Node's at import, so `node:test` mock timers never reach them. The
+// window's timeout pair and the wall clock are replaced instead, and move only when a test says so.
+const START = new Date(2026, 5, 1, 11, 42, 0).getTime();
+const pendingTimeouts = new Map<number, { at: number; run: () => void }>();
+let clockNow = START;
+let nextTimeoutId = 1;
+Object.assign(domWindow, {
+  setTimeout: (callback: (...args: unknown[]) => void, delay = 0, ...args: unknown[]) => {
+    const id = nextTimeoutId++;
+    pendingTimeouts.set(id, { at: clockNow + Math.max(0, Number(delay) || 0), run: () => callback(...args) });
+    return id;
+  },
+  clearTimeout: (id: number) => { pendingTimeouts.delete(id); },
+});
+
+async function advance(ms: number) {
+  const until = clockNow + ms;
+  for (;;) {
+    const [next] = [...pendingTimeouts]
+      .filter(([, timeout]) => timeout.at <= until)
+      .sort(([leftId, left], [rightId, right]) => left.at - right.at || leftId - rightId);
+    if (!next) break;
+    const [id, timeout] = next;
+    pendingTimeouts.delete(id);
+    clockNow = timeout.at;
+    await act(async () => { timeout.run(); });
+  }
+  clockNow = until;
+}
+
+class FakeSocket implements UiSocket {
+  readonly readyState = 1;
+  closed = false;
+  onopen: (() => void) | null = null;
+  onmessage: ((event: { data: string }) => void) | null = null;
+  onclose: ((event: { code: number }) => void) | null = null;
+  onerror: (() => void) | null = null;
+  send() {}
+  /** As a dead peer behaves: asking to close reports nothing back. */
+  close() { this.closed = true; }
+}
+
+const snapshot = (title: string) => JSON.stringify({ type: "snapshot", runners: [], sessions: [],
+  projects: [{ projectId: "p", name: title }] });
+
+beforeEach(() => {
+  clockNow = START;
+  pendingTimeouts.clear();
+  mock.method(Math, "random", () => 0);
+  mock.method(Date, "now", () => clockNow);
+});
+afterEach(() => { mock.restoreAll(); });
+
+type Actions = ReturnType<typeof useStoreActions>;
+
+async function mount({ developmentBuild = false, enabled = true, load }: {
+  developmentBuild?: boolean; enabled?: boolean; load?: () => Promise<unknown>;
+} = {}) {
+  const sockets: FakeSocket[] = [];
+  const conns: string[] = [];
+  let actions: Actions | null = null;
+  const announced: string[] = [];
+  function Fixture() {
+    actions = useStoreActions();
+    const conn = useStoreSelector((state) => state.conn);
+    if (conns.at(-1) !== conn) conns.push(conn);
+    const mainRef = useRef<HTMLDivElement>(null);
+    const status = useConnectionStatusSource({ enabled, developmentBuild, controlPlaneOrigin: "http://127.0.0.1:4317" });
+    const pull = usePullToRefresh({
+      mainRef, online: conn === "online", enabled,
+      onRefresh: () => {
+        if (conn !== "online") status.tryNow();
+        return actions!.refreshConnection();
+      },
+    });
+    useRefreshLoader(() => load?.());
+    const announcement = pull.announcement || status.announcement;
+    if ((announced.at(-1) ?? "") !== announcement) announced.push(announcement);
+    return (
+      <ConnectionStatusProvider value={status}>
+        <PullRowProvider value={pull.source}>
+          <div ref={mainRef} className="main-body">
+            <PageHeader title="Sessions" />
+            <div className="scroller"><p className="content">Row</p><input /></div>
+            <div className="session-detail collapsed"><p className="preview">Message</p></div>
+          </div>
+        </PullRowProvider>
+      </ConnectionStatusProvider>
+    );
+  }
+  const connection: UiConnectionRuntime = {
+    instanceId: "connection-status",
+    runtimeKey: `connection-status:${nextTimeoutId++}`,
+    createSocket() {
+      const socket = new FakeSocket();
+      sockets.push(socket);
+      return socket;
+    },
+    close() {},
+  };
+  const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
+  domWindow.document.body.append(container as never);
+  const root = createRoot(container);
+  await act(async () => { root.render(<StoreProvider connection={connection}><Fixture /></StoreProvider>); });
+  const latest = () => sockets.at(-1)!;
+  const touch = async (type: string, target: Element, points: [number, number][]) => {
+    const event = new domWindow.Event(type, { bubbles: true, cancelable: true });
+    Object.assign(event, { touches: points.map(([clientX, clientY]) => ({ clientX, clientY })) });
+    await act(async () => { target.dispatchEvent(event as unknown as Event); });
+    return event;
+  };
+  const view = {
+    sockets, conns, announced, container, latest, touch,
+    actions: () => actions!,
+    query: <T extends Element = HTMLElement>(selector: string) => container.querySelector<T>(selector)!,
+    line: () => container.querySelector<HTMLElement>(".connection-line"),
+    text: () => container.querySelector(".connection-line")?.textContent ?? "",
+    button: () => container.querySelector<HTMLButtonElement>('button[aria-label="Try Now"]'),
+    pull: () => container.querySelector<HTMLElement>(".pull-row"),
+    async online(socket = latest()) { await act(async () => { socket.onmessage?.({ data: snapshot("one") }); }); },
+    async fail(socket = latest(), code = 1006) { await act(async () => { socket.onclose?.({ code }); }); },
+    async click() { await act(async () => { view.button()!.click(); }); },
+    /** Lost for `ms`, with every automatic retry failing at once. */
+    async lose(ms: number) {
+      await view.fail();
+      const until = clockNow + ms;
+      while (clockNow < until) {
+        await advance(Math.min(250, until - clockNow));
+        if (view.conns.at(-1) === "connecting") await view.fail();
+      }
+    },
+    /** A pull that ends `dy` below where it started. */
+    async drag(selector: string, dy: number, dx = 0, { release = true } = {}) {
+      const target = view.query(selector);
+      await touch("touchstart", target, [[100, 100]]);
+      const move = await touch("touchmove", target, [[100 + dx, 100 + dy]]);
+      if (release) await touch("touchend", target, []);
+      return move;
+    },
+    async dispose() {
+      await act(async () => root.unmount());
+      container.remove();
+    },
+  };
+  await view.online();
+  return view;
+}
+
+async function withView(options: Parameters<typeof mount>[0], run: (view: Awaited<ReturnType<typeof mount>>) => Promise<void>) {
+  const view = await mount(options);
+  try { await run(view); } finally { await view.dispose(); }
+}
+
+test("the line says nothing for 2s, Reconnecting… until 10s, then since when, and Connected for 2s", async () => {
+  await withView({}, async (view) => {
+    await view.lose(1_900);
+    assertNoDomNode(view.line(), "a blip shows nothing");
+    await view.lose(200);
+    assert.equal(view.text(), "Reconnecting…");
+    assertNoDomNode(view.button(), "nothing to do yet");
+    await view.lose(8_000);
+    assert.equal(view.text(), `Offline since ${formatClock(START)}`);
+    assert.ok(view.button());
+    await view.lose(120_000);
+    assert.equal(view.text(), `Offline since ${formatClock(START)}`, "the first loss, not the last failed retry");
+    await advance(30_000);
+    await view.online();
+    assert.equal(view.text(), "Connected");
+    assertNoDomNode(view.button());
+    await advance(2_000);
+    assertNoDomNode(view.line());
+    assert.deepEqual(view.announced, ["Reconnecting…", `Offline since ${formatClock(START)}`, "Connected", ""],
+      "each change of state is announced once, and automatic retries never are");
+  });
+});
+
+test("a blip that ends within 2s is never mentioned", async () => {
+  await withView({}, async (view) => {
+    await view.lose(1_000);
+    await advance(900);
+    await view.online();
+    await advance(3_000);
+    assertNoDomNode(view.line());
+    assert.deepEqual(view.announced, []);
+  });
+});
+
+test("Try Now starts one attempt, keeps focus while it is busy, and reports a failure once", async () => {
+  await withView({}, async (view) => {
+    await view.lose(11_000);
+    view.button()!.focus();
+    const before = view.sockets.length;
+    await view.click();
+    assert.equal(view.sockets.length, before + 1);
+    assert.equal(view.text(), "Connecting…");
+    assert.equal(view.button()!.getAttribute("aria-busy"), "true");
+    assert.equal(view.button()!.getAttribute("aria-disabled"), "true");
+    assert.ok(domWindow.document.activeElement === (view.button() as unknown), "focus stays on the button");
+    await view.click();
+    await advance(5_000);
+    assert.equal(view.sockets.length, before + 1, "neither a second press nor the cancelled retry opens another");
+    await view.fail();
+    assert.equal(view.text(), "Still can't connect");
+    assert.equal(view.button()!.getAttribute("aria-busy"), null);
+    await advance(2_500);
+    assert.equal(view.text(), `Offline since ${formatClock(START)}`);
+    assert.deepEqual(view.announced.slice(-3), ["Connecting…", "Still can't connect", ""], "returning to Offline is not news");
+  });
+});
+
+test("an unanswered attempt ends as a failure within 10s, each attempt with its own limit", async () => {
+  await withView({}, async (view) => {
+    await view.lose(11_000);
+    await view.click();
+    await advance(6_000);
+    await view.fail();
+    await view.click();
+    await advance(9_900);
+    assert.equal(view.text(), "Connecting…", "the first attempt's limit does not cut the second short");
+    await advance(100);
+    assert.equal(view.text(), "Still can't connect");
+    assert.ok(view.latest().closed);
+  });
+});
+
+test("Try Now adopts an automatic attempt that is already opening", async () => {
+  await withView({}, async (view) => {
+    await view.lose(11_000);
+    for (let waited = 0; waited < 40_000 && view.conns.at(-1) !== "connecting"; waited += 250) await advance(250);
+    const before = view.sockets.length;
+    await view.click();
+    assert.equal(view.sockets.length, before, "no second socket");
+    assert.equal(view.text(), "Connecting…");
+    await view.online();
+    assert.equal(view.text(), "Connected");
+  });
+});
+
+test("focus moves to the page title when Try Now leaves with it", async () => {
+  await withView({}, async (view) => {
+    await view.lose(11_000);
+    view.button()!.focus();
+    await view.click();
+    await view.online();
+    assert.equal(domWindow.document.activeElement?.id, "page-title");
+  });
+});
+
+test("the line is silent while a banner speaks for the connection, and gives the developer hint in a development build only", async () => {
+  await withView({ enabled: false }, async (view) => {
+    await view.lose(11_000);
+    assertNoDomNode(view.line());
+    assert.deepEqual(view.announced, []);
+  });
+  await withView({}, async (view) => {
+    await view.lose(11_000);
+    assert.equal(view.line()!.getAttribute("title"), null);
+  });
+  await withView({ developmentBuild: true }, async (view) => {
+    await view.lose(11_000);
+    assert.match(view.line()!.title, /http:\/\/127\.0\.0\.1:4317.*pnpm dev/u);
+  });
+});
+
+test("a refresh replaces the live connection without a disconnected moment", async () => {
+  await withView({}, async (view) => {
+    const [first] = view.sockets;
+    let refreshed: boolean | undefined;
+    await act(async () => { void view.actions().refreshConnection().then((result) => { refreshed = result; }); });
+    assert.equal(view.sockets.length, 2);
+    assert.equal(first!.closed, false, "the live connection serves until the new one delivers");
+    await act(async () => { void view.actions().refreshConnection(); });
+    assert.equal(view.sockets.length, 2, "a second refresh joins the first");
+    await view.online(view.sockets[1]);
+    assert.equal(refreshed, true);
+    assert.equal(first!.closed, true);
+    assert.equal(first!.onclose, null, "the old connection can no longer report a loss");
+    assert.deepEqual(view.conns, ["connecting", "online"], "nothing ever rendered disconnected");
+  });
+});
+
+test("a refresh reports failure when the server is too busy, unreachable, or silent", async () => {
+  const refresh = async (view: Awaited<ReturnType<typeof mount>>) => {
+    let refreshed: boolean | undefined;
+    await act(async () => { void view.actions().refreshConnection().then((result) => { refreshed = result; }); });
+    return () => refreshed;
+  };
+  await withView({}, async (view) => {
+    const result = await refresh(view);
+    await view.fail(view.sockets[1], 1013);
+    assert.equal(result(), false);
+    assert.equal(view.sockets[0]!.closed, false, "the working connection stays");
+    assert.equal(view.conns.at(-1), "online");
+  });
+  await withView({}, async (view) => {
+    const result = await refresh(view);
+    await view.fail(view.sockets[1]);
+    assert.equal(result(), false);
+    assert.equal(view.conns.at(-1), "offline", "a live connection beside an unreachable server has died silently");
+    assert.equal(view.sockets[0]!.closed, true);
+    await advance(1_500);
+    assert.equal(view.sockets.length, 3, "one automatic retry follows");
+  });
+  await withView({}, async (view) => {
+    const result = await refresh(view);
+    await advance(10_000);
+    assert.equal(result(), false, "no answer within 10s");
+    assert.equal(view.conns.at(-1), "offline");
+  });
+  await withView({}, async (view) => {
+    const result = await refresh(view);
+    await view.fail(view.sockets[0]);
+    assert.equal(result(), false);
+    assert.equal(view.sockets[1]!.closed, true, "the live connection's loss takes its replacement along");
+    await advance(1_500);
+    assert.equal(view.sockets.length, 3);
+  });
+});
+
+test("pulling down past the threshold refreshes, waits for the page's own data, and closes", async () => {
+  let finishLoad = () => {};
+  const load = mock.fn(() => new Promise<void>((resolve) => { finishLoad = resolve; }));
+  await withView({ load }, async (view) => {
+    const move = await view.drag(".content", 40, 0, { release: false });
+    assert.equal(move.defaultPrevented, true, "the page does not scroll with the pull");
+    assert.equal(view.pull()!.textContent, "Pull to Refresh");
+    assert.ok(view.pull()!.previousElementSibling?.matches(".page-header"), "under the header");
+    await view.touch("touchmove", view.query(".content"), [[100, 260]]);
+    assert.equal(view.pull()!.textContent, "Release to Refresh");
+    await view.touch("touchend", view.query(".content"), []);
+    assert.equal(view.pull()!.textContent, "Refreshing…");
+    assert.equal(view.sockets.length, 2);
+    await view.online();
+    await advance(500);
+    assert.equal(load.mock.callCount(), 1);
+    assert.equal(view.pull()!.textContent, "Refreshing…", "the page's own data is still loading");
+    await act(async () => { finishLoad(); });
+    assert.equal(view.pull()!.textContent, "Updated just now");
+    await advance(900 + 180);
+    assertNoDomNode(view.pull());
+    assert.deepEqual(view.announced, ["Refreshing…", "Updated just now", ""]);
+  });
+});
+
+test("while disconnected a pull reconnects and reports how that went", async () => {
+  await withView({}, async (view) => {
+    await view.lose(11_000);
+    const before = view.sockets.length;
+    await view.drag(".content", 40, 0, { release: false });
+    assert.equal(view.pull()!.textContent, "Pull to Reconnect");
+    await view.touch("touchmove", view.query(".content"), [[100, 260]]);
+    assert.equal(view.pull()!.textContent, "Release to Reconnect");
+    await view.touch("touchend", view.query(".content"), []);
+    assert.equal(view.sockets.length, before + 1);
+    assert.equal(view.text(), "Connecting…");
+    await view.fail();
+    await advance(500);
+    assert.equal(view.pull()!.textContent, "Still can't connect");
+    await advance(1_600 + 180);
+    assertNoDomNode(view.pull());
+
+    await view.drag(".content", 200);
+    await view.online();
+    await advance(500);
+    assert.equal(view.pull()!.textContent, "Connected");
+  });
+});
+
+test("only a deliberate downward pull from the top of a page refreshes", async () => {
+  await withView({}, async (view) => {
+    const none = async (why: string) => {
+      await advance(1_000);
+      assert.equal(view.sockets.length, 1, why);
+      assertNoDomNode(view.pull(), why);
+    };
+    await view.drag(".content", 60);
+    await none("too short");
+    await view.drag(".content", 200, 220);
+    await none("mainly horizontal");
+    await view.drag(".content", -200);
+    await none("upwards");
+    await view.drag("input", 200);
+    await none("in a text field");
+    await view.drag(".preview", 200);
+    await none("in an open session");
+
+    view.query(".scroller").scrollTop = 30;
+    assert.equal((await view.drag(".content", 200)).defaultPrevented, false, "normal scrolling is left alone");
+    await none("away from the top");
+    view.query(".scroller").scrollTop = 0;
+
+    const target = view.query(".content");
+    await view.touch("touchstart", target, [[100, 100]]);
+    await view.touch("touchmove", target, [[100, 300]]);
+    await view.touch("touchstart", target, [[100, 300], [200, 300]]);
+    await view.touch("touchmove", target, [[100, 320], [200, 320]]);
+    await view.touch("touchend", target, []);
+    await none("two fingers");
+
+    await view.touch("touchstart", target, [[100, 100]]);
+    await view.touch("touchmove", target, [[100, 300]]);
+    await view.touch("touchmove", target, [[100, 110]]);
+    await view.touch("touchend", target, []);
+    await none("pushed back up");
+
+    view.query(".session-detail").classList.replace("collapsed", "expanded");
+    await view.drag(".content", 200);
+    await none("beside an open session");
+  });
+});

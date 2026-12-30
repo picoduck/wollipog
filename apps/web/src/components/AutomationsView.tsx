@@ -260,14 +260,9 @@ export function AutomationsView() {
 
   let body: ReactNode;
   if (reconnecting) {
-    // The last-known rows stay, dimmed and still openable, under one line that says why (§12.5).
+    // The last-known rows stay, dimmed and still openable; the header's line says why (§12.5).
     // Never an empty state.
-    body = (
-      <>
-        <Notice compact tone="neutral" role="status">Reconnecting…</Notice>
-        {items.length > 0 && groups(true)}
-      </>
-    );
+    body = items.length > 0 ? groups(true) : <State variant="offline">Reconnecting…</State>;
   } else if (!listLoaded && !loadFailed) {
     body = <ListSkeleton />;
   } else if (empty) {

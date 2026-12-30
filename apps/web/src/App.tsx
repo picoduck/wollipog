@@ -79,7 +79,15 @@ import {
 } from "./instance-storage.js";
 import { DictationNotices } from "./components/DictationNotices.js";
 import { FeedbackProvider } from "./components/FeedbackProvider.js";
-import { OfflineBanner } from "./components/OfflineBanner.js";
+import {
+  ConnectionLine,
+  ConnectionStatusProvider,
+  RECONNECTING_AFTER_MS,
+  TryNowButton,
+  useConnectionStatusSource,
+  useTryNowOffered,
+} from "./components/ConnectionStatus.js";
+import { PullRowProvider, usePullToRefresh } from "./components/PullToRefresh.js";
 import { SecureDashboardNotice } from "./components/SecureDashboardNotice.js";
 import { PairingBanner } from "./components/PairingBanner.js";
 import { ChevronLeftIcon, KeyboardIcon, LockIcon, PlusIcon } from "./components/Icons.js";
@@ -271,7 +279,7 @@ function ShellContent() {
   const activeInstanceLabel = instances.activeProfile.label;
   const desktopMultiInstance = instances.desktopMultiInstance;
   const theme = useTheme();
-  const { navigate, reconnectNow } = useStoreActions();
+  const { navigate, refreshConnection } = useStoreActions();
   const view = useStoreSelector((s) => s.view);
   const [reportedEntityTitle, reportEntityTitle] = useEntityTitleState();
   const entityTitle = reportedTitleFor(reportedEntityTitle, view);
@@ -285,9 +293,22 @@ function ShellContent() {
   const conn = useStoreSelector((s) => s.conn);
   const snapshotLoaded = useStoreSelector((s) => s.snapshotLoaded);
   const authRequired = useStoreSelector((s) => s.authRequired);
-  const offlineHeld = useConnectionLostFor(conn, 2000);
-  // The rail tile and the Instances card agree with the banners below: neither is Online while one
-  // is shown (#1970, #2102).
+  // Pairing and a remote instance need more than a retry, so their banners say it instead (§12.5).
+  const pairingRequired = authRequired && conn !== "online";
+  const remoteLost = useConnectionLostFor(conn, RECONNECTING_AFTER_MS) && activeInstanceKind === "remote";
+  const connectionStatus = useConnectionStatusSource({ enabled: !pairingRequired && activeInstanceKind !== "remote" });
+  const mainBodyRef = useRef<HTMLDivElement>(null);
+  const pull = usePullToRefresh({
+    mainRef: mainBodyRef,
+    online: conn === "online",
+    enabled: !pairingRequired,
+    onRefresh: () => {
+      if (conn !== "online") connectionStatus.tryNow();
+      return refreshConnection();
+    },
+  });
+  // The rail tile and the Instances card agree with the status line and the banners below: neither is
+  // Online while one is shown (#1970, #2102).
   const connectionLost = useConnectionLost(conn);
   const instanceConnection = activeInstanceConnection({ conn, authRequired, connectionLost });
   useEffect(() => {
@@ -848,21 +869,18 @@ function ShellContent() {
         )}
         {/* Once a 1008 latched authRequired, the pairing card stays mounted through the
             background retries' connecting/offline states so the draft is never wiped. */}
-        {authRequired && conn !== "online" ? (
+        {pairingRequired ? (
           instances.activeProfile.kind === "remote"
             ? <RemoteInstanceBanner authenticationRequired />
             : <PairingBanner conn={conn} />
-        ) : (
-          offlineHeld && (
-            instances.activeProfile.kind === "remote"
-              ? <RemoteInstanceBanner />
-              : <OfflineBanner connecting={conn === "connecting"} onRetryNow={reconnectNow} />
-          )
-        )}
+        ) : remoteLost && <RemoteInstanceBanner />}
+        {/* The one live region for the connection: a pull's own words while it runs, else the line's. */}
+        <span className="sr-only" role="status">{pull.announcement || connectionStatus.announcement}</span>
         <SecureDashboardNotice connected={conn === "online"} />
         {/* Every route's page root is the `main` F6 zone; master-detail pages mark their own list
             and detail panes inside it (focus-zones.ts). */}
         <div
+          ref={mainBodyRef}
           className={`main-body${view.name === "inbox" || view.name === "session" || view.name === "board" ? " inbox-main-body" : ""}`}
           data-focus-zone="main"
           tabIndex={-1}
@@ -1057,8 +1075,14 @@ function ShellContent() {
       </LazyDialogBoundary>}
     </div></RemoteAccessProvider>
   );
-  // The rail tile and the Instances card read the banner's truth from here, so they never disagree.
-  return <ActiveInstanceConnectionProvider value={instanceConnection}>{shell}</ActiveInstanceConnectionProvider>;
+  // The rail tile and the Instances card read the same truth from here, so they never disagree.
+  return (
+    <ActiveInstanceConnectionProvider value={instanceConnection}>
+      <ConnectionStatusProvider value={connectionStatus}>
+        <PullRowProvider value={pull.source}>{shell}</PullRowProvider>
+      </ConnectionStatusProvider>
+    </ActiveInstanceConnectionProvider>
+  );
 }
 
 export function Header({
@@ -1078,6 +1102,7 @@ export function Header({
   onSessionBack?: () => void;
 }) {
   const title = viewTitle(view);
+  const tryNow = useTryNowOffered();
   return (
     <header className="topbar">
       {/* Focusable only programmatically: the rescue below moves focus here when a layout swap
@@ -1093,13 +1118,16 @@ export function Header({
           >
             <ChevronLeftIcon size={20} />
           </button>
-          <h1 id="page-title" tabIndex={-1} title={sessionTitle}>{sessionType}{sessionTitle ?? title}</h1>
+          <div className="topbar-heading">
+            <h1 id="page-title" tabIndex={-1} title={sessionTitle}>{sessionType}{sessionTitle ?? title}</h1>
+            <ConnectionLine />
+          </div>
         </>
       ) : (
         <h1 id="page-title" tabIndex={-1}>{title}</h1>
       )}
-      {view.name === "session" && sessionActions && (
-        <div className="topbar-actions topbar-mobile-controls">{sessionActions}</div>
+      {view.name === "session" && (sessionActions || tryNow) && (
+        <div className="topbar-actions topbar-mobile-controls"><TryNowButton small />{sessionActions}</div>
       )}
     </header>
   );

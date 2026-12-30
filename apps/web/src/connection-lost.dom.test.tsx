@@ -8,7 +8,7 @@ import { useConnectionLostFor } from "./connection-lost.js";
 import type { ConnState } from "./store.js";
 
 /**
- * docs/design-system.md §12.5: the offline banner appears after 2s of disconnection. The store
+ * docs/design-system.md §12.5: the connection status appears after 2s of disconnection. The store
  * retries every 1.5s, so a lost connection flips between offline and connecting; the hold has to
  * span those retries, or the banner never appears at all.
  */
