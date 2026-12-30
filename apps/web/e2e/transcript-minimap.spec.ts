@@ -103,11 +103,32 @@ test("reading down from a message continues to the latest one, and Jump to Lates
   const box = (await reader(page).boundingBox())!;
   await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
   // The window holds turns 20 to 36; the rest arrives while the reader wheels down.
+  // A delayed render can skip turn 45 entirely, so accept any mounted turn at or beyond it.
+  let wheelFrom: { top: number; height: number } | null = null;
   await expect.poll(async () => {
-    await page.mouse.wheel(0, 2_500);
-    return row(page, 45).count();
-  }, { intervals: [60], timeout: 20_000 }).toBeGreaterThan(0);
+    // Do not pile up wheel input while scroll delivery or virtual rendering is behind.
+    const caughtUp = await reader(page).evaluate((element, previous) => {
+      if (previous === null) return true;
+      const frame = element.getBoundingClientRect();
+      const middle = frame.top + element.clientHeight / 2;
+      // A wheel at the loaded end can be a no-op; a new history page lets it continue.
+      const advanced = element.scrollTop > previous.top || element.scrollHeight > previous.height;
+      return advanced && [...element.querySelectorAll("[data-virtual-row]")].some((row) => {
+        const box = row.getBoundingClientRect();
+        return box.top <= middle && box.bottom >= middle;
+      });
+    }, wheelFrom);
+    if (!caughtUp) return 0;
+    const latest = await page.locator('[data-virtual-key^="item:user_message:"]').evaluateAll((rows) =>
+      Math.max(0, ...rows.map((element) => Number(element.getAttribute("data-virtual-key")!.split(":").at(-1)))));
+    if (latest < promptSeq(45)) {
+      wheelFrom = await reader(page).evaluate((element) => ({ top: element.scrollTop, height: element.scrollHeight }));
+      await page.mouse.wheel(0, 2_500);
+    }
+    return latest;
+  }, { intervals: [60], timeout: 20_000 }).toBeGreaterThanOrEqual(promptSeq(45));
   await expect(reader(page)).toHaveAttribute("data-follow-tail-state", "paused");
+  expect((await page.evaluate(() => window.minimapFixture.reads)).some((read) => read.startsWith("after "))).toBe(true);
   // From the middle of older rows, to rows that share none with them: earlier ones, then ones that
   // reach the latest message.
   for (const turn of [5, 48]) {
