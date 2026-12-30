@@ -1655,7 +1655,7 @@ test("a replaced history gives its own order: neither its numbers nor its turns 
     h.create("s", config);
     h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", config }, NOW);
     reader(h, "s", [...Array.from({ length: 20 }, () => turn(25)), made("old", 550, NOW + 1)])(0, 21);
-    assert.equal(h.db.reconcileRunnerHistory("s", 21, 3)!.reset, true);
+    assert.equal(h.db.reconcileRunnerHistory("s", 21, 2)!.reset, true);
     const page = (seq: number, ts: number, payload: SessionEventPayload) => {
       assert.equal(h.db.appendHydratedPage("s", { afterSeq: seq - 1, historyEpoch: 21, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 }, [{ seq, ts, payload }]).applied, true);
       h.svc.onSessionStatus("s", "idle");
@@ -2007,4 +2007,84 @@ test("a daily budget and a campaign keep what they held, and what they met, when
     h.svc.onSessionStatus("root", "idle");
     assert.equal(h.db.getSession("root")!.status, "stopped");
   } finally { h.db.close(); }
+});
+
+/** A Claude session `t` with one request of 100 and 10 tokens shown live, and then a suggestion of $0.90 in `s`. */
+function claudeWindow() {
+  const day = sharedDay(true), { h } = day;
+  h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
+  h.db.setUsageRateTable(new Map(["rated", "other"].map((model) => [model, { inputCostPerToken: 0.001, outputCostPerToken: 0.001, cacheReadCostPerToken: 0.001, cacheCreationCostPerToken: 0.001 }])));
+  day.snapshot("t", { driver: "claude-code" });
+  const usage = (model: string, inputTokens: number, outputTokens: number, extra = {}) => ({ kind: "token_usage", model, inputTokens, outputTokens,
+    costUsd: (inputTokens + outputTokens) / 1_000, costIsEstimate: true, ...extra }) as SessionEventPayload;
+  h.svc.onSessionEvent("t", { kind: "token_usage", model: "rated", inputTokens: 100, outputTokens: 10, liveUsage: "provisional" } as SessionEventPayload, 1, NOW, "r");
+  h.svc.onSessionEvent("s", ratedSuggestion(900, NOW), 1, NOW, "r");
+  return { ...day, usage };
+}
+
+test("a Claude settlement brings in a suggestion only by what was not shown live, whichever model and record has it", () => {
+  const settled = { liveUsage: "settled" };
+  for (const [label, records, held] of [
+    ["the request alone", [["rated", 100, 10, settled]], 0.9],
+    ["a subagent's model after it", [["rated", 100, 10], ["other", 50, 5, settled]], 0],
+    ["a subagent's model before it", [["other", 50, 5], ["rated", 100, 10, settled]], 0],
+    ["the request in two records", [["rated", 60, 5], ["other", 40, 5, settled]], 0.9],
+    ["a fee without tokens", [["rated", 100, 10], ["<provider-fees>", 0, 0, { ...settled, costUsd: 0.05 }]], 0],
+    ["closed without a figure", [["rated", 0, 0, { ...settled, costUsd: undefined }]], 0.9],
+    ["shown again, the rest unknown", [["rated", 100, 10, { liveUsage: "republished" }], ["rated", 0, 0, { ...settled, costUsd: undefined, accountingIncomplete: true }]], 0.9],
+  ] as Array<[string, Array<[string, number, number, object?]>, number]>) for (const by of ["events", "a snapshot", "a snapshot from before it, then events"]) {
+    const { h, usage, look, snapshot, close } = claudeWindow();
+    try {
+      const [tokensIn, tokensOut] = [1, 2].map((at) => records.reduce((sum, record) => sum + Number(record[at]), 0)) as [number, number];
+      const unknown = label.endsWith("unknown") || label.endsWith("figure"), costUsd = (tokensIn + tokensOut) / 1_000 + (label === "a fee without tokens" ? 0.05 : 0);
+      if (by === "a snapshot" && (unknown || label === "a fee without tokens")) continue; // It names no record.
+      if (by === "a snapshot") snapshot("t", { driver: "claude-code", status: "running", seq: 1 + records.length, tokensIn, tokensOut, costUsd, acknowledgedCostUsd: costUsd });
+      if (by === "a snapshot from before it, then events") {
+        snapshot("t", { driver: "claude-code", status: "running", seq: 2 });
+        h.svc.onSessionEvent("t", { kind: "agent_message", text: "x" }, 2, NOW, "r");
+      }
+      const first = by.startsWith("a snapshot from") ? 3 : 2;
+      records.forEach(([model, input, output, extra], index) => h.svc.onSessionEvent("t", usage(model, input, output, extra), first + index, NOW, "r"));
+      assert.equal(look()[1], held, `${label}, by ${by}`);
+      h.svc.onSessionEvent("s", ratedSuggestion(50, NOW, "b"), 2, NOW, "r");
+      h.svc.onSessionEvent("t", usage("rated", 1, 0), 2 + records.length + (by.startsWith("a snapshot from") ? 1 : 0), NOW, "r");
+      assert.equal(look()[1], 0, `${label}, by ${by}: a later turn is new`);
+    } finally { close(); }
+  }
+});
+
+test("a replaced history read in many pages before any snapshot charges nothing again and is no new usage", () => {
+  for (const pages of [[1, 1, 1], [2, 1], [1, 2], [3]]) {
+    const { h, snapshot, look, clear, close } = sharedDay();
+    try {
+      const log: SessionEventPayload[] = [{ kind: "agent_message", text: "x" }, ratedTurn(10), ratedTurn(5)];
+      h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", status: "idle", config: { model: "rated" } }, NOW);
+      const read = (sizes: number[], historyEpoch: number) => {
+        let after = 0;
+        for (const size of sizes) {
+          assert.equal(h.db.appendHydratedPage("t", { afterSeq: after, historyEpoch, eventEpoch: h.db.getSession("t")!.eventEpoch ?? 0 },
+            log.slice(after, after + size).map((payload, index) => ({ seq: after + index + 1, ts: NOW, payload }))).applied, true);
+          after += size;
+        }
+      };
+      read([3], 20);
+      h.svc.onSessionEvent("s", ratedSuggestion(1_100, NOW), 1, NOW, "r");
+      const before = look();
+      assert.deepEqual(before, [1.115, 1.1, null]);
+      assert.equal(h.db.reconcileRunnerHistory("t", 21, 3)!.reset, true);
+      read(pages, 21);
+      assert.deepEqual([look(), near9(h.db.getSession("t")!.costUsd)], [before, 0.015], `${pages}`);
+      // A turn that only the new log has is counted by the next snapshot, and one past that log by its event.
+      for (const [by, count] of [["snapshot", () => snapshot("t", { historyEpoch: 21, seq: 3, tokensIn: 16, costUsd: 0.016, acknowledgedCostUsd: 0.016 })],
+        ["event", () => h.svc.onSessionEvent("t", ratedTurn(1), 4, NOW, "r")]] as Array<[string, () => void]>) {
+        count();
+        assert.deepEqual(look().slice(1), [0, "daily_budget"], `${pages}: by ${by}`);
+        clear();
+        h.svc.onSessionEvent("s", ratedSuggestion(100, NOW, by), by === "snapshot" ? 2 : 3, NOW, "r");
+        assert.equal(look()[1], 0.1, `${pages}: after ${by}`);
+        clear();
+      }
+      assert.equal(near9(h.db.getSession("t")!.costUsd), 0.017);
+    } finally { close(); }
+  }
 });
