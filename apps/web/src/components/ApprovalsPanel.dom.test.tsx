@@ -338,19 +338,22 @@ test("a reconnect reads the policies again and keeps the ones on screen when tha
 });
 
 test("opened while a retry is still opening, it reads again once that is back; on a first connection it does not (#5563)", async () => {
-  const api = stub(TOOL_POLICIES);
-  const view = await mountConnected(api.client, false);
-  await view.snapshot();
-  await view.lose();
-  await view.replaceConnection();
-  api.failLoads = 1;
-  await view.show();
-  await view.settle();
-  assert.match(view.container.textContent ?? "", /Couldn't Load Approvals/);
-  await view.snapshot();
-  assert.equal(api.loads, 2);
-  assert.doesNotMatch(view.container.textContent ?? "", /Couldn't Load Approvals/);
-  await view.unmount();
+  // The connection was lost after the whole inventory, or after only its first page.
+  for (const sessionsComplete of [true, false]) {
+    const api = stub(TOOL_POLICIES);
+    const view = await mountConnected(api.client, false);
+    await view.push({ type: "snapshot", runners: [], sessions: [], sessionsComplete });
+    await view.lose();
+    await view.replaceConnection();
+    api.failLoads = 1;
+    await view.show();
+    await view.settle();
+    assert.match(view.container.textContent ?? "", /Couldn't Load Approvals/);
+    await view.snapshot();
+    assert.equal(api.loads, 2);
+    assert.doesNotMatch(view.container.textContent ?? "", /Couldn't Load Approvals/);
+    await view.unmount();
+  }
 
   const first = stub(TOOL_POLICIES);
   const opening = await mountConnected(first.client);

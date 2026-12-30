@@ -215,7 +215,7 @@ export function useSubscriptionUsage(active = true) {
   }, [active, pollVisible]);
 
   // Reads even while an earlier read is in flight: that one may predate the reconnect. A manual
-  // refresh shows its own answer.
+  // refresh shows its own answer, or reads again when it fails.
   useOnReconnect(() => { if (activeRef.current && !inFlight.current) void readLatest(); });
 
   const refresh = useCallback(async (account?: SubscriptionRefreshAccount) => {
@@ -249,11 +249,12 @@ export function useSubscriptionUsage(active = true) {
         tone: "error",
         detail: cause instanceof Error ? cause.message : undefined,
       });
+      void readLatest();
     } finally {
       inFlight.current = false;
       if (mounted.current) setRefreshing(null);
     }
-  }, [api, showToast]);
+  }, [api, readLatest, showToast]);
 
   const groups = useMemo(() => subscriptionAccountGroups(data?.sources ?? []), [data]);
   // The tab's count is exactly the window badges the tab shows (Exhausted, Approaching Limit,

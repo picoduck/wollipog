@@ -36,23 +36,18 @@ export function useSnapshotEverLoaded(): boolean {
 }
 
 /** Runs `read` when the connection is back, for what a page reads over HTTP: it may have missed
- * changes. Pull to refresh relies on it too, since it replaces the connection (§15.4). */
+ * changes. Pull to refresh relies on it too, since it replaces the connection (§15.4). Every
+ * connection starts with a snapshot; the first one of all is no reconnect. */
 export function useOnReconnect(read: () => void): void {
-  const conn = useOptionalStoreSelector((state) => state.conn);
+  const revision = useOptionalStoreSelector((state) => state.snapshotRevision) ?? 0;
   const latest = useRef(read);
   useLayoutEffect(() => { latest.current = read; });
-  const previous = useRef(conn);
-  /** The connection went away since the last read, or was away when this mounted; a first connection
-   * that is still opening did not. */
-  const missed = useRef(useSnapshotState().offline);
+  const seen = useRef(revision);
   useEffect(() => {
-    if (conn !== "online") missed.current ||= conn !== "connecting" || previous.current === "online";
-    else if (missed.current) {
-      missed.current = false;
-      latest.current();
-    }
-    previous.current = conn;
-  }, [conn]);
+    const reconnected = seen.current > 0 && revision !== seen.current;
+    seen.current = revision;
+    if (reconnected) latest.current();
+  }, [revision]);
 }
 
 export interface StateProps {

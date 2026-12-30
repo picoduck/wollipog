@@ -1344,7 +1344,7 @@ test("a reconnect reads the subscriptions on screen again (#5563)", async () => 
   }
 });
 
-test("a manual Subscriptions refresh shows its own answer, whatever its clock says (#5563)", async () => {
+test("a manual Subscriptions refresh shows its own answer, whatever its clock says, or reads again when it fails (#5563)", async () => {
   const usage = (remainingPercent: number, generatedAt: number) => ({
     sources: [{ sourceId: "work", runnerId: "laptop", runnerName: "Laptop", agentId: "codex", agentName: "Codex",
       provider: "codex", providerAccountId: "work", state: "available", freshness: "fresh", fetchedAt: Date.now(),
@@ -1352,27 +1352,37 @@ test("a manual Subscriptions refresh shows its own answer, whatever its clock sa
     staleAfterMs: 600_000, generatedAt,
   });
   let reads = 0;
+  let cached = usage(71, 2_000);
   let answer!: (usage: object) => void;
+  let fail!: (reason: Error) => void;
   const client = {
     ...usageClient(response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day")),
-    subscriptionUsage: async () => { reads += 1; return usage(71, 2_000); },
-    refreshSubscriptionUsage: () => new Promise((resolve) => { answer = resolve; }),
+    subscriptionUsage: async () => { reads += 1; return cached; },
+    refreshSubscriptionUsage: () => new Promise((resolve, reject) => { answer = resolve; fail = reject; }),
   } as unknown as ApiClient;
   const view = await renderWithFleet(client, fleet, null);
   try {
     assert.match(view.container.textContent ?? "", /71%/);
     const before = reads;
-    const refreshAll = [...view.container.querySelectorAll("button")]
-      .find((button) => button.textContent?.includes("Refresh All"))!;
-    await act(async () => { refreshAll.click(); });
-    await act(async () => { void refreshConnection(); });
-    await act(async () => {
-      view.socket.push({ type: "snapshot", runners: fleet, boxes: [], sessions: [] } as unknown as UiSnapshotMessage);
-      await settleLoad();
-    });
+    const refreshThroughReconnect = async () => {
+      const refreshAll = [...view.container.querySelectorAll("button")]
+        .find((button) => button.textContent?.includes("Refresh All"))!;
+      await act(async () => { refreshAll.click(); });
+      await act(async () => { void refreshConnection(); });
+      await act(async () => {
+        view.socket.push({ type: "snapshot", runners: fleet, boxes: [], sessions: [] } as unknown as UiSnapshotMessage);
+        await settleLoad();
+      });
+    };
+    await refreshThroughReconnect();
     assert.equal(reads, before, "the refresh under way answers for the reconnect");
     await act(async () => { answer({ ...usage(23, 1_000), refresh: { attempted: 1, failed: 0 } }); await settleLoad(); });
     assert.match(view.container.textContent ?? "", /23%/);
+
+    await refreshThroughReconnect();
+    cached = usage(48, 3_000);
+    await act(async () => { fail(new Error("lost")); await settleLoad(); });
+    assert.match(view.container.textContent ?? "", /48%/);
   } finally {
     await view.unmount();
   }
