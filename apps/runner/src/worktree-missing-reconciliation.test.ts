@@ -1,14 +1,17 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import type { RunnerToControlPlane } from "@wollipog/protocol";
-import { SessionStore } from "./session-store.js";
+import { SessionStore, type SessionMeta } from "./session-store.js";
 import { SessionManager } from "./session-manager.js";
 import { isolateFromAmbientIgnores } from "./git-test-repo.js";
 import { createRequestedWorktree, worktreeExternalRemovalState, worktreeIsAbsent, WorktreeCleanupJournal } from "./worktree.js";
+
+type SessionWorktree = NonNullable<SessionMeta["worktrees"]>[number];
 
 for (const external of ["removed", "missing_registered", "unregistered_directory"] as const) {
   test(`archived removal reconciliation preserves data and resume recovery: ${external}`, async () => {
@@ -268,3 +271,173 @@ test("periodic reconciliation clears external removal after refusal without dele
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+/** Sessions of one repository, whose forge answers that every pull request is still open. */
+function reconciliationHarness(t: TestContext) {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-reconciliation-scan-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const repo = join(root, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
+  git("init", "-b", "main");
+  isolateFromAmbientIgnores(repo);
+  git("-c", "user.name=Test", "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false",
+    "commit", "--allow-empty", "-m", "base");
+  const storeRoot = join(root, "data", "sessions");
+  const store = new SessionStore(storeRoot);
+  let clock = 1;
+  const create = (sessionId: string, overrides: Partial<SessionMeta> = {}) => store.create({
+    sessionId, agentId: "claude", workspaceId: "repo", repoPath: repo, worktreePath: null, worktrees: [],
+    driver: "claude-code", command: "claude", args: [], env: {}, context: { kind: "native" }, agentSessionId: null,
+    status: "stopped", title: sessionId, config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null,
+    pendingApproval: null, seq: 0, createdAt: clock, updatedAt: clock++, ...overrides,
+  });
+  /** A recorded worktree whose directory is present, or gone from both disk and Git. */
+  const worktree = (name: string, { present = true, linked = false } = {}) => {
+    const path = join(root, "worktrees", name);
+    mkdirSync(present ? path : dirname(path), { recursive: true });
+    return { id: name, path, branch: `fix/${name}`, source: "created" as const,
+      ...(linked ? { pullRequest: { url: `https://github.com/example/repo/pull/${name}`, state: "open" as const } } : {}) };
+  };
+  const logs: string[] = [];
+  const manager = new SessionManager(() => {}, (line) => logs.push(line), store, "runner", undefined, undefined, join(root, "data"));
+  t.after(() => manager.shutdownAll());
+  const asked: string[] = [];
+  Object.assign(manager, {
+    readWorktreeBranch: async () => null,
+    resolveWorktreePullRequestState: async (_path: string, url: string) => { asked.push(url.split("/").at(-1)!); return { state: "open" }; },
+    resolveWorktreeMergeQueue: async () => null,
+  });
+  const journal = (manager as unknown as { cleanupJournal: WorktreeCleanupJournal }).cleanupJournal;
+  /** Run `work` while one session's metadata file cannot be read. */
+  const whileUnreadable = async (sessionId: string, work: () => Promise<void>) => {
+    const metaPath = join(storeRoot, sessionId, "meta.json");
+    const stat = fs.statSync;
+    const unreadable = t.mock.method(fs, "statSync", (path: fs.PathLike, options?: fs.StatSyncOptions) => {
+      if (path === metaPath) throw Object.assign(new Error("read failed"), { code: "EIO" });
+      return stat(path, options);
+    });
+    syncBuiltinESMExports();
+    try {
+      assert.equal(store.readMeta(sessionId), null);
+      await work();
+    } finally {
+      unreadable.mock.restore();
+      syncBuiltinESMExports();
+    }
+  };
+  const reconcile = () => manager.reconcileWorktreePullRequests({ replayDeferredRetirements: false });
+  const rows = (sessionId: string) => store.readMeta(sessionId)?.worktrees?.map((item) => item.id);
+  return { storeRoot, whileUnreadable, logs, store, create, worktree, manager, journal, asked, reconcile, rows };
+}
+
+test("reconciliation reads only the sessions with a worktree and scans the store for none that is present", async (t) => {
+  const h = reconciliationHarness(t);
+  for (let i = 0; i < 20; i++) h.create(`s_plain${i}`);
+  for (const id of ["1", "2", "3"]) {
+    const current = h.worktree(id, { linked: true });
+    h.create(`s_${id}`, { worktreePath: current.path, worktreeBranch: current.branch,
+      worktrees: [current, h.worktree(`${id}-earlier`)] });
+  }
+  h.create("s_deleted", { worktrees: [h.worktree("deleted", { linked: true })] });
+  h.store.markDeleted("s_deleted");
+  await h.reconcile();
+  assert.deepEqual(h.asked.splice(0), ["1", "2", "3"]);
+
+  const scans = t.mock.method(h.store, "listSessions");
+  const reads = t.mock.method(h.store, "readMeta");
+  await h.reconcile();
+  assert.deepEqual(h.asked.splice(0), ["1", "2", "3"]);
+  assert.equal(scans.mock.callCount(), 0);
+  assert.deepEqual([...new Set(reads.mock.calls.map((call) => call.arguments[0]))].sort(),
+    ["s_1", "s_2", "s_3", "s_deleted"]);
+
+  // What changed since the last pass is what the next one looks at.
+  h.store.patchMeta("s_1", { worktreePath: null, worktrees: [] });
+  h.store.patchMeta("s_plain7", { worktrees: [h.worktree("7", { linked: true })] });
+  h.store.remove("s_2");
+  h.create("s_4", { worktrees: [h.worktree("4", { linked: true })] });
+  await h.reconcile();
+  assert.deepEqual(h.asked, ["7", "3", "4"]);
+  assert.equal(scans.mock.callCount(), 0);
+});
+
+for (const seeding of ["at startup", "by the first pass"]) {
+  test(`a session that could not be read when the inventory was seeded ${seeding} is reconciled once it can be`, async (t) => {
+    const h = reconciliationHarness(t);
+    const current = h.worktree("1", { linked: true });
+    h.create("s_1", { worktreePath: current.path, worktreeBranch: current.branch, worktrees: [current] });
+    await h.whileUnreadable("s_1", async () => {
+      if (seeding === "at startup") h.manager.reconcileStore();
+      await h.reconcile();
+    });
+    assert.deepEqual(h.asked, []);
+    const scans = t.mock.method(h.store, "listSessions");
+    // A pass that startup began may still be running, and a second one does not start beside it.
+    for (let i = 0; i < 100 && h.asked.length === 0; i++) {
+      await h.reconcile();
+      await new Promise((resolve) => setTimeout(resolve, 5));
+    }
+    assert.deepEqual(h.asked, ["1"]);
+    assert.equal(scans.mock.callCount(), 0);
+  });
+}
+
+test("a session that still cannot be read holds up no other session, and is tried again on every pass", async (t) => {
+  const h = reconciliationHarness(t);
+  for (const id of ["1", "2"]) h.create(`s_${id}`, { worktrees: [h.worktree(id, { linked: true })] });
+  await h.whileUnreadable("s_1", h.reconcile);
+  assert.deepEqual(h.asked.splice(0), ["2"]);
+  // Reading it now fails outright: a history reset of it was announced and cannot be completed.
+  const reset = join(h.storeRoot, "s_1", "events.reset.json");
+  writeFileSync(reset, "damaged");
+  for (let pass = 0; pass < 2; pass++) {
+    h.logs.length = 0;
+    await h.reconcile();
+    assert.deepEqual(h.asked.splice(0), ["2"]);
+    assert.equal(h.logs.filter((line) => line.includes("s_1") && line.includes("reset intent is malformed")).length, 1);
+  }
+  rmSync(reset);
+  await h.reconcile();
+  assert.deepEqual(h.asked, ["1", "2"]);
+});
+
+test("a worktree that is gone keeps its row while any other stored session lists it", async (t) => {
+  const h = reconciliationHarness(t);
+  const gone = h.worktree("gone", { present: false });
+  h.create("s_owner", { worktrees: [gone] });
+  h.create("s_other", { worktrees: [{ ...gone, source: "attached" }] });
+  await h.reconcile();
+  assert.deepEqual(h.rows("s_owner"), ["gone"]);
+  // A deleted session still counts until its files are gone.
+  h.store.markDeleted("s_other");
+  await h.reconcile();
+  assert.deepEqual(h.rows("s_owner"), ["gone"]);
+  h.store.remove("s_other");
+  await h.reconcile();
+  assert.deepEqual(h.rows("s_owner"), []);
+});
+
+for (const [name, claim] of [
+  ["another session lists it", (h, gone) => h.create("s_late", { worktrees: [{ ...gone, source: "attached" }] })],
+  ["a cleanup of it is recorded", (h, gone) => h.journal.add({ sessionId: "s_owner", worktreeId: gone.id,
+    cleanupId: "late", repoPath: h.store.readMeta("s_owner")!.repoPath, worktreePath: gone.path,
+    context: { kind: "native" }, branch: gone.branch, removalMode: "safe", trigger: "archive_retirement" })],
+] as [string, (h: ReturnType<typeof reconciliationHarness>, gone: SessionWorktree) => void][]) {
+  test(`a worktree that is gone keeps its row when ${name} while Git is asked about it`, async (t) => {
+    const h = reconciliationHarness(t);
+    const gone = h.worktree("gone", { present: false });
+    h.create("s_owner", { worktrees: [gone] });
+    // The journal is consulted right before Git is started, and a microtask runs before Git can answer.
+    const list = h.journal.list.bind(h.journal);
+    let claimed = false;
+    t.mock.method(h.journal, "list", () => {
+      if (!claimed) queueMicrotask(() => claim(h, gone));
+      claimed = true;
+      return list();
+    });
+    await h.reconcile();
+    assert.equal(claimed, true);
+    assert.deepEqual(h.rows("s_owner"), ["gone"]);
+  });
+}

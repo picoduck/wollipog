@@ -79,6 +79,8 @@ export function isOrganizationAdministrationRoute(routePath: string): boolean {
     .some(path => routePath === path || routePath.startsWith(`${path}/`));
 }
 
+const PROMPT_SUGGESTION_SETTINGS_ROUTE = "/api/prompt-suggestion-settings";
+
 /** Shared owner API global-resource ceiling. Assistant transports must not bypass it. */
 export function humanGlobalResourceAuthorizationError(method: string, routePath: string, principal: HumanPrincipal): string | null {
   const memberScopedRoute = routePath === "/api/remote-access" || routePath === "/api/instance" || routePath === "/api/compatibility" ||
@@ -86,6 +88,8 @@ export function humanGlobalResourceAuthorizationError(method: string, routePath:
     // Every member reads the Server Name (#5404); its handler limits changes to the personal
     // organization's owners and admins, as this gate does for other global resources.
     routePath === "/api/server-name" ||
+    // Each person's own Prompt Suggestions choice (#5536); its handler addresses only that person.
+    routePath === PROMPT_SUGGESTION_SETTINGS_ROUTE ||
     // Voice dictation: each person's own choices and key, and the shared key they may use. Its
     // handler limits changes to the organization's key to owners and admins.
     routePath === "/api/dictation" || routePath.startsWith("/api/dictation/") ||
@@ -176,7 +180,8 @@ export function mutationAuthorizationError(
   }
   // Agent Harness defaults are private per-user preferences, not mutations of shared organization
   // resources. The route still requires an authenticated human and can only address that user.
-  if (routePath === "/api/agent-harness-defaults" || routePath === "/api/orchestrator-settings" || routePath === "/api/review-settings") {
+  if (routePath === "/api/agent-harness-defaults" || routePath === "/api/orchestrator-settings" || routePath === "/api/review-settings" ||
+      routePath === PROMPT_SUGGESTION_SETTINGS_ROUTE) {
     return null;
   }
   if (!canOperate(principal.role)) return "read-only members cannot mutate organization resources";

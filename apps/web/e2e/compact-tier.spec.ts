@@ -16,6 +16,7 @@ const ROUTES = [
   { query: "path=%2Fskills", title: "Agent Skills" },
   { query: "path=%2Farchived", title: "Archived Sessions" },
   { query: "path=%2Fusage", title: "Usage and Cost" },
+  { query: "path=%2Fupdates", title: "Updates" },
   { query: "path=%2Fsettings", title: "Settings" },
 ] as const;
 
@@ -294,7 +295,7 @@ test.describe("at 940×600 with a mouse, the desktop app's minimum window", () =
     const rail = await page.evaluate(() => {
       const box = (element: Element) => element.getBoundingClientRect();
       const items = [...document.querySelectorAll(".app-rail .rail-item")];
-      const settings = document.querySelector(".rail-settings > .rail-item")!;
+      const updates = document.querySelector(".rail-updates > .rail-item")!;
       const destinations = document.querySelector(".rail-destinations")!;
       return {
         names: items.map((item) => item.getAttribute("aria-label")),
@@ -305,19 +306,18 @@ test.describe("at 940×600 with a mouse, the desktop app's minimum window", () =
           box(line.nextElementSibling!).top - box(line).bottom,
         ]),
         // What is left under the last destination for #1970's instance tile and #1968's toggle.
-        slack: box(settings).top - box(destinations).bottom,
+        slack: box(updates).top - box(destinations).bottom,
       };
     });
     expect(rail.names[0]).toBe("Search");
-    expect(rail.names.at(-1)).toBe("Settings");
-    expect(rail.names).toHaveLength(10);
+    expect(rail.names.slice(-2)).toEqual(["Updates", "Settings"]);
+    expect(rail.names).toHaveLength(11);
     expect(rail.sizes, "36px items at a short height").toEqual(["36x36"]);
     expect(rail.gap).toBe("2px");
     expect(rail.separatorGaps, "4px either side of a group hairline").toEqual([[4, 4], [4, 4]]);
     // This page already draws #1968's labels toggle under Settings, so the slack only has to hold
     // #1970's instance tile, which the desktop app adds. `desktop-title-bar.spec.ts` checks the
-    // whole desktop rail, tile and toggle included, at this size: with eight destinations it
-    // fits and does not scroll.
+    // whole desktop rail, tile and toggle included, at this size with Updates above Settings.
     expectGeometry(rail.slack, "room for the instance tile")
       .toBeGreaterThanOrEqual(36 + 2);
   });

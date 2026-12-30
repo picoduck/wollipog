@@ -9,7 +9,7 @@ import { dialogMotionSettled } from "./dialog-motion.js";
 
 const FIXTURE = "/command-inbox-projects-e2e.html?fullShell=1&scenario=pinned-summary";
 
-async function openSession(page: Page, width: number, storage: Record<string, string> = {}) {
+async function openSession(page: Page, width: number, storage: Record<string, string> = {}, extra = "") {
   await page.setViewportSize({ width, height: 900 });
   await page.addInitScript((values) => {
     // Seed storage on the first document only, so a reload inside a test keeps what the app wrote.
@@ -18,7 +18,7 @@ async function openSession(page: Page, width: number, storage: Record<string, st
     localStorage.clear();
     for (const [key, value] of Object.entries(values)) localStorage.setItem(key, value);
   }, storage);
-  await page.goto(FIXTURE);
+  await page.goto(FIXTURE + extra);
   await page.getByRole("button", { name: /Alpha Session/ }).first().click();
   const expand = page.getByRole("button", { name: "Open Session", exact: true });
   await waitForSessionPreview(page);
@@ -147,6 +147,22 @@ test("a wide right panel turns the summary into a drawer, and the reader never d
   }
   expect(docked, "the sweep reaches the docked layout").toBeGreaterThan(0);
   expect(drawers, "the sweep reaches the drawer layout").toBeGreaterThan(0);
+});
+
+test("at 834px Escape in the composer closes the drawer before it dismisses a suggested follow-up", async ({ page }) => {
+  await openSession(page, 834, {}, "&suggestion=Add+a+test");
+  const input = page.locator(".composer-input");
+  await expect(input).toHaveAttribute("placeholder", "Add a test");
+  await toggle(page).click();
+  await expect(summary(page)).toHaveAttribute("data-presentation", "drawer");
+  await input.focus();
+  await page.keyboard.press("Escape");
+  await expect(summary(page)).toHaveCount(0);
+  await expect(input).toHaveAttribute("placeholder", "Add a test");
+  await input.focus();
+  await page.keyboard.press("Escape");
+  await expect(input).not.toHaveAttribute("placeholder", "Add a test");
+  await expect(input).toBeFocused();
 });
 
 test("at 834px the toggle opens a drawer under the session bar that Escape closes, with the bar still live", async ({ page }) => {

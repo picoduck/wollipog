@@ -26,15 +26,10 @@ async function openMoreSheet(page: Page) {
  * assert rendered geometry — where the rail and the sheet actually end up.
  */
 
-/**
- * The sheet's trailing row (#458), which is a route but deliberately not a GLOBAL_VIEW_ITEMS
- * destination — that array numbers the desktop rail and its digit shortcuts. Both halves come from
- * production's own canonical functions so the checks below stay non-circular.
- */
-const SETTINGS_ROW = {
-  path: viewPath({ name: "settings" } as View),
-  title: viewTitle({ name: "settings" } as View),
-};
+// These two fixed destinations follow the numbered rail items and have no digit shortcuts.
+const FIXED_ROWS = ([{ name: "updates" }, { name: "settings" }] as const).map(view => ({
+  id: view.name, path: viewPath(view), name: viewTitle(view),
+}));
 
 const phone = devices["Pixel 7"];
 test.use({
@@ -419,7 +414,7 @@ const THEMES = ["dark", "light"] as const;
  * paint in both themes. It takes sheetShortLabel's floors, and losing a third of it
  * (1747 × 2/3 = 1165) still trips the 1330 paint floor.
  */
-const SHORT_SHEET_TITLES = new Set(["Settings", "Assistants"]);
+const SHORT_SHEET_TITLES = new Set(["Settings", "Assistants", "Updates"]);
 const MARKS = {
   icon: { paint: 1000, legible: 450, illegibleCells: 0, minContrast: CONTRAST.icon },
   moreTrigger: { paint: 245, legible: 105, illegibleCells: 0, minContrast: CONTRAST.icon },
@@ -724,11 +719,9 @@ test("no two destinations render the same glyph", async ({ page }) => {
   await measure(page.locator(".rail-destinations > .rail-item > .rail-tab-pill > .rail-icon > svg"));
   await openMoreSheet(page);
   await measure(page.locator(`${MORE_SHEET} .menu-icon > svg`));
-  // Every destination plus the sheet's trailing Settings row. The gear is measured with them
-  // rather than excluded: a Settings glyph collapsed into a destination's shape is exactly as
-  // unusable as two destinations sharing one, and this is the only check that would catch it.
-  expect(masks.length, "every destination and the Settings row must carry an icon")
-    .toBe(GLOBAL_VIEW_ITEMS.length + 1);
+  // Fixed destinations must also have distinct, visible glyphs.
+  expect(masks.length, "every numbered and fixed destination must carry an icon")
+    .toBe(GLOBAL_VIEW_ITEMS.length + FIXED_ROWS.length);
 
   // Normalized to each mask's own painted bounding box before comparing. A raw comparison is
   // position-sensitive, so the SAME rectangle shifted 1.5px per destination differed by more than
@@ -772,7 +765,8 @@ test("no two destinations render the same glyph", async ({ page }) => {
  */
 // The overflow set is every destination off the default phone bar (#1959).
 const MOBILE_PRIMARY_DEFAULTS = phoneBarViews(defaultRailPreferences());
-for (const current of GLOBAL_VIEW_ITEMS.filter((item) => !MOBILE_PRIMARY_DEFAULTS.includes(item.id))) {
+const overflowDefaults = GLOBAL_VIEW_ITEMS.filter((item) => !MOBILE_PRIMARY_DEFAULTS.includes(item.id));
+for (const current of [...overflowDefaults, ...FIXED_ROWS]) {
   test(`the More control reads as current on ${current.name}`, async ({ page }) => {
     await useHarness(page, { view: current.id });
     await openKeyboard(page);
@@ -823,6 +817,7 @@ test("each destination navigates to itself", async ({ page }) => {
   }
 
   const visited = await page.evaluate(() => window.navigations);
+  expect(overflow.slice(-FIXED_ROWS.length)).toEqual(FIXED_ROWS.map((row) => row.path));
   expect(visited.length, "one navigation per destination").toBe(names.length + overflow.length);
   // Distinct is the property that fails when every link is pointed at one view. Route names are
   // not path segments — `runners` is served at `/connections/machines` — so the href a long-press
@@ -1086,9 +1081,7 @@ async function expectEveryDestinationReachable(page: Page, occluded: number) {
     // itself in the diagnostics. The expected title comes from production's canonical list instead.
     const path = await item.evaluate((element) => new URL((element as HTMLAnchorElement).href).pathname);
     const destination = GLOBAL_VIEW_ITEMS.find((entry) => viewPath({ name: entry.id } as View) === path);
-    // Settings rides in the sheet without being a rail destination, so it is named from its own
-    // canonical route title rather than from the destination list.
-    const expected = destination?.name ?? (path === SETTINGS_ROW.path ? SETTINGS_ROW.title : undefined);
+    const expected = destination?.name ?? FIXED_ROWS.find((row) => row.path === path)?.name;
     expect(expected, `no destination is served at ${path}`).toBeDefined();
     const label = expected!;
     await expect(item.locator(".menu-text"), `the row at ${path} must be labelled "${label}"`).toHaveText(label);
@@ -1142,6 +1135,18 @@ test.describe("in landscape", () => {
     if (overflow.scrollable) {
       expect(overflow.overflowY, "a sheet taller than its box must scroll").toMatch(/auto|scroll/);
     }
+
+    // Reach the fixed rows with the keyboard while the on-screen keyboard still occludes the bottom.
+    const sheet = page.locator(MORE_SHEET);
+    await page.keyboard.press("End");
+    await expect(sheet.getByRole("menuitem", { name: "Settings" })).toBeFocused();
+    await page.keyboard.press("ArrowUp");
+    const updates = sheet.getByRole("menuitem", { name: "Updates" });
+    await expect(updates).toBeFocused();
+    await expectHittable(updates, "Updates");
+    await page.keyboard.press("Space");
+    await expect(sheet).toHaveCount(0);
+    expect(await page.evaluate(() => window.navigations.at(-1))).toBe("updates");
   });
 });
 

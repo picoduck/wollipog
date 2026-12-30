@@ -967,7 +967,9 @@ kbd {
 }
 .app-rail.labelled .rail-brand { margin-left: var(--rail-inset); }
 .app-rail.labelled .rail-destinations { align-items: stretch; padding: 0 var(--rail-inset); }
+.app-rail.labelled .rail-updates,
 .app-rail.labelled .rail-settings { padding: 0 var(--rail-inset); }
+.app-rail.labelled .rail-updates > .rail-item,
 .app-rail.labelled .rail-settings > .rail-item { flex: 1 1 auto; }
 /* An 8px gap leaves the longest name room beside a hover keycap. */
 .app-rail.labelled .rail-item {
@@ -1006,6 +1008,7 @@ kbd {
 /* --- Phone "More" sheet (see phoneBarViews) --- */
 .rail-more { position: relative; display: none; }
 .rail-spacer { flex: 1; }
+.rail-updates,
 .rail-settings { display: flex; justify-content: center; width: 100%; }
 /* The instance tile's row, in the brand's place and with its spacing (§4.1, #1970). */
 .rail-instance {
@@ -3365,6 +3368,68 @@ button.status { cursor: pointer; }
   --text: var(--text-dim);
   color: var(--text-dim);
 }
+
+/* Updates shares the page scroll and the Settings group surfaces. */
+.updates-page > .settings-group,
+.updates-page > .section-title { margin-top: var(--space-6); margin-bottom: var(--space-6); }
+.updates-page .settings-group-title { overflow-wrap: anywhere; min-width: 0; }
+.updates-page .settings-group-action { flex: none; }
+.updates-page .settings-group-surface > .settings-group { padding: var(--space-4); }
+.inventory-summary { font: var(--type-body); }
+.batch-overview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+.batch-overview > .batch-actions { margin: 0; }
+.batch-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2) var(--space-3);
+  margin: var(--space-3) 0;
+}
+.updates-page .checkbox { min-height: var(--control-h); min-width: var(--control-h); }
+.updates-page .checkbox-mark > input:not(:checked) { border-color: var(--text-dim); }
+.inventory-summary progress { width: 100%; accent-color: var(--accent); }
+.inventory-summary p,
+.updates-page .settings-group-surface > p { margin: var(--space-2) 0; color: var(--text-dim); }
+.inventory-row {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  overflow-wrap: anywhere;
+  font: var(--type-small);
+}
+.inventory-info { display: grid; gap: var(--space-1); min-width: 0; flex: 1; color: var(--text-dim); }
+.inventory-info strong { font: var(--type-body-strong); color: var(--text); }
+.btn.update-action { min-height: var(--control-h); border-color: var(--text-dim); }
+@container (max-width: 560px) {
+  .inventory-row { flex-direction: column; align-items: flex-start; gap: var(--space-2); }
+  .inventory-info { max-width: 100%; }
+}
+
+.updates-page > .seg {
+  grid-auto-columns: auto;
+  margin-top: var(--space-3);
+  height: auto;
+  border-color: var(--text-dim);
+}
+.updates-page .seg-option {
+  min-height: var(--control-h);
+  white-space: normal;
+  padding-inline: var(--space-2);
+}
+.updates-page .seg-option[aria-checked="true"] { border-color: var(--text-dim); }
+.automatic-updates .seg,
+.automatic-updates .input-affix > input { border-color: var(--text-dim); }
+.automatic-updates .seg { height: auto; }
+.automatic-updates .input-affix > input { min-height: var(--control-h); }
+.automatic-updates .settings-group-surface > .inventory-row + .inventory-row { border-top: 1px solid var(--border); }
+.inventory-row > .t-warning { color: var(--tone-text); }
 
 /* -------------------------------- Board --------------------------------- */
 .board-wrap {
@@ -8297,6 +8362,78 @@ textarea.composer-answer-input {
   top: 2px;
   right: 0;
 }
+/* A suggested next message (#5537) is the textarea's own placeholder, whole and wrapped, so it may grow
+   the box past a draft's limit, up to half of what an open keyboard leaves, and never so far that the
+   headers and the composer's own controls (200px) don't fit. Then it scrolls. `--suggestion-row` is a
+   second row of those controls: words break rather than take its room from the reply above.
+   `--suggestion-action` is the trailing column kept clear for the → keycap, or on touch and in the
+   phone capsule for Use. `--suggestion-type` is the smaller type for one that needs the room, which a
+   larger browser font setting never takes past the input's own 16px. */
+.composer-box.is-suggesting {
+  --suggestion-action: calc(18px + var(--space-2));
+  --suggestion-use-w: calc(var(--control-h) + var(--space-2));
+  --suggestion-row: 0px;
+  --suggestion-type: min(var(--text-base), 16px);
+  --suggestion-max: calc(min(50dvh - var(--keyboard-inset, 0px) / 2, 100dvh - var(--keyboard-inset, 0px) - 200px) - var(--suggestion-row));
+}
+.composer-box.is-suggesting > .composer-input {
+  max-height: var(--suggestion-max);
+  padding-right: var(--suggestion-action);
+}
+/* WebKit sizes the box to its placeholder past the box's own limit. Inherited, because WebKit does not
+   work a viewport unit out again for a placeholder when the screen changes. */
+.composer-box.is-suggesting > .composer-input::placeholder { max-height: inherit; }
+.composer-suggestion-action {
+  position: relative;
+  height: 0;
+  margin-bottom: calc(-1 * var(--space-2));
+}
+.composer-suggestion-action > .composer-use-suggestion {
+  position: absolute;
+  top: 0;
+  right: 0;
+}
+/* A full 44px on touch rather than a borrowed hit area, since the text beside it opens the composer. */
+.composer-btn.composer-use-suggestion {
+  flex: none;
+  width: var(--suggestion-use-w);
+  max-width: none;
+  height: var(--control-h);
+  padding: 0;
+  border-color: var(--control-outline);
+}
+.composer-box .composer-btn.composer-use-suggestion::after { content: none; }
+@media (pointer: coarse) {
+  .composer-box.is-suggesting { --suggestion-action: calc(var(--suggestion-use-w) + var(--space-2)); }
+  .composer-box.is-suggesting > .composer-input { min-height: var(--control-h); }
+}
+/* A suggestion too tall to show whole beside Use has the full width, and the bar takes Use
+   (`fitComposerSuggestion`). The model chip gives it the room: its mark stays, and its name says the rest.
+   Where that isn't enough, as beside the Plan pill on a narrow phone, the bar takes a second row. */
+.composer-box[data-suggestion-wide] { --suggestion-action: 0px; }
+.composer-box[data-suggestion-wide="broken"] :is(.composer-input, .composer-idle-preview) { word-break: break-all; }
+.composer-box[data-suggestion-wide] > .composer-suggestion-action,
+.composer-box:not(.idle-collapsed, [data-suggestion-wide]) .cbar-left > .composer-use-suggestion { display: none; }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) :is(.composer-bar, .cbar-left, .cbar-right) { flex-wrap: wrap; gap: var(--space-1); }
+.composer-box[data-suggestion-wide=""]:not(.idle-collapsed):has(.plan-toggle) { --suggestion-row: calc(var(--composer-ctl) + var(--space-1)); }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) .cbar-left > * { flex: none; }
+.composer-box[data-suggestion-wide]:not(.idle-collapsed) .cbar-left > .composer-use-suggestion { order: 1; margin-left: auto; }
+.composer-box[data-suggestion-wide] .model-chip :is(.cbar-model, .cbar-context, .cbar-effort) { display: none; }
+/* One that needs the full width is set in the idle capsule's type, and on a short touch screen every one
+   is, so the longest is whole and leaves the last reply readable above it. The input's own text stays
+   16px, which iOS needs. Firefox takes a placeholder's line height from the box. */
+.composer-box[data-suggestion-wide] > .composer-input { line-height: calc(var(--suggestion-type) * 1.35); }
+.composer-box[data-suggestion-wide] > .composer-input::placeholder {
+  font-size: var(--suggestion-type);
+  line-height: inherit;
+}
+@media (pointer: coarse) and (max-height: 700px) {
+  .composer-box.is-suggesting > .composer-input { line-height: calc(var(--suggestion-type) * 1.35); }
+  .composer-box.is-suggesting > .composer-input::placeholder {
+    font-size: var(--suggestion-type);
+    line-height: inherit;
+  }
+}
 /* Files dragged over the composer (#2156): the card's own edge turns dashed, so the cue keeps the
    card's corners (§2.5), and only the bar row changes to say what a drop does. The draft and its
    attachments stay in view. A model that can't read images refuses the drop in the same row. */
@@ -8477,6 +8614,29 @@ textarea.composer-answer-input {
 }
 /* An empty capsule names the agent in the placeholder's tier (#2154). */
 .composer-box.idle-collapsed .composer-idle-preview.is-empty { color: var(--text-faint); }
+/* With a suggestion the capsule is two rows (#5537): the whole text with Use at its end, then the bar's
+   own controls. The bar wraps rather than moving elements, so focus on any of them stays. */
+.composer-box.idle-collapsed.is-suggesting {
+  height: auto;
+  padding-block: var(--space-2);
+}
+.composer-box.idle-collapsed.is-suggesting .composer-bar { flex-wrap: wrap; }
+.composer-box.idle-collapsed.is-suggesting .cbar-left { display: contents; }
+.composer-box.idle-collapsed.is-suggesting .composer-idle-preview {
+  order: -2;
+  flex: 1 1 calc(100% - var(--suggestion-use-w) - var(--space-2));
+  max-height: var(--suggestion-max);
+  overflow-y: auto;
+  overflow-wrap: break-word;
+  white-space: normal;
+}
+.composer-box.idle-collapsed.is-suggesting .composer-use-suggestion {
+  order: -1;
+  align-self: flex-start;
+}
+.composer-box.idle-collapsed[data-suggestion-wide] .composer-idle-preview { flex-basis: 100%; font-size: var(--suggestion-type); }
+.composer-box.idle-collapsed[data-suggestion-wide] .composer-use-suggestion { order: 0; margin-left: auto; }
+.composer-box.idle-collapsed[data-suggestion-wide] .cbar-right { margin-left: 0; }
 .cbar-left,
 .cbar-right {
   display: flex;
@@ -8711,7 +8871,23 @@ textarea.composer-answer-input {
      and with Plan on the mark, the effort and the chevron go too. Effort stays one tap away in
      Model Settings. */
   .model-chip .cbar-context { display: none; }
-  .composer-bar:has(.plan-toggle) .model-chip :is(.agent-icon, .cbar-effort, .cbar-caret) { display: none; }
+  .composer-box:not([data-suggestion-wide]) .composer-bar:has(.plan-toggle) .model-chip :is(.agent-icon, .cbar-effort, .cbar-caret) { display: none; }
+}
+@media (max-width: 389px) {
+  /* Borrow 8px of the card's side inset for the bar: its 44px hit areas still fit inside.
+     The extra name room also accommodates wider system fonts, without changing the input. */
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .composer-bar {
+    margin-left: calc(-1 * var(--space-2));
+    margin-right: calc(-1 * var(--space-2));
+  }
+}
+@media (max-width: 359px) {
+  /* Keep four model characters and an ellipsis at 320px, retaining effort when Plan is absent.
+     With Plan, its text alone identifies the toggle; reduce the chip's padding for the name.
+     The idle capsule and full-width suggestion recipe keep their own layout. */
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .model-chip :is(.agent-icon, .cbar-caret) { display: none; }
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .plan-toggle > svg { display: none; }
+  .composer-box:not(.idle-collapsed, [data-suggestion-wide]) .composer-bar:has(.plan-toggle) .model-chip { padding-inline: var(--space-1); }
 }
 /* A permission menu row whose mode skips approvals carries the shield's risk warning: amber on the
    icon only, never the row's words, fill or edge (§21 item 5). The glyph inherits it, so forced
@@ -18620,6 +18796,131 @@ button.review-finding-location {
 @media (hover: hover) {
   .transcript-tail-anchor > .btn.transcript-tail-control.is-recovering:hover { background: var(--bg-elev-2); }
 }
+/* The transcript minimap (#8; docs/design-system.md §4.13): one mark per message the person typed, in
+   the gutter beside the reading column. It is placed in the reader, outside the scroller, and only
+   where that gutter is empty: 56px each side of --chat-max. Marks are 8px apart until the rail would
+   leave the reader, then closer. Only transform animates. */
+.transcript-minimap, .transcript-minimap-card { display: none; }
+@container chat-reading (min-width: 972px) and (min-height: 240px) {
+  @media (hover: hover) and (pointer: fine) {
+    .transcript-minimap {
+      position: absolute;
+      z-index: var(--z-sticky);
+      top: 0;
+      bottom: 0;
+      left: var(--space-1);
+      display: block;
+      width: 40px;
+      /* The component caps this at its marks' own 8px spacing. */
+      height: calc(100% - 2 * var(--space-12));
+      margin: auto 0;
+      padding-block: var(--space-3);
+      border-radius: var(--radius-sm);
+      cursor: pointer;
+      user-select: none;
+    }
+    .transcript-minimap-card { display: block; }
+  }
+}
+.transcript-minimap-track { position: relative; height: 100%; }
+.transcript-minimap-mark {
+  position: absolute;
+  left: var(--space-2);
+  width: 24px;
+  height: 2px;
+  margin-top: -1px;
+  border-radius: var(--radius-pill);
+  background: var(--text-faint);
+  transform: scale(0.4, 1);
+  transform-origin: left;
+  transition: transform var(--dur-fast) var(--ease-out);
+}
+.transcript-minimap-mark[data-in-view] { background: var(--text); transform: scale(0.65, 1); }
+.transcript-minimap-mark[data-active] { background: var(--accent); transform: none; }
+/* Forced colors drops fills, and a mark is nothing but its fill. */
+@media (forced-colors: active) {
+  .transcript-minimap-mark { background: GrayText; }
+  .transcript-minimap-mark[data-in-view] { background: CanvasText; }
+  .transcript-minimap-mark[data-active] { background: Highlight; }
+}
+/* Beside the mark it describes; TranscriptMinimap keeps it whole inside the reader. Its text can be
+   selected, so it takes the pointer, and stays open while the pointer is over it. A swipe over it is
+   relayed to the transcript (useScrollPassThrough), so the browser must not take it; a pinch it may. */
+.transcript-minimap-card {
+  position: absolute;
+  z-index: var(--z-sticky);
+  top: 0;
+  /* The rail's 40px and its own inset, then a gap the same size. */
+  left: calc(40px + 2 * var(--space-1));
+  width: 320px;
+  padding: var(--space-3);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-elev);
+  box-shadow: var(--elev-2);
+  touch-action: pinch-zoom;
+}
+/* The gap is part of the card, so the pointer can cross it. */
+.transcript-minimap-card::before {
+  content: "";
+  position: absolute;
+  top: 0;
+  right: 100%;
+  bottom: 0;
+  width: calc(var(--space-1) + 2px);
+}
+/* During a drag that began in the card, so that it selects nothing past the card's edge. Firefox selects
+   nothing at all unless the card itself is selectable too, and CI does not run Firefox. */
+body.transcript-minimap-selecting * { user-select: none; }
+body.transcript-minimap-selecting .transcript-minimap-card, body.transcript-minimap-selecting .transcript-minimap-card * { user-select: text; }
+/* Clipped, not hidden: a selection dragged past the edge must not scroll the text along. */
+.transcript-minimap-prompt {
+  overflow: clip;
+  color: var(--text);
+  font: var(--type-body-strong);
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.transcript-minimap-reply {
+  display: -webkit-box;
+  overflow: clip;
+  min-height: 1lh;
+  margin-top: var(--space-1);
+  color: var(--text-dim);
+  font: var(--type-small);
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.transcript-minimap-reply[data-quiet] { color: var(--text-faint); }
+
+/* Your Messages (#8): the same messages as a list, from the session's More Actions. */
+.your-messages {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.your-messages button {
+  display: block;
+  overflow: hidden;
+  width: 100%;
+  min-height: var(--row-h-dense);
+  padding: var(--space-2) var(--space-3);
+  border: 0;
+  border-radius: var(--radius-sm);
+  background: none;
+  color: var(--text);
+  font: var(--type-body);
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: pointer;
+}
+@media (pointer: coarse) { .your-messages button { min-height: var(--row-h); } }
+.your-messages button[aria-current] { background: var(--surface-selected); }
+@media (hover: hover) {
+  .your-messages button:not([aria-current]):hover { background: var(--bg-elev-3); }
+}
 /* The head of a bounded window (#2172): one row in every state, a hairline, centered content and a
    hairline. The content is Load Earlier Activity, a loading line or a compact danger notice. */
 .tl-earlier {
@@ -19918,6 +20219,11 @@ a.tab { text-decoration: none; }
   font-variant-numeric: tabular-nums;
   font-weight: var(--weight-semibold);
   line-height: 1;
+}
+.count-badge.update-count {
+  background: var(--text);
+  color: var(--bg);
+  font-size: var(--text-sm);
 }
 .count-badge.danger {
   background: var(--danger-bg);

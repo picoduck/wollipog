@@ -1,6 +1,6 @@
 {
   "name": "wollipog",
-  "version": "0.40.0-rc.5",
+  "version": "0.40.0-rc.6",
   "private": true,
   "license": "Apache-2.0",
   "repository": {
@@ -65,6 +65,8 @@
     "db:enable-incremental-vacuum": "node --import tsx apps/control-plane/scripts/enable-incremental-vacuum.ts",
     "benchmark:archive-search": "node --import tsx apps/control-plane/scripts/archive-search-benchmark.ts",
     "benchmark:session-list-scan": "node --import tsx apps/runner/scripts/session-list-scan-benchmark.ts",
+    "benchmark:guard-refresh": "node --import tsx apps/runner/scripts/guard-refresh-benchmark.ts",
+    "benchmark:pull-request-reconciliation": "node --import tsx apps/runner/scripts/pull-request-reconciliation-benchmark.ts",
     "benchmark:subscription-usage-scan": "node --import tsx apps/runner/scripts/subscription-usage-scan-benchmark.ts",
     "benchmark:session-search-deletion": "node --import tsx apps/control-plane/scripts/session-search-deletion-benchmark.ts",
     "benchmark:inbox": "node --import tsx apps/web/scripts/inbox-cold-load-benchmark.ts",

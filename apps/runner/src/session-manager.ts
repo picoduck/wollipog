@@ -1,5 +1,6 @@
 import { OWNER_CONFIRMATION_NOTICE_PREFIX, type PromptSessionMessage, type WollipogPromptOrigin } from "@wollipog/protocol";
-import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON, isAgentQuestionPreference, type AgentQuestionPreference } from "@wollipog/protocol";
+import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON, isAgentQuestionPreference } from "@wollipog/protocol";
+import { normalizePromptSuggestion, type PromptSuggestion } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { isProviderCapacityFailure, PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import { artifactGuidance } from "./artifact-guidance.js";
@@ -165,6 +166,7 @@ import { isDeepStrictEqual } from "node:util";
 import { makeDriver, type Driver } from "./drivers/factory.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import type { ClaudeGuardRefreshOutcome as ManagedWorktreeGuardRefreshOutcome } from "./hook-settings.js";
+import { WorktreeGuardInventory, type GuardedSession } from "./worktree-guard-inventory.js";
 import {
   managedWorktreeAdminMatches, managedWorktreeGitLayout, managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths,
 } from "./managed-worktree-sandbox.js";
@@ -218,7 +220,7 @@ import { discoverIncompleteClaudeTasks, discoverIncompleteClaudeTasksInContext, 
 import { DEFAULT_MAX_CONCURRENT_SESSIONS, DEFAULT_WORKTREE_PORTS } from "./config.js";
 import type { RunnerAdmissionPolicy, RunnerExecutionIsolation, RunnerWorktreePorts, RunnerConfigWorkspace } from "./config.js";
 import { projectSharedDirectories } from "./project-shared-directories.js";
-import { executionTargetLaunchError, hostExecutionTargetRefusal, hostTargetInWorktree } from "./execution-target.js";
+import { executionTargetLaunchError, hostExecutionTargetRefusal, hostTargetInPlace, hostTargetInWorktree } from "./execution-target.js";
 import type { ContainerTargetRegistry } from "./container-target.js";
 import type { CloudTargetRegistry } from "./cloud-target.js";
 import {
@@ -845,6 +847,14 @@ interface SteeringOperation {
   lastAccessOrdinal: number;
 }
 
+/** The stored preferences a start found on arrival, to tell a save made while it waited from them. */
+type ReceivedPreferences = Pick<SessionMeta, "agentQuestions"> & {
+  sessionId: string;
+  /** The last Prompt Suggestions save that arrived while this start waited, even one that matched the
+   * stored value or found no stored session yet (#5536). It is newer than the command's value. */
+  savedPromptSuggestions?: boolean;
+};
+
 interface ActiveSession {
   /** A fresh ACP conversation this launch creates: the folder it is created in and, when it replaces
    * a conversation in another folder, that folder until its handoff is delivered. Written with the
@@ -923,6 +933,9 @@ interface ActiveSession {
    * older turn finishes cleanup, the older turn must not be treated as live or restore
    * `lastNormallyCompletedTurnId` (#4905). */
   activeTurnSupersededByProviderWakeup?: boolean;
+  /** The provider's suggested next message after the turn it names (#5536): the current turn, whose
+   * diff may still be being recorded, or `lastNormallyCompletedTurnId`. Only ever in memory. */
+  promptSuggestion?: PromptSuggestion;
   /** Managed jobs owned by the currently dequeued runner continuation. */
   currentBackgroundJobIds?: string[];
   backgroundPromptAccepted?: boolean;
@@ -1928,6 +1941,8 @@ export class SessionManager {
    * starting a turn (#3100). Any other outcome, an uncertain failure included, clears it. Scoped like
    * the hold, so a provider exit between two rejections does not hide the pattern. */
   private readonly lastProviderRejections = new Map<string, string>();
+  /** Starts under way, so a save that arrives while one waits is not lost to its command's older value. */
+  private readonly waitingStarts = new Set<ReceivedPreferences>();
   /** Prompts received after a session was materialized but before capacity admission. They must
    * join the original launch instead of starting a competing resume generation. Durable command
    * lifecycles make this in-memory FIFO recoverable after a runner restart. */
@@ -2107,6 +2122,8 @@ export class SessionManager {
   private readonly publishedQueueHolds = new Map<string, SessionQueueHoldView>();
   /** The worktree relaunch each session last reported (#3810), kept so its start time is stable. */
   private readonly publishedWorktreeSwitches = new Map<string, SessionWorktreeSwitchView>();
+  /** The prompt suggestion each session last offered (#5536), so each edge is sent once. */
+  private readonly publishedPromptSuggestions = new Map<string, PromptSuggestion>();
   /** When a hold began (#1778). A turn in between — one the provider starts on its own, or a
    * continuation that crosses the barrier — interrupts the published hold but not the wait, so the
    * bound keeps counting from here rather than restarting. It starts only once a hold exists, so a
@@ -2304,7 +2321,7 @@ export class SessionManager {
   private guardStateSandbox?: GuardStateSandbox;
   /** Runner-local mirror of the live protection set consulted by the Claude guard hook. */
   private refreshManagedWorktreeGuard?: (
-    meta: SessionMeta,
+    session: Pick<SessionMeta, "sessionId">,
     protections: ManagedWorktreeProtection[],
   ) => ManagedWorktreeGuardRefreshOutcome;
 
@@ -2352,6 +2369,9 @@ export class SessionManager {
    * Antigravity's id launches without Antigravity's profile (#4901). */
   private configuredAgentIds: ReadonlySet<string> = new Set();
   antigravitySkillDigest?: (name: string) => string | undefined;
+  /** Whether the executable a launch starts takes a prompt suggestion flag, from the host's current
+   * discovery (#5538). */
+  launchSupportsPromptSuggestions?: (launch: SessionMeta) => boolean;
   setConfiguredAgentIds(ids: Iterable<string>): void {
     this.configuredAgentIds = new Set(ids);
   }
@@ -2424,14 +2444,19 @@ export class SessionManager {
     controlPlaneInstanceId?: string,
   ) {
     this.lockOwner = `${runnerId}#${randomUUID()}`;
+    store.observeSessionFiles({
+      written: (meta) => this.worktreeGuardInventory.recordWrite(meta),
+      removed: (sessionId) => this.worktreeGuardInventory.recordRemoval(sessionId),
+    });
     // Publish changes synchronously so the guard's next invocation sees even a mid-turn
     // worktree. Forks persist their initial worktree separately in createForkTarget.
     store.observeMetaPatch((meta, patch, previous) => {
-      if (this.worktreeProtectionsIndexed) {
-        this.updateIndexedWorktreeProtections(meta);
-      }
       if (this.refreshManagedWorktreeGuard && this.patchChangesGuardProtections(meta, patch, previous)) {
         this.refreshWorktreeGuards(meta);
+      }
+      // Leaving idle, a new request, or the setting turned off withdraws a prompt suggestion (#5536).
+      if ("status" in patch || "pendingApproval" in patch || "promptSuggestions" in patch) {
+        this.syncPromptSuggestion(meta.sessionId);
       }
     });
     this.providerHomeLeases = runnerOwnerHash ? new AsyncProviderHomeLeaseRegistry(runnerOwnerHash, {
@@ -2486,11 +2511,11 @@ export class SessionManager {
 
   private capacityRevision = 0;
   private capacityAuthority: RunnerCapacityState["authority"] = "runner_local";
-  /** Lightweight per-session index of managed worktree protections so Orchestrator launches do not
-   * scan every retained meta.json synchronously on disk when the store exceeds the 512-entry LRU cap. */
-  private worktreeProtectionsIndexed = false;
-  private readonly indexedWorktreeSessionIds = new Set<string>();
-  private readonly indexedWorktreeProtections = new Map<string, ManagedWorktreeProtection[]>();
+  /** What each stored session contributes to the worktree guards and which ones have a worktree, so an
+   * Orchestrator launch, a protection change and pull request reconciliation do not scan every
+   * retained meta.json (#5371). */
+  private readonly worktreeGuardInventory = new WorktreeGuardInventory(
+    (session) => this.managedWorktreeProtections(session));
 
   /** Eagerly start the provider-HOME lease worker during runner startup so the first launch or
    * discovery probe does not block on worker cold-boot. */
@@ -2498,45 +2523,9 @@ export class SessionManager {
     this.providerHomeLeases?.warm();
   }
 
-  private updateIndexedWorktreeProtections(meta: SessionMeta): void {
-    this.indexedWorktreeSessionIds.add(meta.sessionId);
-    const own = this.managedWorktreeProtections(meta);
-    if (own.length > 0) this.indexedWorktreeProtections.set(meta.sessionId, own);
-    else this.indexedWorktreeProtections.delete(meta.sessionId);
-  }
-
-  private seedWorktreeProtectionsIndex(sessions: readonly SessionMeta[]): void {
-    this.indexedWorktreeSessionIds.clear();
-    this.indexedWorktreeProtections.clear();
-    for (const meta of sessions) this.updateIndexedWorktreeProtections(meta);
-    this.worktreeProtectionsIndexed = true;
-  }
-
-  private runnerWideIndexedProtections(excludeSessionId: string): ManagedWorktreeProtection[] {
-    if (!this.worktreeProtectionsIndexed) {
-      this.seedWorktreeProtectionsIndex(this.store.listSessions());
-    } else {
-      const currentIds = new Set(this.store.listSessionIds());
-      for (const id of this.indexedWorktreeSessionIds) {
-        if (!currentIds.has(id)) {
-          this.indexedWorktreeSessionIds.delete(id);
-          this.indexedWorktreeProtections.delete(id);
-        }
-      }
-      for (const id of currentIds) {
-        if (!this.indexedWorktreeSessionIds.has(id)) {
-          const meta = this.store.readMeta(id);
-          if (meta) this.updateIndexedWorktreeProtections(meta);
-          else this.indexedWorktreeSessionIds.add(id);
-        }
-      }
-    }
-    const collected: ManagedWorktreeProtection[] = [];
-    for (const [sid, list] of this.indexedWorktreeProtections) {
-      if (sid === excludeSessionId) continue;
-      for (const entry of list) collected.push(entry);
-    }
-    return this.uniqueGuardProtections(collected);
+  private guardInventory(): WorktreeGuardInventory {
+    if (!this.worktreeGuardInventory.seeded) this.worktreeGuardInventory.seed(this.store.listSessions());
+    return this.worktreeGuardInventory;
   }
 
   private isSessionInFlight(sessionId: string): boolean {
@@ -3127,6 +3116,7 @@ export class SessionManager {
         projectMemory: undefined,
         artifactUploads: undefined,
         agentQuestions: undefined,
+        promptSuggestions: undefined,
         // Keep the admitted generation so normal usage checkpoints settle the review allowance.
         campaignBudgetDispatch: spec.campaignBudgetDispatch,
       },
@@ -3426,7 +3416,7 @@ export class SessionManager {
     });
   }
 
-  private attributedWorktrees(meta: SessionMeta): SessionWorktreeView[] {
+  private attributedWorktrees(meta: GuardedSession): SessionWorktreeView[] {
     const worktrees = [...(meta.worktrees ?? [])];
     if (meta.worktreePath && !worktrees.some((worktree) => sameWorktreePath(meta.context, worktree.path, meta.worktreePath!))) {
       worktrees.push({
@@ -3475,7 +3465,7 @@ export class SessionManager {
    * managed-worktree guard hook (the runner owns the hook config dir, not SessionManager). */
   setManagedWorktreeGuardRefresh(
     refresh: (
-      meta: SessionMeta,
+      session: Pick<SessionMeta, "sessionId">,
       protections: ManagedWorktreeProtection[],
     ) => ManagedWorktreeGuardRefreshOutcome,
   ): void {
@@ -3522,23 +3512,17 @@ export class SessionManager {
 
   private refreshWorktreeGuards(meta: SessionMeta): void {
     if (!this.refreshManagedWorktreeGuard) return;
-    // Share one snapshot for this synchronous refresh only. Build it inside refreshGuardFor's
+    // Share one list for this synchronous refresh only. Build it inside refreshGuardFor's
     // failure boundary and only if an Orchestrator needs the runner-wide list (#5335).
-    let inventory: SessionMeta[] | undefined;
     let shared: ManagedWorktreeProtection[] | undefined;
-    const sessions = () => inventory ??= this.store.listSessions();
-    const runnerProtections = () => shared ??= this.uniqueGuardProtections(
-      sessions().flatMap((session) => this.managedWorktreeProtections(session)),
-    );
+    const runnerProtections = () => shared ??= this.guardInventory().protections();
     this.refreshGuardFor(meta, runnerProtections);
-    for (const other of sessions()) {
-      if (other.sessionId !== meta.sessionId && isOrchestratorLaunch(other)) {
-        this.refreshGuardFor(other, runnerProtections);
-      }
+    for (const other of this.guardInventory().orchestrators()) {
+      if (other.sessionId !== meta.sessionId) this.refreshGuardFor(other, runnerProtections);
     }
   }
 
-  private refreshGuardFor(meta: SessionMeta, runnerProtections: () => ManagedWorktreeProtection[]): void {
+  private refreshGuardFor(meta: GuardedSession, runnerProtections: () => ManagedWorktreeProtection[]): void {
     let outcome: ManagedWorktreeGuardRefreshOutcome;
     try {
       const protections = this.guardProtectionsFor(meta, runnerProtections);
@@ -3562,7 +3546,7 @@ export class SessionManager {
    * The session's own default worktree is also pinned to its branch (#1650): its identity is
    * `agent/<session-id>`, re-proved before every turn, so switching it would park the session in
    * worktree recovery. A worktree the session created or attached for another branch is not. */
-  managedWorktreeProtections(meta: SessionMeta): ManagedWorktreeProtection[] {
+  managedWorktreeProtections(meta: GuardedSession): ManagedWorktreeProtection[] {
     return this.attributedWorktrees(meta)
       .filter((worktree) => worktree.source !== "attached" || worktree.reusedInPlace === true)
       .map((worktree) => ({
@@ -3583,11 +3567,11 @@ export class SessionManager {
    * read-only derivation keeps using the session's own set, because it is a list of mounts.
    */
   managedWorktreeGuardProtections(meta: SessionMeta): ManagedWorktreeProtection[] {
-    return this.guardProtectionsFor(meta, () => this.runnerWideIndexedProtections(meta.sessionId));
+    return this.guardProtectionsFor(meta, () => this.guardInventory().protections(meta.sessionId));
   }
 
   private guardProtectionsFor(
-    meta: SessionMeta,
+    meta: GuardedSession,
     runnerProtections: () => ManagedWorktreeProtection[],
   ): ManagedWorktreeProtection[] {
     const own = this.managedWorktreeProtections(meta);
@@ -5260,6 +5244,7 @@ export class SessionManager {
       this.scheduleDeferredSafeWorktreeReaps(sessionId, "provider exit");
       // A stopped or replaced provider no longer has a switch pending; a rebind keeps relaunching.
       this.syncWorktreeSwitch(sessionId);
+      this.syncPromptSuggestion(sessionId);
     }
     return deleted;
   }
@@ -7170,16 +7155,20 @@ export class SessionManager {
    * journaled: a crash merely leaves the inventory row for the next read-only absence check. */
   private async reconcileMissingWorktrees(meta: SessionMeta): Promise<void> {
     for (const worktree of this.attributedWorktrees(meta)) {
-      if (worktree.source !== "created" || this.active.has(meta.sessionId) ||
-          // Terminal sessions can resume too. Without an explicit retirement request, retain
-          // every missing selection for launch-time recovery rather than using the primary tree.
-          (!!meta.worktreePath && sameWorktreePath(meta.context, meta.worktreePath, worktree.path)) ||
-          this.cleanupJournal.list().some((record) => record.sessionId === meta.sessionId &&
-            record.worktreeId === worktree.id) ||
-          this.launchingSelectionUsesPath(meta.sessionId, meta, worktree.path) ||
-          this.liveWorktreeUsesPath(meta.sessionId, worktree.path) ||
-          this.transitioningProviderUsesPath(meta.sessionId, meta.context, worktree.path) ||
-          this.listedByAnotherSession(meta.sessionId, meta.context, worktree.path)) continue;
+      const held = () => this.active.has(meta.sessionId) ||
+        // Terminal sessions can resume too. Without an explicit retirement request, retain
+        // every missing selection for launch-time recovery rather than using the primary tree.
+        (!!meta.worktreePath && sameWorktreePath(meta.context, meta.worktreePath, worktree.path)) ||
+        this.cleanupJournal.list().some((record) => record.sessionId === meta.sessionId &&
+          record.worktreeId === worktree.id) ||
+        this.launchingSelectionUsesPath(meta.sessionId, meta, worktree.path) ||
+        this.liveWorktreeUsesPath(meta.sessionId, worktree.path) ||
+        this.transitioningProviderUsesPath(meta.sessionId, meta.context, worktree.path);
+      if (worktree.source !== "created" || held()) continue;
+      // Nearly every row's worktree is still there. Only one that is gone is worth asking every
+      // stored session about (#5371). That proof can wait on Git, so what holds the row is asked again.
+      if (!await worktreeIsAbsent(meta.repoPath, worktree.path, { context: meta.context })) continue;
+      if (held() || this.listedByAnotherSession(meta.sessionId, meta.context, worktree.path)) continue;
       const leaseOwner = `${this.lockOwner}:missing:${randomUUID()}`;
       if (!this.store.acquireWorktreeLease(meta.sessionId, leaseOwner)) continue;
       try {
@@ -7239,17 +7228,24 @@ export class SessionManager {
     }
   }
 
-  async reconcileWorktreePullRequests(
-    options: { replayDeferredRetirements?: boolean; sessions?: readonly SessionMeta[] } = {},
-  ): Promise<void> {
+  async reconcileWorktreePullRequests(options: { replayDeferredRetirements?: boolean } = {}): Promise<void> {
     if (this.worktreePullRequestReconciling || this.shuttingDown) return;
     this.worktreePullRequestReconciling = true;
     try {
-      const candidates = (options.sessions ?? this.store.listSessions()).filter((candidate) =>
-        candidate.worktreePath != null || (candidate.worktrees?.length ?? 0) > 0,
-      );
+      // This only names the sessions to look at: each is read again before anything is decided. One
+      // that could not be read when the inventory was seeded, and is not written since, is retried here.
+      const inventory = this.guardInventory();
+      for (const id of this.store.sessionIdsMissingFrom((known) => inventory.has(known))) {
+        try {
+          const meta = this.store.readMeta(id);
+          if (meta) inventory.recordWrite(meta);
+        } catch (error) {
+          this.log(`pull request worktree reconciliation could not read ${boundedSessionIdForLog(id)}: ${errText(error)}`);
+        }
+      }
+      const candidates = inventory.sessionsWithWorktrees();
       const unlinked = candidates.flatMap((candidate) => {
-        const meta = options.sessions ? candidate : this.store.readMeta(candidate.sessionId);
+        const meta = this.store.readMeta(candidate.sessionId);
         if (!meta || !this.sessionCanOpen(candidate.sessionId)) return [];
         return this.attributedWorktrees(meta)
           // An attached worktree (one a person or an agent attached, or a switch reused) is linked too,
@@ -8404,6 +8400,8 @@ export class SessionManager {
     const pendingWorktreeCleanup = this.cleanupJournal.list();
     const currentCheckpointOwnershipKeys = new Set<string>();
     const storedSessions = this.store.listSessions();
+    // Before anything below patches a session: each later write updates this in step.
+    this.worktreeGuardInventory.seed(storedSessions);
     void this.reconcileProviderStateStorage(storedSessions);
     // Fences a crashed or unproven runner process left (#4256), before any relaunch can inherit one.
     try {
@@ -8690,7 +8688,6 @@ export class SessionManager {
       reconciledSessions.push(finalMeta);
       this.scheduleHistoricalClaudeJobReconciliation(finalMeta, "startup");
     }
-    this.seedWorktreeProtectionsIndex(reconciledSessions);
     this.ensureCapacityInventory(reconciledSessions);
     // Register every known-session namespace synchronization before replaying cleanup records.
     // Otherwise a reaper invoked at the top of this method could capture an empty promise slot,
@@ -8712,7 +8709,7 @@ export class SessionManager {
     // Startup already scheduled every pending record above, including records without a session
     // row and force cleanups. Only later periodic passes should sweep them again. Keep this at
     // the scheduling boundary: awaiting rollback/deletion callers must run their own reaper.
-    void this.reconcileWorktreePullRequests({ replayDeferredRetirements: false, sessions: reconciledSessions });
+    void this.reconcileWorktreePullRequests({ replayDeferredRetirements: false });
     this.resumeProviderAuthDismissals(reconciledSessions);
     // Keep archive/index work out of synchronous startup and provider command paths. One bounded
     // pass shortly after startup plus the periodic timer gradually drains legacy oversized logs.
@@ -9115,10 +9112,13 @@ export class SessionManager {
     durable?: DurableCommandLifecycle,
     onMaterialized?: (ready: boolean) => void,
   ): Promise<boolean> {
-    // #5197: the stored Agent Questions preference when this start arrived, read before any wait
+    // #5197: the stored Agent Questions value when this start arrived, read before any wait
     // (checkpoint cleanup, the old provider's close, a worktree operation). A save that commits
     // during those waits changes the stored value and is newer than the command's stamped value.
-    const receivedAgentQuestions = this.store.readMeta(spec.sessionId)?.agentQuestions;
+    // A Prompt Suggestions save (#5536) is recorded on `received` itself instead.
+    const stored = this.store.readMeta(spec.sessionId);
+    const received: ReceivedPreferences = { sessionId: spec.sessionId, agentQuestions: stored?.agentQuestions };
+    this.waitingStarts.add(received);
     const recovery = pendingRequests(this.store.readMeta(spec.sessionId)?.pendingApproval)
       .find((request) => request.kind === "runner_recovery");
     const previousGeneration = this.latestLaunchGenerations.get(spec.sessionId);
@@ -9126,8 +9126,9 @@ export class SessionManager {
     let started = false;
     try {
       return started = await this.startAttempt(spec, initialPrompt, initialImages, durable, onMaterialized,
-        (generation) => { recoveryGeneration = generation; }, receivedAgentQuestions);
+        (generation) => { recoveryGeneration = generation; }, received);
     } finally {
+      this.waitingStarts.delete(received);
       const current = this.store.readMeta(spec.sessionId);
       if (!started && recovery && current && !this.shuttingDown && !this.active.has(spec.sessionId) &&
           this.latestLaunchGenerations.get(spec.sessionId) === (recoveryGeneration ?? previousGeneration) &&
@@ -9148,7 +9149,7 @@ export class SessionManager {
     durable?: DurableCommandLifecycle,
     onMaterialized?: (ready: boolean) => void,
     onLaunchGeneration?: (generation: number) => void,
-    receivedAgentQuestions?: AgentQuestionPreference,
+    received?: ReceivedPreferences,
   ): Promise<boolean> {
     const admittedAntigravity = this.store.readMeta(spec.sessionId)?.antigravityFullControlChild;
     if ((admittedAntigravity && spec.antigravityFullControlChild !== true) ||
@@ -9266,7 +9267,7 @@ export class SessionManager {
         launchGeneration,
         reportMaterialized,
         authorization.error,
-        receivedAgentQuestions,
+        received,
       );
     } finally {
       this.preparedReviewRounds.delete(spec.sessionId);
@@ -9385,7 +9386,7 @@ export class SessionManager {
     launchGeneration: number,
     reportMaterialized: (ready: boolean) => void,
     launchAssertionError?: string,
-    receivedAgentQuestions?: AgentQuestionPreference,
+    received?: ReceivedPreferences,
   ): Promise<boolean> {
     const context = spec.context ?? { kind: "native" as const };
     const isWsl = context.kind === "wsl";
@@ -9699,6 +9700,8 @@ export class SessionManager {
       artifactUploads: spec.artifactUploads ?? prior?.artifactUploads ?? "manual",
       // No default: without a preference from a supporting control plane, no question block (#5197).
       ...(spec.agentQuestions ?? prior?.agentQuestions ? { agentQuestions: spec.agentQuestions ?? prior!.agentQuestions } : {}),
+      ...((spec.promptSuggestions ?? prior?.promptSuggestions) !== undefined
+        ? { promptSuggestions: spec.promptSuggestions ?? prior!.promptSuggestions } : {}),
       // A retained conversation still holds any block delivered before this Restart.
       ...(prior?.questionGuidanceDelivered ? { questionGuidanceDelivered: true } : {}),
       orchestrator: this.withAppliedIssueGrant(spec.sessionId, launchGeneration, launchOrchestratorMeta(prior?.orchestrator, spec.orchestrator)),
@@ -9785,7 +9788,7 @@ export class SessionManager {
         prior = latest;
         // #5197: an Agent Questions save that committed while this start waited is newer than the
         // command's value; a block delivered meanwhile is still in a retained conversation.
-        if (latest.agentQuestions && latest.agentQuestions !== receivedAgentQuestions) meta.agentQuestions = latest.agentQuestions;
+        if (latest.agentQuestions && latest.agentQuestions !== received?.agentQuestions) meta.agentQuestions = latest.agentQuestions;
         if (latest.questionGuidanceDelivered) meta.questionGuidanceDelivered = true;
         // Price/repair frames can commit while Restart waits for this serialized transition.
         // Bind the replacement row to the latest lifetime baseline and generation, not its preview.
@@ -9849,6 +9852,7 @@ export class SessionManager {
       // supersedes us before this callback preserves the adopted Pi row and copy; after this write,
       // later launches see cleanup-pending state rather than inheriting a directory we may remove.
       const existed = this.store.has(spec.sessionId);
+      if (received?.savedPromptSuggestions !== undefined) meta.promptSuggestions = received.savedPromptSuggestions;
       if (!existed && meta.driver === "claude-code" && meta.claudeUsageCheckpointSeq === undefined) {
         meta.claudeUsageCheckpointSeq = 0;
       }
@@ -10388,9 +10392,18 @@ export class SessionManager {
         });
         this.endLaunchRollbacksAt(spec.sessionId, context, worktree.path);
       } else {
+        // Only the proven non-Git fallback reaches finalization without the requested worktree.
+        // Record and validate its actual placement before any provider sees the session.
+        if (shouldUseWorktree && meta.executionTarget) {
+          meta.executionTarget = hostTargetInPlace(meta.executionTarget);
+          targetError = this.launchTargetError({ ...spec, executionTarget: meta.executionTarget }, false);
+          if (targetError) return;
+        }
         meta.worktreePath = null;
         meta.worktrees = worktrees;
-        this.store.patchMeta(spec.sessionId, { worktreePath: null, worktrees, worktreePending: false });
+        this.store.patchMeta(spec.sessionId, {
+          executionTarget: meta.executionTarget, worktreePath: null, worktrees, worktreePending: false,
+        });
       }
       launchStateFinalized = true;
     });
@@ -12358,7 +12371,10 @@ export class SessionManager {
         questionGuidanceDelivered: storedQuestions?.questionGuidanceDelivered ?? meta.questionGuidanceDelivered,
       };
       // Keep the launch copy current too, so a later write of it cannot restore the older value.
-      if (storedQuestions) meta.agentQuestions = storedQuestions.agentQuestions;
+      if (storedQuestions) {
+        meta.agentQuestions = storedQuestions.agentQuestions;
+        meta.promptSuggestions = storedQuestions.promptSuggestions;
+      }
       const continuesConversation = Boolean(resumeId || conversationHandoff);
       const questionText = meta.review ? undefined : questionGuidance(questionMeta, this.controlPlaneProtocolVersion(),
         launchPreparation?.acpCompatibility?.profile, continuesConversation,
@@ -12511,6 +12527,10 @@ export class SessionManager {
         onProviderInitiatedTurn: (state, turnId) => {
           this.onProviderInitiatedTurn(sessionId, client, state, turnId);
         },
+        promptSuggestionsEnabled: () => this.promptSuggestionsEnabled(sessionId),
+        promptSuggestionsSupported: () => this.launchSupportsPromptSuggestions?.(meta) === true,
+        promptSuggestionTurn: () => this.promptSuggestionTurn(sessionId, client),
+        onPromptSuggestion: (text, turnId) => this.onPromptSuggestion(sessionId, client, text, turnId),
         onSessionEstablished: (providerSessionId) => {
           const live = this.active.get(sessionId);
           if (!live || live.client !== client || live.launchGeneration !== launchGeneration) return;
@@ -13868,7 +13888,7 @@ export class SessionManager {
     if (entry.authenticationBlocked && !(syntheticRecovery || providerRecovery)) entry.authenticationBlocked = false;
     if (projectedAuthenticationBlock) this.store.patchMeta(sessionId, { pendingApproval: null });
     // A user or explicit prompt supersedes any earlier turn's pending worktree continuation (#4904).
-    if (!(syntheticRecovery || providerRecovery)) entry.lastNormallyCompletedTurnId = undefined;
+    if (!(syntheticRecovery || providerRecovery)) this.forgetCompletedTurn(sessionId, entry);
     // Config rides the queue ENTRY (applied when it dequeues in drain()) rather than being
     // applied now: with prompts B(config X) and C(config Y) queued, B must run under X, not Y.
     durable?.queued();
@@ -15160,6 +15180,74 @@ export class SessionManager {
     this.send(this.queueSnapshot(sessionId));
     // Every live queue edge is where a hold can begin or end.
     this.syncQueueHold(sessionId);
+    this.syncPromptSuggestion(sessionId);
+  }
+
+  /** The five boundaries that end what followed the last completed turn: a new prompt, its start, a
+   * cancel, an interrupt, and a provider-initiated turn. */
+  private forgetCompletedTurn(sessionId: string, entry: ActiveSession): void {
+    entry.lastNormallyCompletedTurnId = undefined;
+    entry.promptSuggestion = undefined;
+    this.syncPromptSuggestion(sessionId);
+  }
+
+  private promptSuggestionsEnabled(sessionId: string): boolean {
+    return this.store.readMeta(sessionId)?.promptSuggestions === true &&
+      runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestions");
+  }
+
+  private promptSuggestionTurn(sessionId: string, client: Driver): string | undefined {
+    const entry = this.active.get(sessionId);
+    if (!entry || entry.client !== client) return undefined; // a replaced provider
+    if (entry.providerInitiatedTurnActive) return entry.providerInitiatedTurnId;
+    return entry.activeTurnId ?? entry.lastNormallyCompletedTurnId;
+  }
+
+  private onPromptSuggestion(sessionId: string, client: Driver, value: string, turnId: string): void {
+    // Held while its turn is still being recorded: whether that turn completed normally is decided
+    // after the recording, and nothing is offered before that. Once the next turn starts, a
+    // suggestion for an older one names neither the current turn nor the last completed one.
+    if (!turnId || turnId !== this.promptSuggestionTurn(sessionId, client)) return;
+    const text = normalizePromptSuggestion(value);
+    if (!text) return;
+    this.active.get(sessionId)!.promptSuggestion = { id: turnId, text };
+    this.syncPromptSuggestion(sessionId);
+  }
+
+  /** The suggestion a dashboard may show now: its turn is the one that last completed normally, and
+   * the session is idle with nothing running, queued, awaiting an answer, or about to relaunch it. */
+  private currentPromptSuggestion(sessionId: string): PromptSuggestion | undefined {
+    const entry = this.active.get(sessionId);
+    if (!entry?.promptSuggestion || entry.promptSuggestion.id !== entry.lastNormallyCompletedTurnId ||
+        entry.running || entry.providerInitiatedTurnActive || entry.queue.length || this.reservedPromotions(entry).size ||
+        entry.pendingWorktreeRebind || entry.pendingProviderAccountSwitch || entry.pendingLocationSwitch ||
+        !this.promptSuggestionsEnabled(sessionId) || this.projectMemoryChanged(sessionId, entry) ||
+        (!entry.retiredWorktreeRebindFailed && !this.retiredBindWaitsForLiveWork(sessionId, entry) &&
+          this.boundWorktreeRetired(sessionId, entry))) return undefined;
+    const meta = this.store.readMeta(sessionId)!;
+    return meta.status === "idle" && !pendingRequests(meta.pendingApproval).length ? entry.promptSuggestion : undefined;
+  }
+
+  /** Publish both edges of a prompt suggestion, each once. */
+  private syncPromptSuggestion(sessionId: string): void {
+    const next = this.currentPromptSuggestion(sessionId);
+    const published = this.publishedPromptSuggestions.get(sessionId);
+    if (published?.id === next?.id && published?.text === next?.text) return;
+    if (next) this.publishedPromptSuggestions.set(sessionId, next);
+    else this.publishedPromptSuggestions.delete(sessionId);
+    if (!runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestions")) return;
+    this.send({ type: "session_prompt_suggestion", sessionId, suggestion: next ?? null });
+  }
+
+  /** A reconnected control plane holds no suggestions, so only one that still holds is offered again. */
+  republishPromptSuggestion(sessionId: string): Extract<RunnerToControlPlane, { type: "session_prompt_suggestion" }> | null {
+    const suggestion = this.currentPromptSuggestion(sessionId);
+    if (!suggestion) {
+      this.publishedPromptSuggestions.delete(sessionId);
+      return null;
+    }
+    this.publishedPromptSuggestions.set(sessionId, suggestion);
+    return { type: "session_prompt_suggestion", sessionId, suggestion };
   }
 
   /** Reconnect reads current state just before writing, never a cached queue projection. */
@@ -16115,6 +16203,7 @@ export class SessionManager {
     update?: {
       artifactUploads?: import("@wollipog/protocol").ArtifactUploadPreference;
       agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
+      promptSuggestions?: boolean;
       projectMemory?: import("@wollipog/protocol").SessionProjectMemory;
     },
   ): "high" | "medium" | "normal" {
@@ -16139,10 +16228,16 @@ export class SessionManager {
     update: {
       artifactUploads?: import("@wollipog/protocol").ArtifactUploadPreference;
       agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
+      promptSuggestions?: boolean;
       projectMemory?: import("@wollipog/protocol").SessionProjectMemory;
     },
     options?: { priority?: "high" | "medium" | "normal" },
   ): void {
+    if (typeof update.promptSuggestions === "boolean") {
+      for (const start of this.waitingStarts) {
+        if (start.sessionId === sessionId) start.savedPromptSuggestions = update.promptSuggestions;
+      }
+    }
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
     const patch: Partial<SessionMeta> = {};
@@ -16159,6 +16254,9 @@ export class SessionManager {
       meta.agentQuestions !== update.agentQuestions
     ) {
       patch.agentQuestions = update.agentQuestions;
+    }
+    if (typeof update.promptSuggestions === "boolean" && meta.promptSuggestions !== update.promptSuggestions) {
+      patch.promptSuggestions = update.promptSuggestions;
     }
     let projectMemoryUpdated: import("@wollipog/protocol").SessionProjectMemory | undefined;
     if (
@@ -16488,7 +16586,7 @@ export class SessionManager {
           this.publishAssistantThreadHealth(sessionId);
         }
         entry.activeTurnId = next.id;
-        entry.lastNormallyCompletedTurnId = undefined;
+        this.forgetCompletedTurn(sessionId, entry);
         entry.activeTurnSupersededByProviderWakeup = false;
         this.emitQueue(sessionId); // it just left the queue and is about to run
         // This is the exact per-turn boundary. Reset before the first awaited configuration/image
@@ -21033,7 +21131,7 @@ export class SessionManager {
     if (entry.providerInitiatedTurnActive) entry.providerInitiatedTurnCancelled = true;
     // Someone stopped this turn on purpose; its worktree switch must not restart the work (#3810).
     entry.worktreeRebindContinuation = undefined;
-    entry.lastNormallyCompletedTurnId = undefined;
+    this.forgetCompletedTurn(sessionId, entry);
     entry.client.cancel();
   }
 
@@ -21059,7 +21157,7 @@ export class SessionManager {
     this.runningCampaignCommands.get(sessionId)?.abort();
     if (providerTurnId !== undefined) entry.providerInitiatedTurnCancelled = true;
     entry.worktreeRebindContinuation = undefined;
-    entry.lastNormallyCompletedTurnId = undefined;
+    this.forgetCompletedTurn(sessionId, entry);
     this.setInterruptQueueHold(sessionId, entry, true);
     try {
       entry.client.cancel();
@@ -26979,7 +27077,7 @@ export class SessionManager {
       live.providerInitiatedTurnId = turnId;
       live.providerInitiatedRequestIds = new Set();
       live.providerInitiatedTurnCancelled = rejectedOnStart;
-      live.lastNormallyCompletedTurnId = undefined;
+      this.forgetCompletedTurn(sessionId, live);
       if (live.running) live.activeTurnSupersededByProviderWakeup = true;
     } else {
       if (live.providerInitiatedTurnId !== turnId) return;

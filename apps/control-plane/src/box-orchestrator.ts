@@ -33,6 +33,7 @@ import { createHash, randomInt, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { get as httpsGet } from "node:https";
+import { decideScopedBoxLifecycleForRunners } from "./box-lifecycle.js";
 import type { BoxStatus, BoxView, RunnerCredentialSecret } from "@wollipog/protocol";
 import type { BoxConfig, ControlPlaneDb } from "./db.js";
 import { readCompatibleEnv, type Environment } from "./env-compat.js";
@@ -321,7 +322,7 @@ export interface ResolvedRunnerBinary {
   source: "staged" | "release-cache";
 }
 
-export type BinaryResolver = (triple: string, o?: { refresh?: boolean }) => Promise<ResolvedRunnerBinary>;
+export type BinaryResolver = (triple: string, o?: { refresh?: boolean; automatic?: boolean }) => Promise<ResolvedRunnerBinary>;
 
 export function binaryDeployIdentity(binary: ResolvedRunnerBinary): string {
   if (!/^[0-9a-f]{64}$/.test(binary.sha256)) throw new Error("resolved runner binary has an invalid SHA-256 digest");
@@ -360,6 +361,7 @@ export interface ReleaseArtifactSelectionRequest {
 
 export interface ReleaseArtifactSelection {
   assetName: string;
+  sha256?: string;
   download(dest: string): Promise<ReleaseArtifactDownload>;
 }
 
@@ -569,6 +571,7 @@ export function makeBinaryResolver(opts: {
   // One in-flight download per release/triple: concurrent resolutions (two boxes on the same
   // platform, or update-spam on one box) share it instead of interleaving writes to one path.
   const inflight = new Map<string, Promise<ResolvedRunnerBinary>>();
+  const prefetched = new Map<string, string>();
   return async (triple, o = {}) => {
     const names = runnerAssetNames(triple);
     const dirs = [runnerBinDir, opts.distBinDir].filter(Boolean) as string[];
@@ -576,6 +579,7 @@ export function makeBinaryResolver(opts: {
       for (const name of names) {
         const p = join(dir, name);
         if (!existsSync(p)) continue;
+        if (o.automatic) throw new Error("Staged runners require manual review");
         opts.warn?.(
           `using explicitly staged ${name} from ${dir}; its release identity cannot be verified ` +
             "before cross-platform deployment and is operator-managed",
@@ -602,12 +606,15 @@ export function makeBinaryResolver(opts: {
     const canonicalCacheStateExists =
       cachePathExists(canonicalDest) || cachePathExists(`${canonicalDest}.manifest.json`);
     const compatibleCacheNames = canonicalCacheStateExists ? names.slice(0, 1) : names;
-    if (!o.refresh) {
+    if (!o.refresh && !(o.automatic && resolveRelease)) {
       for (const name of compatibleCacheNames) {
         const dest = join(releaseDir, name);
         const identity = { repo: opts.repo, releaseTag: opts.releaseTag, assetName: name };
         const cached = await cacheEntryIsCurrent(dest, `${dest}.manifest.json`, identity, digest);
         if (cached.current) {
+          if (o.automatic && parseCacheManifest(dest + ".manifest.json")?.schemaVersion !== CACHE_MANIFEST_SCHEMA) {
+            throw new Error("Unverified cache requires manual review");
+          }
           pruneReleaseCache(opts.cacheDir, opts.releaseTag, opts.warn);
           if (name === names[1]) warnLegacyAssetOnce("release");
           return { path: dest, sha256: cached.sha256!, source: "release-cache" };
@@ -623,13 +630,17 @@ export function makeBinaryResolver(opts: {
     }
 
     const key = `${opts.releaseTag}/${triple}`;
+    // A manual download may accept a legacy release without a publisher digest.
+    // Do not join that operation when preparing an automatic download.
     let job = inflight.get(key);
+    if (job && o.automatic) throw new Error("A runner download is already in progress");
     if (!job) {
       job = (async () => {
         ensureReleaseCacheDir(opts.cacheDir, releaseDir);
         const resolutionNames = canonicalCacheStateExists ? names.slice(0, 1) : names;
         const attempts: Array<{
           name: string;
+          sha256?: string;
           download: (dest: string) => Promise<ReleaseArtifactDownload | void>;
         }> = resolveRelease
           ? [await resolveRelease({
@@ -641,7 +652,7 @@ export function makeBinaryResolver(opts: {
               if (!resolutionNames.includes(selection.assetName)) {
                 throw new Error(`release resolver selected unexpected runner asset ${selection.assetName}`);
               }
-              return { name: selection.assetName, download: selection.download };
+              return { name: selection.assetName, sha256: selection.sha256, download: selection.download };
             })]
           : resolutionNames.map((name) => ({
               name,
@@ -657,6 +668,17 @@ export function makeBinaryResolver(opts: {
           const dest = join(releaseDir, name);
           const manifestPath = `${dest}.manifest.json`;
           const identity = { repo: opts.repo, releaseTag: opts.releaseTag, assetName: name };
+          // Even a prepared build needs fresh publisher metadata and a new hash at review.
+          // A changed release or changed bytes take the ordinary full download path.
+          if (attempt.sha256 && (o.automatic || prefetched.get(dest) === attempt.sha256)) {
+            const cached = await cacheEntryIsCurrent(dest, manifestPath, identity, digest);
+            if (cached.current && cached.sha256 === attempt.sha256 &&
+                parseCacheManifest(manifestPath)?.schemaVersion === CACHE_MANIFEST_SCHEMA) {
+              prefetched.set(dest, attempt.sha256);
+              if (name === names[1]) warnLegacyAssetOnce("release");
+              return { path: dest, sha256: attempt.sha256, source: "release-cache" as const };
+            }
+          }
           const suffix = `${process.pid}-${randomUUID()}`;
           const tmp = `${dest}.partial-${suffix}`;
           const manifestTmp = `${manifestPath}.partial-${suffix}`;
@@ -669,6 +691,7 @@ export function makeBinaryResolver(opts: {
             if (downloadedSize < 1) throw new Error(`downloaded ${name} was empty`);
             const sha256 = await digest(tmp);
             const releaseSha256 = downloaded?.sha256;
+            if (o.automatic && !releaseSha256) throw new Error("Missing release asset digest");
             if (releaseSha256 !== undefined && !/^[0-9a-f]{64}$/.test(releaseSha256)) {
               throw new Error(`release metadata for ${name} had an invalid SHA-256 digest`);
             }
@@ -689,6 +712,8 @@ export function makeBinaryResolver(opts: {
             validated.set(dest, { size: stat.size, mtimeMs: stat.mtimeMs, ctimeMs: stat.ctimeMs, sha256 });
             const persisted = parseCacheManifest(manifestPath);
             if (!persisted) throw new Error(`downloaded ${name} cache manifest could not be re-read`);
+            if (o.automatic) prefetched.set(dest, sha256);
+            else prefetched.delete(dest);
             if (name === names[0]) removeSupersededLegacyCache(releaseDir, names[1], opts.warn);
             pruneReleaseCache(opts.cacheDir, opts.releaseTag, opts.warn);
             for (const candidate of names) {
@@ -862,6 +887,7 @@ export async function resolveReleaseArtifactWithFallback(
   };
   return {
     assetName,
+    sha256,
     download: async (dest) => {
       if (source === "gh") {
         try {
@@ -1068,6 +1094,7 @@ interface BoxRuntime {
   activeBinaryVerified: boolean;
   /** Full digest remotely attested for this exact launch. */
   activeBinarySha256: string | null;
+  reviewed?: PreparedRunnerUpdate;
   /** Ports another listener held during the current run of occupied-port failures. Cleared once a
    * runner registers, so a later conflict starts a fresh bounded recovery. */
   occupiedRemotePorts: Set<number>;
@@ -1170,6 +1197,7 @@ export interface PreparedRunnerUpdate {
   triple: string;
   expectedVersion: string;
   source: ResolvedRunnerBinary["source"];
+  sha256: string;
   /** Internal supersession fence captured before artifact resolution. */
   startEpoch: number;
 }
@@ -1200,7 +1228,7 @@ export function classifyRunnerUpdate(input: {
   };
   return binaryIsCurrent(input.deployedVersion, expectedVersion)
     ? { status: "already_current", ...common }
-    : { status: "ready", ...common, startEpoch: input.startEpoch };
+    : { status: "ready", ...common, sha256: input.candidate.sha256, startEpoch: input.startEpoch };
 }
 
 export class BoxOrchestrator {
@@ -1238,6 +1266,30 @@ export class BoxOrchestrator {
     this.deps.log?.(`[box] ${msg}`);
   }
 
+  /** A desktop upgrade must not silently deploy its new runner to every SSH Machine
+   * at rehydrate. Save only full digests attested on this launch. A hold survives
+   * subsequent reconnects until the operator explicitly updates or reconnects. */
+  prepareDesktopRestart(): boolean {
+    const { db } = this.deps;
+    const boxes = db.listBoxConfigs();
+    const idle = decideScopedBoxLifecycleForRunners(db.listSessions({ includeArchived: true }),
+      boxes.map(box => box.runnerId), false, "update", () => false);
+    if (!idle.ok || this.lifecycleOperations.size || this.legacyAccountOperations.size) return false;
+    const holds = new Map<string, string>();
+    for (const box of boxes) {
+      if (!box.autoReconnect) continue;
+      const rt = this.runtimes.get(box.boxId);
+      const digest = rt?.activeBinarySha256 ?? db.desktopRunnerHold(box.boxId);
+      if (!digest || digest.slice(0, 16) !== box.deployedVersion || rt?.reviewed ||
+          box.pendingLegacyDataAdoptionEpoch || db.getRunner(box.runnerId)?.antigravitySetup?.managedInstall?.operation?.status === "running") {
+        return false;
+      }
+      holds.set(box.boxId, digest);
+    }
+    for (const [id, digest] of holds) db.holdDesktopRunner(id, digest);
+    return true;
+  }
+
   /** Re-bootstrap persisted boxes on control-plane startup. */
   rehydrate(): void {
     for (const cfg of this.deps.db.listBoxConfigs()) {
@@ -1251,7 +1303,7 @@ export class BoxOrchestrator {
     if (cfg) this.start(cfg);
   }
 
-  reconnect(boxId: string): Promise<ManagedBoxReconnectResult> {
+  reconnect(boxId: string, reviewed?: PreparedRunnerUpdate): Promise<ManagedBoxReconnectResult> {
     const cfg = this.deps.db.getBoxConfig(boxId);
     if (!cfg) return Promise.resolve("not_found");
     const accountKey = managedBoxSshAccountKey(cfg);
@@ -1260,14 +1312,14 @@ export class BoxOrchestrator {
       return Promise.resolve("in_progress");
     }
     if (this.lifecycleOperations.has(boxId)) return Promise.resolve("in_progress");
-    const operation = this.reconnectOnce(boxId);
+    const operation = this.reconnectOnce(boxId, reviewed);
     this.lifecycleOperations.set(boxId, operation);
     return operation.finally(() => {
       if (this.lifecycleOperations.get(boxId) === operation) this.lifecycleOperations.delete(boxId);
     });
   }
 
-  private async reconnectOnce(boxId: string): Promise<ManagedBoxReconnectResult> {
+  private async reconnectOnce(boxId: string, reviewed?: PreparedRunnerUpdate): Promise<ManagedBoxReconnectResult> {
     const cfg = this.deps.db.getBoxConfig(boxId);
     if (!cfg) return "not_found";
     const rt = this.runtimes.get(boxId);
@@ -1304,7 +1356,8 @@ export class BoxOrchestrator {
     if (current) current.backoffMs = INITIAL_BACKOFF_MS;
     const fresh = this.deps.db.getBoxConfig(boxId);
     if (!fresh || this.stopping) return "superseded";
-    this.start(fresh);
+    if (!reviewed) this.deps.db.clearDesktopRunnerHold(boxId);
+    this.start(fresh, reviewed);
     return "started";
   }
 
@@ -1365,6 +1418,13 @@ export class BoxOrchestrator {
     return "started";
   }
 
+  /** Cache only. No SSH, target detection, deployment or reconnect. */
+  async downloadRunnerRelease(triple: string): Promise<string> {
+    const binary = await this.deps.resolveBinary(triple, { automatic: true });
+    if (binary.source !== "release-cache") throw new Error("Runner must be release-managed");
+    return binary.sha256;
+  }
+
   /** Resolve the exact candidate before asking permission to interrupt work. An identical artifact
    * is a successful no-op: it must not restart a healthy runner or force the user through an
    * active-session warning merely to prove that the box is current. */
@@ -1395,7 +1455,7 @@ export class BoxOrchestrator {
       this.log(`${prepared.boxId} update superseded by a newer reconnect/update — skipping its reconnect`);
       return "superseded";
     }
-    const result = await this.reconnect(prepared.boxId);
+    const result = await this.reconnect(prepared.boxId, prepared);
     return result === "not_found" ? "superseded" : result;
   }
 
@@ -1411,8 +1471,10 @@ export class BoxOrchestrator {
     const boxId = this.deps.db.boxIdForRunner(runnerId);
     if (!boxId) return;
     const rt = this.runtimes.get(boxId);
-    if (rt?.readiness && rt.activeCredentialId !== credentialId) return;
+    if ((rt?.readiness || rt?.reviewed) && rt.activeCredentialId !== credentialId) return;
     if (rt) {
+      if (rt.reviewed) this.deps.db.clearDesktopRunnerHold(boxId);
+      rt.reviewed = undefined;
       rt.backoffMs = INITIAL_BACKOFF_MS; // a healthy connection resets backoff
       rt.occupiedRemotePorts.clear(); // and ends any occupied-port recovery
     }
@@ -1560,7 +1622,7 @@ export class BoxOrchestrator {
     return ok;
   }
 
-  private start(cfg: BoxConfig): void {
+  private start(cfg: BoxConfig, reviewed?: PreparedRunnerUpdate): void {
     if (this.stopping) return;
     const pendingAccountAdoption = cfg.runnerDataDir === null ? this.pendingLegacyAccountAdoption(cfg) : null;
     if (
@@ -1575,13 +1637,14 @@ export class BoxOrchestrator {
         const current = this.runtimes.get(cfg.boxId);
         if (!current || current.epoch !== waitingEpoch || current.removed || this.stopping) return;
         const fresh = this.deps.db.getBoxConfig(cfg.boxId);
-        if (fresh) this.start(fresh);
+        if (fresh) this.start(fresh, reviewed);
       }).catch(() => {
         // The stop owner records the failure and retains the exact child for an explicit retry.
       });
       return;
     }
     rt.removed = false;
+    rt.reviewed = reviewed;
     rt.activeAdoptionEpoch = cfg.pendingLegacyDataAdoptionEpoch;
     rt.activeCredentialId = null;
     rt.activeBinaryVerified = false;
@@ -1849,10 +1912,20 @@ export class BoxOrchestrator {
     rt: BoxRuntime,
     epoch: number,
   ): Promise<BinaryReadiness> {
+    // A desktop restart may bring a different build. Reattach the previously
+    // attested binary until the operator reviews that build or reconnects explicitly.
+    const held = this.deps.db.desktopRunnerHold(cfg.boxId);
+    if (held && !rt.reviewed) {
+      if (!/^[a-f0-9]{64}$/.test(held) || !binaryIsCurrent(cfg.deployedVersion, held.slice(0, 16)) || !await this.remoteRunnerMatches(cfg, held)) {
+        throw new Error("Recheck the previous runner in Connections before reconnecting.");
+      }
+      return { kind: "verified", runnerPath: contentAddressedRunnerPath(held), sha256: held };
+    }
     let local: ResolvedRunnerBinary;
     try {
       local = await this.deps.resolveBinary(triple);
     } catch (err) {
+      if (rt.reviewed) throw err;
       // No local binary to deploy — fall back to whatever is already on the box (best effort; we
       // can't verify its launch-contract compatibility, but it beats failing the box outright).
       const existing = await this.probeRemoteRunner(cfg);
@@ -1862,12 +1935,21 @@ export class BoxOrchestrator {
       }
       throw err;
     }
+    const reviewed = rt.reviewed;
+    if (reviewed && (reviewed.triple !== triple || reviewed.sha256 !== local.sha256 || reviewed.source !== local.source)) {
+      throw new Error("The runner build changed. Review the new update before deploying.");
+    }
     const deployIdentity = binaryDeployIdentity(local);
     const runnerPath = contentAddressedRunnerPath(local.sha256);
-    if (await this.remoteRunnerMatches(cfg, local.sha256)) {
-      if (!binaryIsCurrent(cfg.deployedVersion, deployIdentity)) {
+    const recordDeployment = () => {
+      if (!this.live(rt, epoch)) return;
+      if (reviewed) this.deps.db.setReviewedBoxDeployment(cfg.boxId, local.sha256, Date.now());
+      else if (!binaryIsCurrent(cfg.deployedVersion, deployIdentity)) {
         this.deps.db.setBoxDeployedVersion(cfg.boxId, deployIdentity, Date.now());
       }
+    };
+    if (await this.remoteRunnerMatches(cfg, local.sha256)) {
+      recordDeployment();
       return { kind: "verified", runnerPath, sha256: local.sha256 };
     }
     if (!this.live(rt, epoch)) return { kind: "verified", runnerPath, sha256: local.sha256 };
@@ -1885,7 +1967,7 @@ export class BoxOrchestrator {
     if (!await this.remoteRunnerMatches(cfg, local.sha256)) {
       throw new Error("the promoted managed runner failed remote SHA-256 attestation");
     }
-    this.deps.db.setBoxDeployedVersion(cfg.boxId, deployIdentity, Date.now());
+    recordDeployment();
     return { kind: "verified", runnerPath, sha256: local.sha256 };
   }
 

@@ -221,6 +221,17 @@ link to its page instead of installing. `WOLLIPOG_DISABLE_UPDATE_CHECK=1` in the
 turns off every update request; the **Check for Updates Automatically** switch turns off only the
 background check.
 
+On an updatable desktop installation, **Updates → Automatic Updates → Download Automatically**
+opts this device into preparing signed stable packages during background checks. The default
+is **Notify Only**. A package must come from the corresponding Wollipog release and pass
+the normal signature and version checks. The shell keeps it in memory for this launch and
+rechecks the version, signature and URL before reuse. A manual check refreshes the
+manifest without interrupting a background transfer. Installation or a channel change
+takes priority and cancels a background transfer. Switching to **Notify Only**
+also cancels a transfer in progress. After three failed attempts for the
+same version in one launch, check the release manually. Changing the channel or disabling
+automatic checks clears this preference. Installation still requires an explicit restart.
+
 **Pre-Release Updates** in Settings → About explicitly opts this installation into early releases.
 It defaults off, including when a prerelease was installed by hand, and persists across restarts.
 Opted-in checks enumerate published GitHub releases and select the newest semantic version with

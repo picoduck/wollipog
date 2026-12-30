@@ -199,6 +199,8 @@ import { CampaignWorkObservations } from "./campaign-work-observation.js";
 import { CampaignForgeObserver } from "./campaign-forge-observations.js";
 import { MergeClosureWatcher } from "./merge-closure-watch.js";
 import { APP_RELEASE_VERSION, RUNNER_RELEASE_TAG } from "./release-version.js";
+import { AutomaticUpdates, registerAutomaticUpdates } from "./automatic-updates.js";
+import { registerReviewedRunnerUpdate } from "./reviewed-runner-update.js";
 import { ProviderPublicationUnavailable, type PublicationObservation } from "./provider-profile-publication-store.js";
 import { readSshConfigHosts } from "./ssh-config.js";
 import { ControlPlaneDb, GOVERNANCE_AUDIT_RETENTION_MS, OccupiedUnreadLocationError, TeamMemberContainmentError } from "./db.js";
@@ -236,6 +238,7 @@ import { DictationKeys } from "./dictation-keys.js";
 import { registerDictationRoutes } from "./dictation-route.js";
 import { OpenRouterDictation } from "./openrouter-dictation.js";
 import { registerAgentQuestionSettingsRoutes } from "./agent-question-settings-route.js";
+import { registerPromptSuggestionSettingsRoutes } from "./prompt-suggestion-settings-route.js";
 import { registerOrchestratorSettingsRoutes } from "./orchestrator-settings-route.js";
 import { registerReviewSettingsRoutes } from "./review-settings-route.js";
 import { ReviewSettingsService } from "./review-settings.js";
@@ -265,6 +268,7 @@ import {
 } from "./hub.js";
 import { HistoryPreviewReader } from "./history-preview.js";
 import { registerPromptHistoryRoute } from "./prompt-history-route.js";
+import { registerPromptOutlineRoutes } from "./prompt-outline-route.js";
 import {
   buildRunnerWsUrl,
   isAllowedOrigin,
@@ -1163,6 +1167,7 @@ registerCampaignLocationRoutes(app, { campaignLocations, requestPrincipal });
 registerHostingVideoEvidenceRoutes(app, { video: videoEvidence, requestPrincipal });
 registerArtifactUploadSettingsRoutes(app, db, hub, requestPrincipal);
 registerAgentQuestionSettingsRoutes(app, db, hub, requestPrincipal);
+registerPromptSuggestionSettingsRoutes(app, db, hub, requestPrincipal);
 registerDictationRoutes(app, {
   db,
   keys: new DictationKeys(`${DB_PATH}.dictation-keys`),
@@ -1827,6 +1832,10 @@ app.register(async (instance) => {
         svc.onSessionQueue(runnerId!, msg.sessionId, msg.queue, msg.held, msg.activeTurnId);
         break;
       }
+      case "session_prompt_suggestion":
+        // Ephemeral like the queue: never stored, and only from the session's owning runner.
+        svc.onPromptSuggestion(runnerId!, msg.sessionId, msg.suggestion);
+        break;
       case "process_status":
         app.log.info(
           `process[${msg.sessionId}] ${msg.processStatus}` +
@@ -2018,6 +2027,11 @@ app.register(async (instance) => {
             code: "unavailable",
           }, runnerId!);
         }
+        break;
+      }
+      case "idle_harness_update_ready": {
+        const allowed = automaticUpdates.authorize(runnerId!, msg.requestId);
+        hub.sendToRunner(runnerId!, { type: "authorize_idle_harness_update", requestId: msg.requestId, allowed });
         break;
       }
       case "provider_baseline_authorization": {
@@ -2480,8 +2494,13 @@ app.get("/api/compatibility", async () => ({
   spawnApprovalAbandonmentMs: SPAWN_APPROVAL_ABANDONMENT_MS,
 }));
 
+// During installation there may be no operation report or session yet.
+const pendingInstallations = new Set<string>();
 registerManagedDesktopRoutes(app, MANAGED_DESKTOP_IDENTITY, {
   trustedLoopback,
+  prepareRestart: () => !pendingInstallations.size &&
+    !db.listRunners().some(r => r.status === "online" && r.antigravitySetup?.managedInstall?.operation?.status === "running") &&
+    orchestrator.prepareDesktopRestart(),
   sessionsForRunner: (runnerId) => managedDesktopSessionsForRunner(
     (options) => db.listSessions(options),
     runnerId,
@@ -3202,7 +3221,7 @@ app.delete("/api/runners/:id/provider-logins/:operationId", async (req, reply) =
   }
 });
 
-registerAntigravitySetupRoutes(app, db, hub, requestHuman);
+registerAntigravitySetupRoutes(app, db, hub, requestHuman, pendingInstallations);
 
 app.delete("/api/runners/:id/provider-accounts/:accountId", async (req, reply) => {
   const { id, accountId } = req.params as { id: string; accountId: string };
@@ -3283,7 +3302,7 @@ app.post("/api/runners/:id/acp-registry/:agentId/approval", async (req, reply) =
 
 const ownerRunnerManagement = createOwnerRunnerManagement(db, hub);
 ownerRunnerManagement.registerHttp(app, requestHuman);
-const ownerMachineManagement = createOwnerMachineManagement(db, hub, svc);
+const ownerMachineManagement = createOwnerMachineManagement(db, hub, svc, pendingInstallations);
 // This read retains its existing human/agent HTTP principal projection below.
 ownerMachineManagement.registerHttp(app, requestHuman, 403, ["GET /api/runners/:id/provider-account-selection", "POST /api/assistant-connections/installation"]);
 
@@ -3805,6 +3824,9 @@ app.post("/api/boxes", async (req, reply) => {
 });
 
 registerBoxLegacyAdoptionRoute(app, { db, orchestrator, requestHuman });
+const automaticUpdates = new AutomaticUpdates(db, hub, orchestrator, pendingInstallations);
+registerAutomaticUpdates(app, automaticUpdates, requestHuman);
+registerReviewedRunnerUpdate(app, { db, orchestrator, requestHuman, pendingInstallations });
 registerProviderProfileRoutes(app, { db, hub, requestHuman });
 
 app.post("/api/boxes/:id/reconnect", async (req, reply) => {
@@ -3931,7 +3953,7 @@ ownerSessionStatus.define("GET", "/api/sessions/archive-page", async (req, reply
   return "error" in page ? reply.code(400).send(page) : page;
 });
 
-registerSessionLookupRoute(app, { db, requestPrincipal,withQueue: (session) => hub.withQueue(session,true) });
+registerSessionLookupRoute(app, { db, requestPrincipal,withQueue: (session) => hub.withPromptSuggestion(hub.withQueue(session,true)) });
 
 ownerSessionStatus.define("GET", "/api/sessions/:id", async (req, reply) => {
   const id = (req.params as { id: string }).id;
@@ -4886,6 +4908,12 @@ registerPromptHistoryRoute(app, {
   requestPrincipal: (req) => requestPrincipals.get(req) ?? requestPrincipal(req),
 });
 
+registerPromptOutlineRoutes(app, {
+  db,
+  hydrateHistory: (id) => svc.hydrateHistory(id),
+  requestPrincipal: (req) => requestPrincipals.get(req) ?? requestPrincipal(req),
+});
+
 app.get("/api/sessions/:id/retained-attachment-events", async (req, reply) => sessionContentManagement.retained(
   (req.params as {id: string}).id, req.query, reply));
 
@@ -4904,14 +4932,22 @@ ownerSessionStatus.define("GET", "/api/sessions/:id/events", async (req, reply) 
     direction?: string;
     align?: string;
     opening?: string;
+    turn?: string;
     limit?: string;
     eventEpoch?: string;
   };
   const after = Number(query.after ?? 0);
   const currentTurnOpening = query.opening === "current-turn";
-  if (query.opening !== undefined && (!currentTurnOpening ||
+  // The minimap's jump (#8): the same bounded reading window, starting at a prompt the reader chose.
+  const turnOpening = query.opening === "turn";
+  if (query.opening !== undefined && ((!currentTurnOpening && !turnOpening) ||
       query.after !== undefined || query.before !== undefined || query.direction !== undefined || query.align !== undefined)) {
-    return reply.code(400).send({ error: "opening must be current-turn with no paging cursors",
+    return reply.code(400).send({ error: "opening must be current-turn or turn with no paging cursors",
+      code: "invalid_history_page" });
+  }
+  const turn = Number(query.turn);
+  if (turnOpening ? !Number.isSafeInteger(turn) || turn < 1 : query.turn !== undefined) {
+    return reply.code(400).send({ error: "turn must be a positive integer, with opening=turn",
       code: "invalid_history_page" });
   }
   // Omission is a cache-first page, just like explicit paging. Never await whole-log hydration
@@ -5010,6 +5046,11 @@ ownerSessionStatus.define("GET", "/api/sessions/:id/events", async (req, reply) 
     !session.adopted &&
     (session.status === "queued" || session.status === "starting");
   const cacheComplete = isFreshEmptySession || (indexed ? state.complete : state.hydratedSeq >= state.tailSeq);
+  if (turnOpening) {
+    const window = db.listCachedTurnWindow(id, turn, limit);
+    if (!window) return reply.code(404).send({ error: "message not found", code: "turn_not_found" });
+    return { ...window, eventEpoch: state.eventEpoch, cacheComplete };
+  }
   if (currentTurnOpening) {
     const opening = db.listCachedCurrentTurnOpening(id, limit);
     if (!isFreshEmptySession) void svc.hydrateHistory(id);
@@ -5036,11 +5077,13 @@ ownerSessionStatus.define("GET", "/api/sessions/:id/events", async (req, reply) 
     };
   }
   const page = db.listCachedEventPage(id, after, limit);
+  const tailSeq = db.sessionEventTailSeq(id);
   void svc.hydrateHistory(id);
   return {
     events: page.events,
     eventEpoch: state.eventEpoch,
     nextAfter: page.nextAfterSeq,
+    tailSeq,
     hasMoreCached: page.hasMore,
     cacheComplete,
   };
@@ -5236,14 +5279,15 @@ ownerSessionStatus.define("POST", "/api/sessions/:id/result/acknowledge", async 
 
 app.post("/api/sessions/:id/command-invocations", async (req, reply) => {
   const id = (req.params as { id: string }).id;
-  return respond(reply, svc.invokeSessionCommand(id, req.body as InvokeSessionCommandRequest));
+  const body = req.body as InvokeSessionCommandRequest;
+  return respond(reply, requestHuman(req) ? svc.invokeSessionCommandFromHuman(id, body) : svc.invokeSessionCommand(id, body));
 });
 
 app.post("/api/sessions/:id/steer", async (req, reply) => {
   const id = (req.params as { id: string }).id;
   const body = req.body as SteerRequest;
-  const result = await svc.steer(id, body);
   const human = requestHuman(req);
+  const result = human ? await svc.steerFromHuman(id, body) : await svc.steer(id, body);
   if (human && result.ok && typeof body.reviewedResultRevision === "string" && body.reviewedResultRevision &&
       body.reviewedResultRevision.length <= 200 &&
       db.reviewSessionResultAfterSteering(id, human.userId, body.submissionId, body.reviewedResultRevision)) hub.sessionChangedById(id);

@@ -2,6 +2,8 @@ import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import {
   DEFAULT_ORCHESTRATOR_DEFAULTS,
+  CONTROL_PLANE_SERVICE,
+  PERSONAL_ORGANIZATION_ID,
   PROTOCOL_VERSION,
   buildConversationHandoff,
   inPlaceHandoffTurns,
@@ -55,6 +57,7 @@ import {
   type QueuedPromptEditRecovery,
 } from "../queued-edit-recovery.js";
 import { scopeAudienceContainedForIdentity } from "../access-scopes.js";
+import { fixturePolicies, updateMachines } from "./update-machines.js";
 import { api, ApiError, type ApiClient } from "../api.js";
 import { heldHandoff, heldQuestion } from "./question-classification-fixture.js";
 import { ApiProvider } from "../api-context.js";
@@ -329,6 +332,8 @@ function initialModel(): FixtureModel {
       session("session-no-project", "No Project Session", null, "loose-workspace"),
     ],
   };
+  const suggestion = FIXTURE_QUERY.get("suggestion");
+  if (suggestion) initial.sessions[0]!.promptSuggestion = { id: "turn-1", text: suggestion };
   if (SCENARIO === "former-comparison-member") {
     initial.sessions[0]!.title = "Retry Audit";
   }
@@ -1728,18 +1733,27 @@ function snapshot(): UiSnapshotMessage {
       ...(SHELL_PROJECTS_MODE === "locations" ? { renameProjectLocations: true } : {}),
       ...(SHELL_PROJECTS_MODE === "access" ? { accessScopeManagement: true } : {}),
     },
-    runners: SHELL_SKILLS_MODE === "detail" ? [runner, secondSkillRunner]
+    runners: FIXTURE_QUERY.has("updates") ? updateMachines(runner, FIXTURE_QUERY.get("updates"))
+      : SHELL_SKILLS_MODE === "detail" ? [runner, secondSkillRunner]
       : SHELL_SKILLS_MODE === "notices" ? [noticeStudio, noticeLaptop]
       : shellOfflineRunner ? [runner, shellOfflineRunner, ...(shellOldRunner ? [shellOldRunner] : [])]
         : OFFLINE_MACHINE ? [runner, { ...structuredClone(runner), runnerId: "runner-3", hostname: "build-02",
           displayName: "Build Server 02", status: "offline" as const, providerLogins: undefined }]
           : [runner],
-    boxes: REMOTE_MACHINE ? [{
+    boxes: ["bulk", "runner-only", "ssh-idle", "ssh-stopped"].includes(FIXTURE_QUERY.get("updates") ?? "") ? [{
+      boxId: "box-studio", sshTarget: "test@example.test", runnerId: "studio-2", status: "online",
+      lastError: null, createdAt: 1, deployedVersion: "a".repeat(16),
+    }] : REMOTE_MACHINE ? [{
       boxId: "box-fixture", sshTarget: "pat@build.example.com", runnerId: runner.runnerId, status: "online",
       lastError: null, createdAt: 1,
     }] : [],
     ...(LEGACY_WORKSPACES || SHELL_PROJECTS_MODE === "unsupported" ? {} : { projects: structuredClone(model.projects) }),
-    sessions: structuredClone([...model.sessions.filter((candidate) => !candidate.archived), ...formerPodMember]),
+    sessions: ["parked", "resident"].includes(FIXTURE_QUERY.get("updates") ?? "")
+      ? [{ ...structuredClone(model.sessions[0]!), runnerId: "studio-1", status: "idle" }]
+      : ["ssh-idle", "ssh-stopped"].includes(FIXTURE_QUERY.get("updates") ?? "")
+        ? [{ ...structuredClone(model.sessions[0]!), runnerId: "studio-2",
+          status: FIXTURE_QUERY.get("updates") === "ssh-idle" ? "idle" : "stopped", pendingApproval: null }]
+        : structuredClone([...model.sessions.filter((candidate) => !candidate.archived), ...formerPodMember]),
     ...(ROW_COLUMNS ? { reminders: [rowColumnsReminder()] } : {}),
   };
 }
@@ -2482,6 +2496,44 @@ const listNoticeSkills = ["orchestrate-issues", "using-wollipog"].map((name) => 
 }));
 const client = {
   ...api,
+  ...(FIXTURE_QUERY.has("updates") ? {
+    ...fixturePolicies(runner),
+    instanceInfo: async () => ({ service: CONTROL_PLANE_SERVICE, instanceId: "local", displayName: "Studio",
+      apiVersion: 1 as const, appVersion: "0.29.0", capabilities: [] }),
+    rediscover: async (id: string) => {
+      if (id === "studio-2" && FIXTURE_QUERY.get("updates") === "mixed") throw new Error("Runner unavailable");
+      return { ok: true as const };
+    },
+    reviewedRunnerUpdate: async (_id: string, body: Parameters<ApiClient["reviewedRunnerUpdate"]>[1]) => {
+      const target = { source: "release-cache" as const, triple: "x86_64-unknown-linux-gnu",
+        releaseTag: "v0.30.0", sha256: "b".repeat(64) };
+      if (body.action === "review") {
+        if (body.from === target.sha256.slice(0, 16)) return { status: "already_current" as const };
+        return { status: "ready" as const, target };
+      }
+      if (body.target.sha256 !== target.sha256) throw new Error("Unexpected build");
+      socket?.push({ type: "box_upsert", box: { ...snapshot().boxes![0]!, deployedVersion: target.sha256.slice(0, 16),
+        harnessReadiness: { state: "ready", checkedAt: 5 } } });
+      return { status: "started" as const, target };
+    },
+    updateHarness: async (_id: string, body: { offerId: string }) => {
+      if (FIXTURE_QUERY.get("updates") === "bulk") {
+        if (_id === "studio-1") await new Promise<void>(resolve => {
+          window.addEventListener("finish-fixture-update", () => resolve(), { once: true });
+        });
+        if (_id === "studio-3") throw new ApiError("Release unavailable", 409);
+        if (_id === "studio-5") throw new Error("Connection lost");
+        const updated = updateMachines(runner, "bulk").find(item => item.runnerId === _id)!;
+        for (const agent of updated.agents) {
+          agent.version = "2.0.0";
+          agent.update = { ...agent.update!, status: "up_to_date", offerId: undefined };
+        }
+        socket?.push({ type: "runner_upsert", runner: updated });
+      }
+      if (body.offerId !== "a".repeat(64)) throw new Error("Unexpected offer");
+      return { version: "2.0.0" };
+    },
+  } : {}),
   ...(formerPodMember.length ? { governanceAudit: async () => ({ entries: [], hasMore: false }) } : {}),
   ...(SCENARIO === "question-classification" ? {
     campaignDecisions: async () => ({ canClassify: true, campaignSessionId: "session-alpha", decisions: [],
@@ -2663,9 +2715,10 @@ const client = {
     context: {
       userId: "fixture-user",
       userName: "Fixture User",
-      organizationId: "fixture-organization",
+      organizationId: FIXTURE_QUERY.has("updates") && FIXTURE_QUERY.get("updates") !== "team"
+        ? PERSONAL_ORGANIZATION_ID : "fixture-organization",
       organizationName: "Fixture Organization",
-      role: "owner" as const,
+      role: FIXTURE_QUERY.get("updates") === "team" ? "admin" as const : "owner" as const,
       deviceId: "fixture-device",
       localBootstrap: false,
     },

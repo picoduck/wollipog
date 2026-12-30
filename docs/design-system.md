@@ -862,7 +862,8 @@ extending the settled one-bar session chrome app-wide.
 - The session bar's two menus (#2161) use the shared `Menu` with no section labels. Share holds
   Share Transcript…, Copy Session Link, a separator, Export as Markdown and Export as JSON, each
   with a 16px icon and a second line, then one note about redaction. More Actions groups, each
-  after a separator: the folded project items (compact tier and phones), then Rename…, the
+  after a separator: the folded project items (compact tier and phones), then Your Messages…
+  (§4.13), Rename…, the
   reminder item (never on an archived session), Dismiss Reminder, Fork Conversation… and
   Switch Account…, then Reprocess Transcript and Sign Out of Agent…, then the archive item and
   Restart Session, and last the red Retry Stop, Stop Session… and Delete Session…. Fork lives
@@ -1386,6 +1387,35 @@ slot (§13.2, #2861), never as sentences between its filter and its list.
   keeps the count, neutral with a hollow dot.
 
 ---
+
+### 4.13 Transcript Minimap
+
+`components/TranscriptMinimap.tsx` (#8): one 2px mark per message the person typed, for the whole
+session, loaded or not. Messages Wollipog sent get no mark.
+
+- **Place:** the gutter left of the reading column, inside the reader and outside its scroller. It
+  shows only where that gutter is empty (a reading column of 972px or more) and the pointer is fine.
+  Everywhere, **Your Messages…** in More Actions lists the same messages in a dialog.
+- **Marks** are 8px apart, closer in a long session, and never closer than 5px: past that,
+  neighbouring messages share a mark and the pointer still reaches each one. Marks are
+  `--text-faint` and short; those of the turns on screen are `--text` and longer; the mark pointed
+  at is `--accent` and full width.
+- **Preview:** pointing at a mark, or focusing the rail, shows a 320px card with the message on one
+  line and the turn's final reply on up to three, as plain text. A running turn says "Still Running"
+  and one without a reply says "No Reply".
+- **Selecting it:** the card stays open while the pointer is over it, and its text can be selected and
+  copied; nothing in it goes anywhere. A drag past its edge selects no transcript text and does not
+  stop following. While text in it is selected the card stays, unchanged, until a press elsewhere or
+  Escape. Moving right along the rail keeps the preview shown, so the pointer can reach it. A wheel
+  over it scrolls the transcript.
+- **Going there:** a click, Enter or Space pauses following and puts the message in the reader's
+  upper third. One that is not loaded replaces the loaded rows with those from it on; earlier and
+  later activity then load as the reader nears either end, and Jump to Latest returns.
+- **Keyboard:** the rail is a vertical slider named "Your Messages", and the reply of the message it
+  moves to is announced politely. Up and Down move one message,
+  Page Up and Page Down ten, Home and End to the ends; Escape closes the preview.
+- **Cost:** scrolling sets attributes on marks and renders nothing; a reply is read after an 80ms
+  pause, again every two seconds while its preview stays open, and kept once its turn is over.
 
 ## 5. Lists, Rows and Cards
 
@@ -2879,8 +2909,14 @@ Keyboard Shortcuts reference, which keeps its keycaps because it is where someon
 keyboard on a touch device looks them up. Inline hints still hide there (§15.1). The Reply shortcut's
 hint is a bare `R` keycap at the end of the idle, unfocused composer's placeholder row (#2166): the
 placeholder is its label, and the row takes no height, so the keycap comes and goes without moving
-the textarea. The transcript's floating Jump to Latest control (#2153) carries the End keycap on fine
-pointers only; its tooltip names the chord.
+the textarea. A suggested message (#5537) takes that placeholder's place, focused or not, and swaps the
+keycap for `→`, the key that accepts it. On coarse pointers, where the keycap is hidden, a secondary
+**Use** button (52×44) takes its corner instead, and the suggestion wraps beside it. One too tall
+to show whole there takes the full width, in the idle capsule's type (16px at most), if that shows it whole; **Use** joins the control bar, the model
+chip keeps only its mark, and a bar still too full (Plan on, 320px) wraps to a second row. Words that
+wrap too badly to fit even then, or to leave that second row its room, break anywhere. The transcript's
+floating Jump to Latest control (#2153) carries the End keycap on fine pointers only; its tooltip
+names the chord.
 
 ### 11.6 Meter
 
@@ -3212,13 +3248,12 @@ scroll to trigger it (#313).
 - A decision is never a toast. When the desktop app holds a quit because sessions are still working,
   it asks with the Quit Wollipog confirmation (§7.4): the working sessions as detail rows, Keep Open
   (the cancel, initial focus), Show Sessions and Quit Anyway. A desktop update held for the same
-  reason asks with Restart to Install Update, wherever the install started (the update toast or
+  reason asks with Restart to Install Update, wherever the install started (Updates or
   Settings › About): the working sessions as detail rows, Install Later (the cancel, initial focus)
   and Restart Anyway. Install Later leaves the update on offer in Settings › About.
-- A desktop update is an info toast: "Wollipog 0.29.0 is ready to install." (or "…is available."
-  when it installs from the release page), a detail line saying it can be installed later from
-  Settings, a What's New link, and one action, Install and Restart or Open Release Page. Dismissing it
-  is "later".
+- Routine releases appear as a neutral count beside Updates, near Settings and in the phone’s
+  More sheet. Keep Updates accessible at zero. Compatibility warnings remain independent.
+  Updates and Settings › About offer Install and Restart or Open Release Page.
 - A link the desktop app could not open says so and gives the URL instead of the shell's error: an
   error toast "Couldn't open the link in your browser." or, for a link the policy blocks, a warning
   toast "Wollipog only opens web links in your browser.", each with the URL as a mono detail line and
@@ -4318,3 +4353,11 @@ These trade-offs are deliberate. Keep them in mind when a screen seems to argue 
     choosing one, and Enter or Space chooses, as in the menu it replaced. Every choice is a live
     configuration request and a model change resets the effort, so arrowing past a model must not
     choose it. The segmented Context Window keeps §10.2's arrows-select behavior.
+    Below 390px, the open composer's bar uses 8px of each side inset to accommodate wider system
+    fonts. The input keeps its inset, and touch hit areas stay inside the card. Below 360px, the
+    model chip also drops its mark and chevron to keep at least
+    four name characters and an ellipsis readable. Effort stays visible without Plan. With Plan,
+    the toggle keeps its text and drops its icon, and the model chip reduces its horizontal padding
+    to 4px. The accessible name keeps the full model, context size and effort; all settings
+    remain in Model Settings. The idle capsule and full-width suggestion recipe (§11.5) keep
+    their existing layout. At 390px and wider the bar is unchanged.

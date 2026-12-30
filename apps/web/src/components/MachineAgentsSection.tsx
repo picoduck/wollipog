@@ -1,5 +1,6 @@
 import React, { useId, useRef, useState } from "react";
 import { ANTIGRAVITY_AGENT_ID, runnerCapabilityRequirement, runnerSupportsProtocol, type AgentDefinition, type RunnerView } from "@wollipog/protocol";
+import { useHarnessUpdate } from "./useHarnessUpdate.js";
 import { useApi } from "../api-context.js";
 import {
   agentContextLabel,
@@ -102,26 +103,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
       showToast("Couldn’t check for harness updates.", { tone: "error", detail: (error as Error).message });
     } finally { setChecking(false); }
   };
-  const offerId = agent.update?.offerId;
-  const installation = agent.installation;
-  const manager = agent.update?.releaseManager;
-  const release = manager ? agent.update?.latestPublishedVersion : agent.update?.latestKnownCompatibleVersion;
-  const update = offerId && installation && release && agent.source === "discovered" &&
-    agent.context?.kind === "native" && agent.update?.status === "update_available" &&
-    !agent.update.managedExternally && runnerSupportsProtocol(runner.protocolVersion, manager ? "verifiedHarnessReleases" : "harnessUpdates")
-    ? () => void confirm({
-      title: "Update Harness",
-      message: manager
-        ? `Update ${agent.name} on ${machineName} from v${agent.version} to v${release} using ${agent.update?.evidenceSource}? Compatibility will be checked after activation.`
-        : `Activate ${name} version ${release} on ${machineName} for new sessions? The previous file will stay on this Machine.`,
-      details: <div className="code-well"><pre>{installation.path}</pre></div>,
-      confirmLabel: "Update Harness",
-      progress: "Verifying files, activating the release and rediscovering the harness…",
-      onConfirm: async () => {
-        const result = await api.updateHarness(runner.runnerId, { agentId: agent.id, installationId: installation.id, offerId });
-        showToast(`Rediscovery verified version ${result.version} on ${machineName}.`, { tone: "success" });
-      },
-    }) : undefined;
+  const { release, update } = useHarnessUpdate(runner, agent, machineName, name);
   const os = runner.os;
   const status = agentStatus(agent, online);
   const verified = runnerSupportsProtocol(runner.protocolVersion, "verifiedAgentAvailability");
@@ -260,7 +242,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
           {update && <button type="button" className="btn sm" onClick={update}>Update…</button>}
           <BusyButton type="button" className="btn sm ghost" onClick={() => void check()}
             busy={checking} progress="Requesting a new harness check…">Check Again</BusyButton>
-          {installation && <button type="button" className="btn sm ghost" onClick={onChooseInstallation}>View Settings</button>}
+          {agent.installation && <button type="button" className="btn sm ghost" onClick={onChooseInstallation}>View Settings</button>}
         </div>
       )}
       {agent.update && (
@@ -290,7 +272,7 @@ function AgentDetailsDialog({ agent, name, machineName, runner, online, returnFo
  * Agent Details, the agents not installed folded into a closed disclosure at the end, and, while no
  * agent is ready, how to install one.
  */
-export function MachineAgentsSection({ runner, online, machineName, canFindSessions, onChooseInstallation, antigravitySetup = false }: {
+export function MachineAgentsSection({ runner, online, machineName, canFindSessions, onChooseInstallation, onUpdates, antigravitySetup = false }: {
   runner: RunnerView;
   /** The machine's agent reports are current: its runner (and an SSH machine's connection) is up. */
   online: boolean;
@@ -301,6 +283,7 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
   onChooseInstallation?: () => void;
   /** Shows the Google Antigravity setup row (#4780): on the machine's own page, not in Account Setup. */
   antigravitySetup?: boolean;
+  onUpdates?: () => void;
 }) {
   const [openAgentId, setOpenAgentId] = useState<string | null>(null);
   const [findingSessionsFor, setFindingSessionsFor] = useState<string | null>(null);
@@ -330,7 +313,8 @@ export function MachineAgentsSection({ runner, online, machineName, canFindSessi
   const nativeHarnessListed = listed.some(({ agent }) => agent.driver === "claude-code" || agent.driver === "codex-app-server");
 
   return (
-    <DetailSection title="Agents" count={probing ? undefined : agents.length}>
+    <DetailSection title="Agents" count={probing ? undefined : agents.length}
+      actions={onUpdates && <button className="btn update-action" type="button" onClick={onUpdates}>View Updates</button>}>
       {probing ? (
         <div className="skeleton" role="status" aria-live="polite">
           <span className="sr-only">Looking for agents on this machine…</span>

@@ -1678,8 +1678,13 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 446: Owner-only recovery of one exhausted review attempt (#5419).
   446,
   // v447 slot
+  // 447: Suggested Follow-Ups (#5536): promptSuggestions on launches and prompts,
+  // set_session_prompt_suggestions, session_prompt_suggestion and SessionView.promptSuggestion.
+  447,
   // v448 slot
   // v449 slot
+  // 449: Automatic activation of Machine-approved harness releases requires a final authorization round trip.
+  449,
   // v450 slot
   // v451 slot
   // v452 slot

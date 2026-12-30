@@ -274,11 +274,11 @@ test("the phone rail hosts destinations plus routed Settings and no nested layer
     // More holds every other visible destination in rail order, and Settings trails everything.
     assert.deepEqual([...sheet.querySelectorAll(".menu-item")].map((el) => el.querySelector(".menu-text")?.textContent),
       ["Automations", "Agent Skills", "Archived Sessions", "Usage and Cost",
-        "Settings"],
+        "Updates", "Settings"],
       "Settings is the trailing row, after every destination");
     const sep = sheet.querySelector('[role="separator"]')!;
-    assert.equal(sep.nextElementSibling?.querySelector(".menu-text")?.textContent, "Settings",
-      "a separator stands between the destinations and Settings");
+    assert.equal(sep.nextElementSibling?.querySelector(".menu-text")?.textContent, "Updates",
+      "a separator stands before Updates and Settings");
     // A real sheet: a "More" title with a Close button, which closes it like the scrim.
     assert.equal(sheet.querySelector(".menu-head-title")?.textContent, "More");
     const close = sheet.querySelector<HTMLButtonElement>('button[aria-label="Close More"]')!;
@@ -761,7 +761,7 @@ test("a hidden default tab is replaced in place by the next visible destination"
     await act(async () => { rail.trigger().click(); });
     assert.deepEqual(
       [...rail.sheet()!.querySelectorAll(".menu-item .menu-text")].map((text) => text.textContent),
-      ["Archived Sessions", "Usage and Cost", "Settings"],
+      ["Archived Sessions", "Usage and Cost", "Updates", "Settings"],
       "a hidden destination is in neither the bar nor the sheet");
   } finally {
     await rail.unmount();
@@ -1239,7 +1239,7 @@ test("the labelled rail names every item, puts counts and keycaps after the name
 
     await act(async () => { foot().click(); });
     assert.equal(rail().classList.contains("labelled"), true);
-    assert.deepEqual(labels(), ["Search", ...GLOBAL_VIEW_ITEMS.map((entry) => entry.name), "Settings"],
+    assert.deepEqual(labels(), ["Search", ...GLOBAL_VIEW_ITEMS.map((entry) => entry.name), "Updates", "Settings"],
       "Search, every destination and Settings show their names");
     assert.equal(foot().getAttribute("aria-label"), "Collapse Navigation", "the name is the action it now takes");
     // Each item keeps its icon first and its accessible name unchanged.

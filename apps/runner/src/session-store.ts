@@ -297,6 +297,9 @@ export interface SessionMeta {
   /** v428 (#5197): the effective Agent Questions preference the control plane last sent. Read when
    * the provider launches or resumes; absent when no supporting control plane has sent one. */
   agentQuestions?: import("@wollipog/protocol").AgentQuestionPreference;
+  /** v447 (#5536): whether the control plane last said this session may offer prompt suggestions;
+   * absent, like `false`, means it may not. The suggestions themselves are never stored. */
+  promptSuggestions?: boolean;
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
   questionGuidanceDelivered?: boolean;
@@ -889,7 +892,7 @@ const LAZY_META_KEYS = new Set<string>([
  * the bounded-concurrency background flush queue without blocking runner heartbeats. Unlike
  * log-epoch deltas (`seq`/`preview`), they survive history resets. */
 const PREFERENCE_META_KEYS = new Set<string>([
-  "artifactUploads", "agentQuestions", "projectMemory",
+  "artifactUploads", "agentQuestions", "promptSuggestions", "projectMemory",
 ]);
 const META_FLUSH_MS = 250;
 /** Cap concurrent background metadata flushes so large reconnect preference syncs never exhaust
@@ -2089,6 +2092,8 @@ export class SessionStore {
       writeFileSync(tmp, serialized);
       this.fsyncFile(tmp);
       renameSync(tmp, p);
+      // The row is readable from here on, even if a later step of this write fails.
+      this.sessionFileObserver?.written(meta);
     } finally {
       rmSync(tmp, { force: true });
     }
@@ -2777,6 +2782,7 @@ export class SessionStore {
     update: {
       artifactUploads?: SessionMeta["artifactUploads"];
       agentQuestions?: SessionMeta["agentQuestions"];
+      promptSuggestions?: SessionMeta["promptSuggestions"];
       projectMemory?: SessionMeta["projectMemory"];
     },
   ): boolean {
@@ -2796,6 +2802,14 @@ export class SessionStore {
       update.agentQuestions !== undefined &&
       currentAgentQuestions !== undefined &&
       currentAgentQuestions !== update.agentQuestions
+    ) {
+      return true;
+    }
+    const currentPromptSuggestions = pending?.promptSuggestions ?? inFlight?.promptSuggestions;
+    if (
+      update.promptSuggestions !== undefined &&
+      currentPromptSuggestions !== undefined &&
+      currentPromptSuggestions !== update.promptSuggestions
     ) {
       return true;
     }
@@ -3229,6 +3243,17 @@ export class SessionStore {
       }
     }
     return next;
+  }
+
+  private sessionFileObserver?: { written(meta: SessionMeta): void; removed(sessionId: string): void };
+
+  /**
+   * One runner-owned observer of every session row this store creates, rewrites or removes, whoever
+   * asked for it. Writes deferred by `patchMeta` (`LAZY_META_KEYS`, `PREFERENCE_META_KEYS`) may never
+   * be reported. The observer must not throw, and must not write to the store.
+   */
+  observeSessionFiles(observer: { written(meta: SessionMeta): void; removed(sessionId: string): void }): void {
+    this.sessionFileObserver = observer;
   }
 
   private metaPatchObserver?: (meta: SessionMeta, patch: Partial<SessionMeta>, previous: SessionMeta) => void;
@@ -4880,11 +4905,6 @@ export class SessionStore {
     }
   }
 
-  /** Return all non-deleted session directory ids without reading or parsing meta.json files. */
-  listSessionIds(): string[] {
-    return this.sessionDirectoryIds().filter((id) => !this.isDeleted(id));
-  }
-
   /** Stream every persisted session's metadata without holding the full dataset in one array. */
   forEachSessionMeta(visit: (meta: SessionMeta) => void): void {
     this.withReconcilePass(1, () => {
@@ -4899,6 +4919,13 @@ export class SessionStore {
     const out: SessionMeta[] = [];
     this.forEachSessionMeta((m) => out.push(m));
     return out.sort((a, b) => a.createdAt - b.createdAt);
+  }
+
+  /** The ids stored here that `known` does not name, without reading any session. A session whose
+   * metadata could not be read is left out of a listing; a listing kept in memory gets it back by
+   * reading these. */
+  sessionIdsMissingFrom(known: (sessionId: string) => boolean): string[] {
+    return this.sessionDirectoryIds().filter((id) => !known(id));
   }
 
   /** Remove legacy launch environments before any writers start, under the runner data-dir lease.
@@ -5034,6 +5061,8 @@ export class SessionStore {
     }
     try {
       rmSync(this.dir(id), { recursive: true, force: true });
+      // Only a removal that finished is reported: after an error, files may remain.
+      this.sessionFileObserver?.removed(id);
     } catch {
       /* ignore */
     }

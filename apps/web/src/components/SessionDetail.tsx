@@ -65,6 +65,7 @@ import { SkillsUnavailableNotice, skillsUnavailableSentence, useSessionSkillsUna
 import {
   isPartialHistory, isRebuiltEventsArray, sessionEqualIgnoringStreaming, useStoreActions,
   useStoreSelector, useStoreSelectorUnlessQuiet, useStoreValueSource,
+  type EventGapFence,
 } from "../store.js";
 import { useShowAgentLogs } from "../agent-logs.js";
 import { agentLogOnly } from "../work-steps.js";
@@ -162,10 +163,14 @@ import {
   useOffscreenReceipts,
   useRecoveryAnnouncement,
 } from "./TranscriptTailControl.js";
+import { TranscriptMinimap, type TranscriptMinimapHandle } from "./TranscriptMinimap.js";
+import { usePromptOutline } from "./usePromptOutline.js";
+import { YourMessagesDialog } from "./YourMessagesDialog.js";
 import { agentOwnsPermissionModes, nativePlanModeActive, ApprovalsControl, ComposerButton, ModelEffortControl, useModelSettingsAvailable } from "./ComposerControls.js";
 import { reportRenderProbe, SESSION_DETAIL_PROBE, SESSION_VIEW_PROBE, TRANSCRIPT_PROBE } from "./render-probe.js";
 import {
   ComposerIdlePreview,
+  UseSuggestionButton,
   ComposerTextarea,
   useComposerTextSelector,
   useComposerTextStore,
@@ -202,6 +207,7 @@ import {
   loadOlderSessionEvents,
   recoverSessionHistory,
   recoverSessionHistoryGap,
+  recoverSessionHistoryWindow,
   recoverSessionTurnStartWindow,
   type SessionHistoryRecoveryOptions,
   type SessionHistoryWindowOptions,
@@ -220,6 +226,7 @@ import {
   checkpointHandoffUnavailableReason,
   composerPrimaryAction,
   conversationForkAvailability,
+  conversationForkAvailabilityWithoutTranscript,
   editInForkAvailability,
   forkFailureIsAmbiguous,
   isTerminalDeliveryReceipt,
@@ -295,7 +302,7 @@ import { useMarkResultReviewed } from "../useMarkResultReviewed.js";
 import { useSessionReadingKeys, type SessionReadingKeyActions } from "../useSessionReadingKeys.js";
 import { VIRTUAL_VIEWPORT_INTENT_EVENT, virtualViewportIntentDirection } from "../viewport-intent.js";
 import { inTypingContext, isMacPlatform, matchesShortcut, shortcutDisplay, shortcutLayerActive } from "../shortcuts.js";
-import { useIsCompact, useIsMobile, useIsMobileInEitherOrientation, useIsTouchOnly, useIsTouchPhone } from "./useIsMobile.js";
+import { useIsCoarsePointer, useIsCompact, useIsMobile, useIsMobileInEitherOrientation, useIsTouchOnly, useIsTouchPhone } from "./useIsMobile.js";
 import {
   usePreviewNavigationRegistration,
   type PreviewNavigationControls,
@@ -349,13 +356,21 @@ import {
 import { enterKeystrokeSends, useEnterKeyBehavior } from "../enter-key.js";
 import { useQuestionResponseStyle } from "../question-response-style.js";
 import { KEYBOARD_DISMISS_BLUR_EVENT } from "../mobile-viewport.js";
-import { composerFieldSizesToContent, resizeComposerToContent } from "../composer-autogrow.js";
+import { composerFieldSizesToContent, fitComposerSuggestion, resizeComposerToContent } from "../composer-autogrow.js";
 import {
   composerAgentName,
   composerPlaceholder as composerPlaceholderText,
   composerUnavailableReason,
   workflowDecisionPause,
 } from "../composer-placeholder.js";
+import {
+  claimPromptSuggestionAnnouncement,
+  dismissPromptSuggestion,
+  hidePromptSuggestion,
+  promptSuggestionKey,
+  usePromptSuggestionDismissed,
+  visiblePromptSuggestion,
+} from "../prompt-suggestion.js";
 import { IncrementalActiveTurnProgress } from "../turn-progress.js";
 import { IncrementalSubagentProjector } from "../subagents.js";
 import { workerRoster, isLiveWorker, subagentStatusContext } from "../worker-roster.js";
@@ -1139,6 +1154,9 @@ export function useDescendantRequestPolling({
   };
 }
 
+/** Long enough for a screen reader to take up a new live region before a suggestion is put in it. */
+const SUGGESTION_ANNOUNCEMENT_DELAY_MS = 300;
+
 // Facts the session view reads from the composer's draft in render (#2764). Module-level, so the
 // selector keeps its identity and a keystroke that leaves the fact unchanged renders nothing here.
 const composerHoldsText = ({ text }: ComposerTextSnapshot) => text !== "";
@@ -1195,6 +1213,10 @@ function sameComposerTriggers(left: ComposerTriggers, right: ComposerTriggers): 
  * shows the chunks streamed into the trailing reply since `items` was derived from
  * `itemsDerivedFrom`, which render the transcript without the session view around it (#2763).
  */
+/** How close to the end of a jumped-to window, in reader heights, later activity loads. */
+const LATER_ACTIVITY_LOOKAHEAD = 1.5;
+const LATER_ACTIVITY_PAGES_PER_SCROLL = 3;
+
 const ProfiledEventTimeline = memo(function ProfiledEventTimeline({ liveSessionId, itemsDerivedFrom, readLocal, items,
   assistantTurnErrorId, assistantHoldErrorId, ...props }:
   ComponentProps<typeof EventTimeline> & {
@@ -1308,6 +1330,7 @@ function SessionDetailLoaded({
   const composerCollapsibleRef = useRef(composerCollapsible);
   composerCollapsibleRef.current = composerCollapsible;
   const isTouchPhone = useIsTouchPhone();
+  const coarsePointer = useIsCoarsePointer();
   const isTouchOnly = useIsTouchOnly();
   // On touch-only / touch-phone layouts, focusing the composer after resolving a request summons
   // the software keyboard and collapses the transcript. Focus the transcript reader instead (#5083).
@@ -1343,6 +1366,7 @@ function SessionDetailLoaded({
   const {
     loadEvents,
     loadTurnStartWindow,
+    loadPromptWindow,
     loadHistoryPreviewHandoff,
     loadOlderEvents,
     beginOlderEventsLoad,
@@ -1367,6 +1391,7 @@ function SessionDetailLoaded({
     failLaterEventsLoad,
     promoteDeferredEventTail,
     watchEventReader,
+    eventHighWater,
   } = useStoreActions();
   const openSourceLocation = useCallback((location: SourceLocation) => {
     navigate({ name: "session", id: sessionId, location });
@@ -1416,9 +1441,16 @@ function SessionDetailLoaded({
     const window = s.eventWindows.get(sessionId);
     return window?.eventEpoch === (s.sessions.get(sessionId)?.eventEpoch ?? 0) ? window : undefined;
   });
+  const cachedEventHistoryRef = useRef(cachedEventHistory);
+  cachedEventHistoryRef.current = cachedEventHistory;
   const eventHistory = historyPreview.active && cachedEventHistory
     ? { ...cachedEventHistory, refreshing: false } : cachedEventHistory;
   const eventWindow = historyPreview.active ? historyPreview.window : cachedEventWindow;
+  // The reader jumped to an earlier message (#8), and rows between it and the latest are not loaded.
+  const inPromptWindow = eventWindow?.promptWindow === true && !eventWindow.complete;
+  /** Counts the windows a jump installed. A history read that began before one belongs to the rows it
+   * replaced. */
+  const promptWindowLoadsRef = useRef(0);
   const runner = useStoreSelector((s) => s.runners.get(session.runnerId));
   const showAgentLogs = useShowAgentLogs();
   // Select only the derived boolean so unrelated session changes do not re-render SessionDetailLoaded (#5192).
@@ -1800,9 +1832,10 @@ function SessionDetailLoaded({
     setHistoryIndex(value);
   }, []);
   // Optimistic just-sent message: renders immediately so the send feels instant, then yields to the
-  // real user_message event the runner echoes back (deduped by user-message count, see below).
+  // real user_message event the runner echoes back (told apart by event, see below).
   const [pending, setPending] = useState<{ text: string; images: PromptImageInput[] } | null>(null);
-  const sendBaselineRef = useRef(0);
+  /** The newest event when the pending message was sent; its echo comes after it. */
+  const sendBaselineRef = useRef({ eventEpoch: 0, seq: 0 });
   const dragDepth = useRef(0); // enter/leave bubble from children — count depth so the overlay doesn't stick
   const scrollRef = useRef<HTMLDivElement>(null);
   const inputRef = useRef<HTMLTextAreaElement>(null);
@@ -1945,6 +1978,12 @@ function SessionDetailLoaded({
   composerDraftLoaderRef.current = composerDraftLoader;
   const draftHydrationKeyRef = useRef<string | null>(null);
   const draftHydratedSessionRef = useRef<string | null>(null);
+  /** The same for a render: whose stored draft the composer has taken up, or found absent. */
+  const [draftHydratedSession, setDraftHydratedSession] = useState<string | null>(null);
+  const markDraftHydrated = useCallback((id: string | null) => {
+    draftHydratedSessionRef.current = id;
+    setDraftHydratedSession(id);
+  }, []);
   const suppressedDraftRef = useRef<{ sessionId: string; revision?: string } | null>(null);
   const pendingHydrationCaretRef = useRef<{
     sessionId: string;
@@ -2412,7 +2451,7 @@ function SessionDetailLoaded({
     setError(saveFailedHere ? restored.error ?? null : null);
     commandSubmissionRetryRef.current = null;
     suppressedDraftRef.current = pending ? { sessionId } : null;
-    draftHydratedSessionRef.current = sessionId;
+    markDraftHydrated(sessionId);
     pendingHydrationCaretRef.current = null;
     pendingComposerFocusRestoreRef.current = null;
   }, [mutationKey, replace, sessionId, setProgrammaticComposerText]);
@@ -2611,7 +2650,7 @@ function SessionDetailLoaded({
       recoveryEndedRef.current = false;
       draftDirty.current = false;
       composerComposingRef.current = false;
-      draftHydratedSessionRef.current = null;
+      markDraftHydrated(null);
       suppressedDraftRef.current = null;
       pendingHydrationCaretRef.current = null;
       pendingHydrationCommitRef.current = null;
@@ -2653,10 +2692,10 @@ function SessionDetailLoaded({
         consumeComposerDraftHandoff(sessionId, draft, instanceScope);
         setHydrationCommitRevision((revision) => revision + 1);
       } else {
-        draftHydratedSessionRef.current = sessionId;
+        markDraftHydrated(sessionId);
         pendingHydrationCaretRef.current = null;
         pendingComposerFocusRestoreRef.current = null;
-        // Nothing to load renders nothing.
+        // Nothing to load commits no text to wait for.
         dictationStore.targetReady(messageDraftKey(instanceScope, sessionId));
       }
     };
@@ -2689,7 +2728,7 @@ function SessionDetailLoaded({
       ));
       if (reserved) {
         suppressedDraftRef.current = { sessionId, revision: draft?.revision };
-        draftHydratedSessionRef.current = sessionId;
+        markDraftHydrated(sessionId);
         pendingHydrationCaretRef.current = null;
         pendingComposerFocusRestoreRef.current = null;
       } else {
@@ -2787,7 +2826,7 @@ function SessionDetailLoaded({
     }
 
     pendingHydrationCommitRef.current = null;
-    draftHydratedSessionRef.current = sessionId;
+    markDraftHydrated(sessionId);
     const pendingCaret = pendingHydrationCaretRef.current;
     pendingHydrationCaretRef.current = null;
     const current = inputRef.current;
@@ -2925,7 +2964,7 @@ function SessionDetailLoaded({
       const restored = draft ?? (recoveryDraft ? { ...recoveryDraft, updatedAt: Date.now() } : null);
       composerMutationRecoveries.delete(mutationKey);
       if (!restored) {
-        if (completedQueuedEdit) draftHydratedSessionRef.current = sessionId;
+        if (completedQueuedEdit) markDraftHydrated(sessionId);
         return;
       }
       revealOrdinaryComposerRef.current("answer-owned");
@@ -2934,7 +2973,7 @@ function SessionDetailLoaded({
       commandSubmissionRetryRef.current = restored.commandSubmission ?? null;
       if (draft) consumeComposerDraftHandoff(sessionId, draft, instanceScope);
       else void saveComposerDraft(sessionId, restored.text, restored.images, instanceScope);
-      draftHydratedSessionRef.current = sessionId;
+      markDraftHydrated(sessionId);
     });
     return () => {
       cancelled = true;
@@ -3205,7 +3244,9 @@ function SessionDetailLoaded({
     const epoch = recoveryEventEpoch;
     const generation = recoveryGeneration;
     const after = recoveryReadAfter(sessionId, epoch, generation);
-    const isCurrent = () => !cancelled && (gapFence === null || isEventGapRecoveryCurrent(gapFence));
+    const promptWindowLoads = promptWindowLoadsRef.current;
+    const isCurrent = () => !cancelled && promptWindowLoadsRef.current === promptWindowLoads &&
+      (gapFence === null || isEventGapRecoveryCurrent(gapFence));
     const historyOptions: SessionHistoryRecoveryOptions = {
       fetchPage: api.getSessionEventPage,
       applyPage: (id, events, pageEpoch, revision, complete) =>
@@ -3233,17 +3274,17 @@ function SessionDetailLoaded({
     // After the budget, a paused reader keeps its slice while a separately retained current tail
     // makes returning to live independent of the gap's size. Missing middle rows are reader-driven.
     const openWindow = (turnStartReadKeyRef.current === openingReadKey &&
-      eventWindow?.openingStartSeq !== undefined && !eventWindow.complete) || shouldReadOpeningWindow({
+      eventWindow?.openingStartSeq !== undefined && !eventWindow.complete && !inPromptWindow) || shouldReadOpeningWindow({
       recoveryAfter: after,
       hasSavedReadingPosition: !canReplaceWithWindow(),
     });
-    beginEventHistoryLoad(sessionId, epoch, recoveryRevision, generation);
+    const retainedFence = beginEventHistoryLoad(sessionId, epoch, recoveryRevision, generation);
     // The acknowledgement certifies that every event after `certified` reaches this socket live.
     // A contiguous cursor (a provisional opening that finished first, or rows kept from before)
     // that already reaches it has nothing left to read, so settle exactly as an empty forward page
     // would instead of issuing that read (#5222). Without a certificate the read still runs.
     const certified = streamCoverageThrough(sessionId, epoch);
-    if (!openWindow && certified !== undefined && after > 0 && after >= certified) {
+    if (!openWindow && !inPromptWindow && certified !== undefined && after > 0 && after >= certified) {
       loadEvents(sessionId, [], epoch, recoveryRevision, true, generation);
       return () => { cancelled = true; };
     }
@@ -3255,9 +3296,22 @@ function SessionDetailLoaded({
       return gapAfter === null ? true : recoverSessionHistory({ ...request, after: gapAfter }, historyOptions);
     };
     if (openWindow && turnStartOpeningAvailable) turnStartReadKeyRef.current = openingReadKey;
-    const gapFence = openWindow && turnStartOpeningAvailable ? null : beginEventGapRecovery(sessionId, epoch, recoveryRevision, generation,
-      () => hasSavedFollowTailAnchor(instanceScope, sessionId));
-    const load = openWindow
+    const gapFence = inPromptWindow
+      ? retainedFence ?? beginEventGapRecovery(sessionId, epoch, recoveryRevision, generation, () => true)
+      : openWindow && turnStartOpeningAvailable ? null : beginEventGapRecovery(sessionId, epoch, recoveryRevision, generation,
+        () => hasSavedFollowTailAnchor(instanceScope, sessionId));
+    // The rows around a message the reader jumped to (#8) stay as they are: only the latest page is
+    // read, and staged. Reading forward from them would pull in history nobody asked for, and still
+    // not reach the latest message in a long session.
+    const recoverPromptWindow = async (fence: EventGapFence) => {
+      let staged = false;
+      const result = await recoverSessionHistoryWindow(request, { ...windowOptions,
+        applyWindow: (_id, events, _epoch, _revision, complete, hasOlder, turnAligned) => {
+          staged = deferEventTail(fence, events, complete, hasOlder, turnAligned);
+        } });
+      return result.complete && staged;
+    };
+    const load = inPromptWindow && gapFence ? recoverPromptWindow(gapFence) : openWindow
       ? recoverSessionTurnStartWindow(request, { ...windowOptions,
         scope: openingReadScope.current, readKey: openingReadKey,
         fetchOpening: turnStartOpeningAvailable ? fetchOpening : undefined,
@@ -3818,6 +3872,11 @@ function SessionDetailLoaded({
           queueId: i.turnId, submissionId: i.submissionId })),
     [items, historyPreview.active],
   );
+  /** The person's newest message, which may be only images and so have no text to recall. */
+  const lastUserMessageSeq = useMemo(
+    () => historyPreview.active ? 0 : items.reduce((seq, item) => item.kind === "user_message" ? item.id : seq, 0),
+    [items, historyPreview.active],
+  );
   const queuedPromptHistoryRef = useRef<{ sessionId: string; prompts: Map<string, string> }>({
     sessionId,
     prompts: new Map(),
@@ -3883,11 +3942,15 @@ function SessionDetailLoaded({
     autoGrowComposerRef.current();
   }, []);
 
-  // Once the runner echoes the real user_message (count rises past the send baseline), drop the
-  // optimistic bubble so the just-sent message isn't rendered twice.
+  // Once the runner echoes the real user_message (one newer than the send baseline), drop the
+  // optimistic bubble so the just-sent message isn't rendered twice. Compared by event rather than
+  // by count, since the loaded window can change to one with fewer messages in the meantime. A
+  // replaced log starts again from 0.
+  const sendBaseline = sendBaselineRef.current.eventEpoch === recoveryEventEpoch ? sendBaselineRef.current.seq : 0;
+  const pendingEchoed = lastUserMessageSeq > sendBaseline;
   useEffect(() => {
-    if (pending && timelineUserPrompts.length > sendBaselineRef.current) setPending(null);
-  }, [timelineUserPrompts.length, pending]);
+    if (pending && pendingEchoed) setPending(null);
+  }, [pendingEchoed, pending]);
 
   const canCancelQueued = runnerSupportsProtocol(runner?.protocolVersion, "queuedPromptCancellation");
   const deliveredPromptCommandIds = useMemo(() => new Set(items.flatMap((item) =>
@@ -4367,6 +4430,14 @@ function SessionDetailLoaded({
     return () => window.removeEventListener("keydown", onStopTurnShortcut);
   }, [canStopTurn, cancelTurnRefusal, mode, stopTurn]);
 
+  const [pendingTurnView, setPendingTurnView] = useState<{
+    target: { turnId: string } | { seq: number };
+    historyKey: string;
+    requestedBase: number | null;
+  } | null>(null);
+  /** A message chosen on the minimap (#8) is being read; the reader is on their way to it. */
+  const [promptReadPending, setPromptReadPending] = useState(false);
+  const headingToPrompt = promptReadPending || (pendingTurnView !== null && "seq" in pendingTurnView.target);
   // Follow state belongs to the stable session surface, so compact/expanded mode changes preserve
   // the reader's position while a session change resets to live output.
   const followTail = useFollowTail({
@@ -4376,6 +4447,7 @@ function SessionDetailLoaded({
     persistenceScope: historyPreview.active ? `${instanceScope}:preview:${recoveryEventEpoch}:${historyPreview.viewRevision}` : instanceScope,
     rows: items,
     allowFollowing: !historyPreview.active,
+    resumeAtBottom: !inPromptWindow && !headingToPrompt,
     rowGeneration: session.eventEpoch ?? 0,
     openingAnchor: eventWindow?.openingStartSeq && evs?.[0]
       ? { key: `item:${evs[0].payload.kind}:${eventWindow.openingStartSeq}`, offset: 0 }
@@ -4640,36 +4712,81 @@ function SessionDetailLoaded({
     else restoreExpandedPanel();
     revealCurrentOperation(eventId);
   }, [isMobile, restoreExpandedPanel, revealCurrentOperation]);
-  // View Turn from Background Work (#2858). A turn outside the loaded window loads earlier activity a
+  // `pendingTurnView`: View Turn from Background Work (#2858). A turn outside the loaded window loads earlier activity a
   // page at a time until its prompt arrives, then lands there; it gives up when history runs out or
   // a page fails to load (whose error the transcript's head shows), or when the history is rebuilt.
-  const [pendingTurnView, setPendingTurnView] = useState<{
-    turnId: string;
-    historyKey: string;
-    requestedBase: number | null;
-  } | null>(null);
+  // A message chosen on the minimap whose window cannot be read on its own takes the same way.
+  const promptJumpRef = useRef(0);
+  /** How the reader was reading when they chose the message now being read. */
+  const jumpedFromRef = useRef<FollowTailState | null>(null);
+  const streamOwner = `${recoveryGeneration}:${recoveryRevision}`;
+  const streamOwnerRef = useRef(streamOwner);
+  streamOwnerRef.current = streamOwner;
+  /** The reader chose a message on the minimap and has not returned to the latest one since. */
+  const readingPromptRef = useRef(false);
+  useEffect(() => {
+    if (followTail.state !== "following") return;
+    // Returning to the latest message ends the way to an earlier one, however far it had come.
+    promptJumpRef.current += 1;
+    jumpedFromRef.current = null;
+    readingPromptRef.current = false;
+    setPromptReadPending(false);
+    setPendingTurnView((view) => view && "seq" in view.target ? null : view);
+  }, [followTail.state]);
+  const returnToJumpOrigin = () => {
+    if (jumpedFromRef.current === "following") followTail.follow();
+    else if (jumpedFromRef.current === "previewing") followTail.preview();
+    jumpedFromRef.current = null;
+  };
+  /** The chosen message cannot be shown, so the reader goes back to how they were reading. */
+  const failPromptJump = () => {
+    returnToJumpOrigin();
+    showToast("Couldn't load that message. Try again.", { tone: "error" });
+  };
   const viewBackgroundTurn = useCallback((turnId: string) => {
+    promptJumpRef.current += 1;
+    setPromptReadPending(false);
     const loaded = backgroundParentTurns.get(turnId);
     if (loaded) {
+      jumpedFromRef.current = null;
       setPendingTurnView(null);
       revealTranscriptItemFromPanel(loaded.eventId);
       return;
     }
     if (isMobile) rightPanelRef.current.close();
     else restoreExpandedPanel();
-    setPendingTurnView({ turnId, historyKey: timelineRenderHistoryKey, requestedBase: null });
+    setPendingTurnView({ target: { turnId }, historyKey: timelineRenderHistoryKey, requestedBase: null });
   }, [backgroundParentTurns, isMobile, restoreExpandedPanel, revealTranscriptItemFromPanel, timelineRenderHistoryKey]);
+  const userMessageLoaded = (seq: number) => items.some((item) => item.id === seq && item.kind === "user_message");
   useEffect(() => {
     if (!pendingTurnView) return;
     if (pendingTurnView.historyKey !== timelineRenderHistoryKey) {
       setPendingTurnView(null);
       return;
     }
-    const loaded = backgroundParentTurns.get(pendingTurnView.turnId);
-    if (loaded) {
-      setPendingTurnView(null);
-      revealCurrentOperation(loaded.eventId);
-      return;
+    const { target } = pendingTurnView;
+    if ("seq" in target) {
+      if (userMessageLoaded(target.seq)) {
+        setPendingTurnView(null);
+        jumpedFromRef.current = null;
+        readingPromptRef.current = true;
+        revealTranscriptEvent(target.seq, "question");
+        return;
+      }
+      // Earlier pages lead only to an earlier message.
+      if (eventWindow && target.seq >= eventWindow.baseSeq) {
+        setPendingTurnView(null);
+        failPromptJump();
+        return;
+      }
+    } else {
+      const loaded = backgroundParentTurns.get(target.turnId);
+      if (loaded) {
+        setPendingTurnView(null);
+        jumpedFromRef.current = null;
+        revealCurrentOperation(loaded.eventId);
+        return;
+      }
     }
     if (historyPreview.active) {
       if (historyPreview.isLoadingOlder()) {
@@ -4686,12 +4803,111 @@ function SessionDetailLoaded({
     if (base === undefined || eventWindow?.hasOlder !== true || base <= 1 || pendingTurnView.requestedBase === base ||
         !loadOlder()) {
       setPendingTurnView(null);
+      if ("seq" in target) failPromptJump();
+      else returnToJumpOrigin();
       return;
     }
     setPendingTurnView({ ...pendingTurnView, requestedBase: base });
-  }, [pendingTurnView, backgroundParentTurns, eventWindow?.baseSeq, eventWindow?.hasOlder, olderReadReleases,
-    timelineRenderHistoryKey, loadOlder, revealCurrentOperation,
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingTurnView, backgroundParentTurns, items, eventWindow?.baseSeq, eventWindow?.hasOlder, olderReadReleases,
+    timelineRenderHistoryKey, loadOlder, revealCurrentOperation, revealTranscriptEvent,
     historyPreview.active, historyPreview.isLoadingOlder, historyPreview.waitForOlder]);
+
+  // The transcript minimap and Your Messages (#8). The outline is read once the opening rows are
+  // settled, so it never competes with them; a preview pane and a snapshot in the runner's own
+  // coordinates have none.
+  const minimapEnabled = mode === "expanded" && !historyPreview.active && openingHistoryFillSettled;
+  const prompts = usePromptOutline({
+    sessionId, eventEpoch: recoveryEventEpoch, enabled: minimapEnabled, events: cachedEvents,
+    refreshKey: `${recoveryGeneration}:${eventWindow?.laterGap !== undefined}`,
+  });
+  const minimapRef = useRef<TranscriptMinimapHandle>(null);
+  const visibleSeqsRef = useRef<readonly [number, number] | null>(null);
+  const onVisibleSeqChange = useCallback((firstSeq: number, lastSeq: number) => {
+    visibleSeqsRef.current = [firstSeq, lastSeq];
+    minimapRef.current?.syncVisible();
+  }, []);
+  const [yourMessagesOpen, setYourMessagesOpen] = useState(false);
+  const openYourMessages = useCallback(() => setYourMessagesOpen(true), []);
+  const jumpToPromptRef = useRef<(seq: number) => void>(() => {});
+  jumpToPromptRef.current = (seq) => {
+    const attempt = ++promptJumpRef.current;
+    setPendingTurnView(null);
+    if (userMessageLoaded(seq)) {
+      jumpedFromRef.current = null;
+      readingPromptRef.current = true;
+      setPromptReadPending(false);
+      revealTranscriptEvent(seq, "question");
+      return;
+    }
+    setPromptReadPending(true);
+    jumpedFromRef.current ??= followTail.state;
+    const owner = streamOwnerRef.current;
+    const historyKey = timelineRenderHistoryKey;
+    followTail.pause();
+    // A later choice, another session, or a return to the latest message all replace this one.
+    const isCurrent = () => detailMountedRef.current && promptJumpRef.current === attempt &&
+      timelineHistoryKeyRef.current === timelineHistoryKey && !followTail.isFollowingNow();
+    let walking = false;
+    const walk = () => {
+      walking = true;
+      setPendingTurnView({ target: { seq }, historyKey, requestedBase: null });
+    };
+    void api.getSessionTurnPage(sessionId, seq, recoveryEventEpoch).then((page) => {
+      if (!isCurrent()) return;
+      if (streamOwnerRef.current !== owner) {
+        // Read before the current subscription, so events between the two could be in neither.
+        jumpToPromptRef.current(seq);
+        return;
+      }
+      promptWindowLoadsRef.current += 1;
+      if (loadPromptWindow(sessionId, page, cachedEventHistoryRef.current?.recoveryRevision ?? recoveryRevision ?? -1,
+        recoveryGeneration)) followTail.releaseAnchor();
+      else promptWindowLoadsRef.current -= 1;
+      // Revealed once its row is there. Rows with gaps cannot be a window of their own, so a refused
+      // one is reached through the earlier pages instead.
+      walk();
+    }).catch((cause: unknown) => {
+      if (!isCurrent()) return;
+      if (cause instanceof ApiError && cause.status === 404) {
+        walk();
+        return;
+      }
+      failPromptJump();
+    }).finally(() => {
+      if (promptJumpRef.current !== attempt) return;
+      if (!walking) jumpedFromRef.current = null;
+      setPromptReadPending(false);
+    });
+  };
+  const jumpToPrompt = useCallback((seq: number) => jumpToPromptRef.current(seq), []);
+  useEffect(() => () => {
+    promptJumpRef.current += 1;
+    jumpedFromRef.current = null;
+    readingPromptRef.current = false;
+    setPromptReadPending(false);
+  }, [timelineHistoryKey]);
+
+  // Below a message the reader jumped to, later activity loads as they near its end, as earlier
+  // activity does near the head. One scroll reads a few pages at most: a long run of steps folds into
+  // one row, so the end can stay in view through many of them.
+  const laterPagesLeftRef = useRef(0);
+  const laterGap = eventWindow?.laterGap;
+  const loadLaterNearEnd = () => {
+    const scroll = scrollRef.current;
+    if (!inPromptWindow || !laterGap || laterGap.loading || laterGap.error || timelineRevealRequest || pendingTurnView ||
+        laterPagesLeftRef.current <= 0 || !scroll || scroll.clientHeight <= 0 ||
+        scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight > LATER_ACTIVITY_LOOKAHEAD * scroll.clientHeight) return;
+    if (loadLater()) laterPagesLeftRef.current -= 1;
+  };
+  const loadLaterNearEndRef = useRef(loadLaterNearEnd);
+  loadLaterNearEndRef.current = loadLaterNearEnd;
+  useEffect(() => {
+    if (!inPromptWindow || laterGap?.loading) return;
+    // After the rows of the last page have been laid out.
+    const frame = window.requestAnimationFrame(() => loadLaterNearEndRef.current());
+    return () => window.cancelAnimationFrame(frame);
+  }, [inPromptWindow, laterGap?.afterSeq, laterGap?.loading, timelineRevealRequest, pendingTurnView]);
   const previewNavigationControls = useMemo<PreviewNavigationControls>(() => ({
     beginProgrammaticScroll: followTail.beginProgrammaticScroll,
     follow: followTail.follow,
@@ -5163,8 +5379,9 @@ function SessionDetailLoaded({
   ]);
   const forkAvailabilityByTurn = useMemo(() => new Map(conversationCheckpointTurns.map((turn) => [
     turn,
-    conversationForkAvailability(turn, latestKnownTurn, forkContext),
-  ])), [conversationCheckpointTurns, forkContext, latestKnownTurn]);
+    // The latest turn is not loaded around an earlier message (#8), so none here is known to be it.
+    conversationForkAvailability(turn, inPromptWindow ? undefined : latestKnownTurn, forkContext),
+  ])), [conversationCheckpointTurns, forkContext, inPromptWindow, latestKnownTurn]);
   const handoffUnavailableReason = checkpointHandoffUnavailableReason({
     runnerOnline,
     runnerProtocolVersion: runner?.protocolVersion,
@@ -5196,8 +5413,10 @@ function SessionDetailLoaded({
       ? runnerCapabilityRequirement(runner?.protocolVersion, "checkpointRewind", "checkpoint rewind")
       : undefined);
   const latestForkAvailability = useMemo(
-    () => conversationForkAvailability(latestConversationForkTurn, latestKnownTurn, forkContext),
-    [forkContext, latestConversationForkTurn, latestKnownTurn],
+    () => inPromptWindow
+      ? conversationForkAvailabilityWithoutTranscript(forkContext, "Jump to the latest message to fork this conversation.")
+      : conversationForkAvailability(latestConversationForkTurn, latestKnownTurn, forkContext),
+    [forkContext, inPromptWindow, latestConversationForkTurn, latestKnownTurn],
   );
   const previewForkControls = useMemo<PreviewForkControls>(() => ({
     sessionId,
@@ -5780,7 +5999,7 @@ function SessionDetailLoaded({
 
   // "Agent is working" state (items 1 + 2): true the instant a send is optimistically pending
   // (before status flips) and for the whole turn while the runner reports running/starting.
-  const showOptimistic = pending != null && timelineUserPrompts.length <= sendBaselineRef.current;
+  const showOptimistic = pending != null && !pendingEchoed;
   // The working line's Review and a marker's Jump to Question bring the request blocking the turn
   // into view: on the request dock (or the notice slot holding its place), else in the Agents panel,
   // which lists every pending request (a worker's beside an async question).
@@ -6377,6 +6596,108 @@ function SessionDetailLoaded({
     if (preferTranscriptAfterRequestResolution && focusTranscriptAfterRequestResolution()) return;
     focusComposerOrTitle();
   };
+  // The agent's suggested next message (#5537) is the empty composer's placeholder. It is never the
+  // draft, so typing, pasting and input methods replace it, and nothing stores or sends it.
+  const suggestionDismissed = usePromptSuggestionDismissed(session.id, session.promptSuggestion?.id, instanceScope);
+  const promptSuggestion = visiblePromptSuggestion({
+    suggestion: session.promptSuggestion,
+    dismissed: suggestionDismissed,
+    canPrompt,
+    draftLoaded: draftHydratedSession === sessionId,
+    hasText: composerHasText,
+    attachments: images.length,
+    pickerOpen: paletteOpen || workspacePickerOpen,
+    dictating: dictation.busy,
+    editingQueued: queuedEdit !== null,
+    answering: composerAnswerActive,
+    awaitingEcho: showOptimistic,
+  });
+  const latestSuggestionIdRef = useRef<string>(undefined);
+  latestSuggestionIdRef.current = session.promptSuggestion?.id;
+  /** Every submission starts with this, so the suggestion it answered or passed over cannot show again in
+   * the emptied box while the server has yet to withdraw it. */
+  const hideCurrentSuggestion = () => {
+    if (latestSuggestionIdRef.current === undefined) return;
+    hidePromptSuggestion(session.id, latestSuggestionIdRef.current, instanceScope);
+  };
+  /** Whether Escape in the composer closes something else first, from a listener further out than the
+   * composer's: a menu or popover, the Pinned Summary's drawer, or the Requests panel. */
+  const layerTakesEscape = (event: globalThis.KeyboardEvent) =>
+    shortcutLayerActive(document, false, event) || document.querySelector(".menu-backdrop") !== null ||
+    (pinnedSummary?.presentation === "drawer" && pinnedSummary.open) ||
+    (rightPanel.open && rightPanel.mode === "requests");
+  /** The suggestion becomes an ordinary draft, caret at the end. It is not sent. */
+  const acceptPromptSuggestion = () => {
+    if (!promptSuggestion) return;
+    const { text } = promptSuggestion;
+    markDraftDirty();
+    // One commit, inside the tap or key press, so a collapsed phone composer can take focus and iOS
+    // may open its keyboard.
+    flushSync(() => {
+      setHistIdx(-1);
+      setComposerExpanded(true);
+      setProgrammaticComposerText(text);
+    });
+    focusComposerAtDraftEnd();
+    inputRef.current?.setSelectionRange(text.length, text.length);
+  };
+  // Growing the box follows the draft; a suggestion changes its content without one. How it fits also
+  // depends on the composer's width, which a docked panel narrows, and on the screen's height, which
+  // an opening keyboard shortens.
+  const suggestionHasUse = promptSuggestion !== null && (composerIdleCollapsed || coarsePointer);
+  useLayoutEffect(() => {
+    const box = inputRef.current?.closest<HTMLElement>(".composer-box");
+    const text = composerIdleCollapsed ? box?.querySelector<HTMLElement>(".composer-idle-preview") : inputRef.current;
+    // The page's root is as tall as the screen.
+    const screen = document.documentElement;
+    const size = () => [text, screen].map((element) => `${element?.clientWidth}x${element?.clientHeight}`).join();
+    let fitted = "";
+    const fit = () => {
+      if (box && text) fitComposerSuggestion(box, text, suggestionHasUse, () => autoGrowComposerRef.current());
+      fitted = size();
+    };
+    fit();
+    if (promptSuggestion === null) return;
+    // `--keyboard-inset` follows a resize in the next frame, and this follows it.
+    let frame = 0;
+    const refit = () => {
+      window.cancelAnimationFrame(frame);
+      frame = window.requestAnimationFrame(fit);
+    };
+    // A size that fitting didn't leave says the composer narrowed, or that the screen changed, which WebKit
+    // can do without a resize event. The text alone can't say the latter: the script sets its height, and
+    // a taller screen may only set it in larger type.
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(() => {
+      if (size() !== fitted) refit();
+    });
+    if (text) observer?.observe(text);
+    observer?.observe(screen);
+    window.addEventListener("resize", refit);
+    window.visualViewport?.addEventListener("resize", refit);
+    return () => {
+      observer?.disconnect();
+      window.cancelAnimationFrame(frame);
+      window.removeEventListener("resize", refit);
+      window.visualViewport?.removeEventListener("resize", refit);
+    };
+  }, [promptSuggestion?.text, composerIdleCollapsed, suggestionHasUse, mode, composerHiddenOnPhone]);
+  // Read out once, without moving focus. It waits a moment, because a screen reader hears a live region
+  // change only once it knows the region, which may have just mounted.
+  const [suggestionAnnouncement, setSuggestionAnnouncement] = useState("");
+  const announcedSuggestion = mode === "expanded" && !composerHiddenOnPhone ? promptSuggestion : null;
+  const suggestionKeysOffered = !coarsePointer && !composerIdleCollapsed;
+  useEffect(() => {
+    setSuggestionAnnouncement("");
+    if (!announcedSuggestion) return;
+    const { id, text } = announcedSuggestion;
+    const timer = window.setTimeout(() => {
+      if (!claimPromptSuggestionAnnouncement(session.id, id)) return;
+      setSuggestionAnnouncement(`Suggested follow-up: ${text}${suggestionKeysOffered ? " Press Right Arrow to use it." : ""}`);
+    }, SUGGESTION_ANNOUNCEMENT_DELAY_MS);
+    return () => window.clearTimeout(timer);
+    // The sentence is settled when it is announced: a pointer or layout change does not repeat it.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [session.id, announcedSuggestion?.id]);
   // The phone capsule's preview (#2154): the draft's first line to edit, or who a new message goes
   // to. A composer that cannot send says why instead.
   const composerIdlePlaceholder = canPrompt ? `Message ${composerAgent}` : composerPlaceholder;
@@ -6539,6 +6860,7 @@ function SessionDetailLoaded({
   };
 
   const clearAppCommandText = () => {
+    hideCurrentSuggestion();
     draftDirty.current = true;
     composerDraftVersionRef.current += 1;
     draftState.current = { text: "", images };
@@ -6703,18 +7025,22 @@ function SessionDetailLoaded({
       ...submittedDraft,
       draftVersion: submissionVersion,
     });
+    hideCurrentSuggestion();
     setError(null);
     setBusy(true);
     setHistIdx(-1);
     // Optimistic echo: render the message + working indicator instantly (item 1), before the
-    // status flips and the runner echoes the real user_message. Baseline the current user-message
-    // count so that echoed event supersedes this bubble (see the clear-pending effect above).
+    // status flips and the runner echoes the real user_message. Baseline the newest event
+    // so that the echo supersedes this bubble (see the clear-pending effect above).
     // NOT when a turn is already active: the prompt QUEUES (no user_message until it starts), so
     // an optimistic bubble would show it as sent — and stick around forever if the user cancels it
     // from the queued list. The queue list under the composer is the honest echo there.
     // input_required counts as active: a turn parked on a mid-turn tool approval still holds the
     // runner's turn slot, so a send there queues exactly like running/starting.
-    sendBaselineRef.current = timelineUserPrompts.length;
+    sendBaselineRef.current = { eventEpoch: recoveryEventEpoch,
+      seq: Math.max(eventHighWater(sessionId), eventWindow?.laterGap?.tailSeq ?? 0) };
+    // It belongs after the latest message, not under the earlier one chosen on the minimap (#8).
+    if (inPromptWindow || headingToPrompt || readingPromptRef.current) followTail.follow();
     const knownPendingPromptIds = new Set(
       (session.pendingPrompts ?? []).map((prompt) => prompt.commandId),
     );
@@ -6862,6 +7188,7 @@ function SessionDetailLoaded({
       ...submittedDraft,
       draftVersion: submissionVersion,
     });
+    hideCurrentSuggestion();
     setSteeringBusy(true);
     setError(null);
     setHistIdx(-1);
@@ -7124,6 +7451,7 @@ function SessionDetailLoaded({
     if (!mutation) return;
     const generation = viewGenerationRef.current;
     let editAccepted = false;
+    hideCurrentSuggestion();
     setQueuedEditBusy(true);
     setError(null);
     try {
@@ -7370,6 +7698,15 @@ function SessionDetailLoaded({
         !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) {
       e.preventDefault();
       cancelQueuedPromptEdit();
+      return;
+    }
+    // Everything above that owns Escape or Tab has had its turn: a suggestion acts only in an empty
+    // composer with nothing else going on (#5537).
+    const suggestionAction = promptSuggestion && promptSuggestionKey(e);
+    if (suggestionAction && !(suggestionAction === "dismiss" && layerTakesEscape(e.nativeEvent))) {
+      e.preventDefault();
+      if (suggestionAction === "accept") acceptPromptSuggestion();
+      else dismissPromptSuggestion(session.id, promptSuggestion.id, instanceScope);
       return;
     }
     // ↑/↓ recall previous prompts (palette closed, no modifiers). ↑ engages only when the box is
@@ -7692,6 +8029,7 @@ function SessionDetailLoaded({
             onOpen: () => rightPanel.show("subagents"),
           } : undefined}
           childRequests={{ count: humanDescendantRequests, onOpen: openChildRequests }}
+          onOpenYourMessages={prompts.length > 1 ? openYourMessages : undefined}
           onOpenBackgroundWork={() => rightPanel.show("background")}
           onOpenAttention={() => {
             restoreExpandedPanel();
@@ -7817,6 +8155,17 @@ function SessionDetailLoaded({
             {/* The reader region: the scroller, and NOTHING below it. It clips, so in a pane
                 shorter than the scroller's padding floor nothing can paint over the status strip. */}
             <div className="detail-reader">
+            {prompts.length > 1 && !isMobile && (
+              <TranscriptMinimap
+                ref={minimapRef}
+                sessionId={sessionId}
+                eventEpoch={recoveryEventEpoch}
+                prompts={prompts}
+                visible={visibleSeqsRef}
+                scrollRef={scrollRef}
+                onJump={jumpToPrompt}
+              />
+            )}
             {/* The history notice heads the reading column in its own band above the scroller
                 (#2172): it takes its height, so it never covers a row, and it stays in view while
                 the reader is at the tail. */}
@@ -7854,6 +8203,8 @@ function SessionDetailLoaded({
               onScroll={(event) => {
                 followTail.onScroll();
                 maybeLoadEarlier(event.currentTarget);
+                laterPagesLeftRef.current = LATER_ACTIVITY_PAGES_PER_SCROLL;
+                loadLaterNearEnd();
               }}
               onWheel={(event) => {
                 if (!isReaderInput(event)) return;
@@ -7988,6 +8339,7 @@ function SessionDetailLoaded({
                         initialDisclosure={!historyPreview.active && handoffDisclosure.current?.key === timelineHistoryKey
                           ? handoffDisclosure.current.values : undefined}
                         onVisibleAnchorChange={followTail.onVisibleAnchorChange}
+                        onVisibleSeqChange={minimapEnabled ? onVisibleSeqChange : undefined}
                         onAnchorLost={followTail.onAnchorLost}
                         // Keep checkpoint actions discoverable when the runner or worktree cannot
                         // currently satisfy them; activation still uses the existing API contract.
@@ -8044,7 +8396,7 @@ function SessionDetailLoaded({
                 </div>
               )}
               {sentMessageReceipts}
-              {transcriptRowsShown && activeTurnVisible && (
+              {transcriptRowsShown && activeTurnVisible && !inPromptWindow && (
                 <WorkingIndicator
                   connected={runnerOnline}
                   label={workingLabel}
@@ -8121,6 +8473,10 @@ function SessionDetailLoaded({
                   : <p>Starting sign-in…</p>}
               </Modal>
             )}
+            {yourMessagesOpen && (
+              <YourMessagesDialog prompts={prompts} visible={visibleSeqsRef} onJump={jumpToPrompt}
+                onClose={() => setYourMessagesOpen(false)} />
+            )}
             {switchAccountOpen && (
               <SwitchAccountDialog
                 session={session}
@@ -8144,7 +8500,7 @@ function SessionDetailLoaded({
             </span>
             <div
               ref={composerBoxRef}
-              className={`composer-box${dragActive ? imagesRefused ? " is-drop is-refused" : " is-drop" : ""}${composerAnswerActive ? " answer-mode" : ""}${composerIdleCollapsed ? " idle-collapsed" : ""}${canPrompt ? "" : " is-disabled"}`}
+              className={`composer-box${dragActive ? imagesRefused ? " is-drop is-refused" : " is-drop" : ""}${composerAnswerActive ? " answer-mode" : ""}${composerIdleCollapsed ? " idle-collapsed" : ""}${promptSuggestion ? " is-suggesting" : ""}${canPrompt ? "" : " is-disabled"}`}
               onBlur={(event) => {
                 const blurredTarget = event.target as HTMLElement;
                 if (blurredTarget === inputRef.current || blurredTarget.classList.contains("composer-idle-preview")) {
@@ -8328,12 +8684,23 @@ function SessionDetailLoaded({
                 }}
                 onImageBroken={reportBrokenImage}
               />
-              {composerReplyKeycap && (
+              <span className="sr-only" role="status" aria-live="polite" aria-atomic="true" data-suggestion-announcement>
+                {suggestionAnnouncement}
+              </span>
+              {promptSuggestion && !composerIdleCollapsed && coarsePointer && (
+                /* Beside the text. The bar has Use for the capsule and for text at full width; the
+                   stylesheet shows one of the two. */
+                <div className="composer-suggestion-action">
+                  <UseSuggestionButton onClick={acceptPromptSuggestion} />
+                </div>
+              )}
+              {(promptSuggestion ? !composerIdleCollapsed && !coarsePointer : composerReplyKeycap) && (
                 /* The Reply shortcut's hint (§11.5): a keycap at the end of the idle composer's
                    placeholder row. It takes no height, so it can come and go without moving the
-                   textarea; the global coarse-pointer rule hides the keycap itself. */
+                   textarea; the global coarse-pointer rule hides the keycap itself. A suggestion
+                   takes the row for the key that accepts it (#5537). */
                 <div className="composer-reply-hint" aria-hidden="true">
-                  <kbd>{shortcutDisplay("session-reading-reply")}</kbd>
+                  <kbd>{promptSuggestion ? "→" : shortcutDisplay("session-reading-reply")}</kbd>
                 </div>
               )}
               <ComposerTextarea
@@ -8403,7 +8770,9 @@ function SessionDetailLoaded({
                 }}
                 onKeyDown={onKeyDown}
                 onPaste={onPaste}
-                placeholder={composerPlaceholder}
+                placeholder={promptSuggestion?.text ?? composerPlaceholder}
+                // The placeholder is also the box's name, which a suggestion must not become.
+                aria-label={promptSuggestion ? composerPlaceholder : undefined}
                 rows={1}
                 disabled={!canPrompt}
                 tabIndex={composerIdleCollapsed ? -1 : undefined}
@@ -8458,8 +8827,10 @@ function SessionDetailLoaded({
                   <ComposerIdlePreview
                     store={composerText}
                     placeholder={composerIdlePlaceholder}
+                    suggestion={promptSuggestion?.text}
                     onClick={expandIdleComposer}
                   />
+                  {suggestionHasUse && <UseSuggestionButton onClick={acceptPromptSuggestion} />}
                   <ApprovalsControl session={session} apply={applyConfig} disabledReason={composerControlsDisabledReason} />
                   <ModelEffortControl
                     session={session}

@@ -17,7 +17,7 @@ type SubscriptionView =
   // and leaving it out made the whole View union unassignable here.
   | { name: "settings"; section?: string }
   | { name: "assistants"; threadId?: string }
-  | { name: "board" | "runners" | "runs" | "not-found" | "automations" | "automation" | "usage" | "projects" | "archived" | "skills"; id?: string };
+  | { name: "board" | "updates" | "runners" | "runs" | "not-found" | "automations" | "automation" | "usage" | "projects" | "archived" | "skills"; id?: string };
 
 export interface UiSubscriptionSource {
   view: SubscriptionView;

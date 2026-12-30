@@ -16,6 +16,7 @@ import { preserveSkillRemoval } from "./skill-removal-history.js";
 import { installSkillManagementRevisions } from "./skill-management-revisions.js";
 import { installAssistantAutomationAuthority, bindAssistantAutomation, type AssistantAutomationOperation } from "./assistant-automation-authority.js";
 import { safeProviderReadiness } from "@wollipog/protocol";
+import { LEGACY_OWNER_CONFIRMATION_OPENINGS, type SessionPromptOutlineEntry } from "@wollipog/protocol";
 import {
   ARCHIVE_SESSION_TYPE_LABELS, ARCHIVE_SESSION_TYPE_PRIORITY, ORCHESTRATOR_PRESET_PERMISSION_MODE,
   type ArchiveSessionFacets, type ArchiveSessionType,
@@ -859,6 +860,11 @@ CREATE TABLE IF NOT EXISTS runners (
   last_seen    INTEGER,
   created_at   INTEGER NOT NULL,
   updated_at   INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS automatic_updates (
+  runner_id TEXT PRIMARY KEY REFERENCES runners(runner_id) ON DELETE CASCADE,
+  state TEXT NOT NULL
 );
 
 -- User-owned Machine metadata must survive runner re-registration and also exist before an SSH
@@ -2192,6 +2198,8 @@ CREATE INDEX IF NOT EXISTS idx_automation_commands_retry
   WHERE state IN ('pending','sent','accepted','started');
 CREATE INDEX IF NOT EXISTS idx_automation_commands_execution
   ON automation_commands(execution_id, ordinal, command_id);
+CREATE INDEX IF NOT EXISTS idx_automation_commands_session
+  ON automation_commands(session_id, kind);
 
 CREATE TABLE IF NOT EXISTS automation_command_attempts (
   request_id     TEXT PRIMARY KEY,
@@ -3272,6 +3280,22 @@ CREATE TABLE IF NOT EXISTS agent_question_settings (
   user_id TEXT PRIMARY KEY,
   preference TEXT NOT NULL CHECK (preference IN ('structured','text','none')),
   FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
+);
+
+-- Prompt Suggestions (#5536). No row means the default, on.
+CREATE TABLE IF NOT EXISTS prompt_suggestion_settings (
+  user_id TEXT PRIMARY KEY,
+  enabled INTEGER NOT NULL CHECK (enabled IN (0,1)),
+  FOREIGN KEY (user_id) REFERENCES identity_users(user_id) ON DELETE CASCADE
+);
+
+-- When a signed-in person first wrote in a session (#5536): what makes a session an automation
+-- created eligible for prompt suggestions. Recorded before their message is delivered, and undone only
+-- when sending it was refused there and then: a later outcome does not change that they wrote.
+CREATE TABLE IF NOT EXISTS session_person_messages (
+  session_id TEXT PRIMARY KEY,
+  first_at INTEGER NOT NULL,
+  FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 );
 
 -- Human launch identity survives Session deletion: deletion cannot authorize replay or refund.
@@ -5672,6 +5696,15 @@ const CAMPAIGN_ATTEMPT_SUPERSEDES_REPORT_SQL = `(assignment.ended_at IS NULL OR 
 
 /** Rows one prune batch tests against HISTORY_PRUNE_KEEP_SQL at most: about 1 ms of JSON reads. */
 const HISTORY_PRUNE_SCAN_ROWS = 1024;
+
+const PROMPT_REPLY_PREVIEW_LENGTH = 600;
+/** At most `length` UTF-16 units, never half a surrogate pair; `mark` replaces the end it cut. */
+function clipText(text: string, length: number, mark = ""): string {
+  if (text.length <= length) return text;
+  let end = length - mark.length;
+  if (/[\uD800-\uDBFF]/.test(text[end - 1]!)) end -= 1;
+  return text.slice(0, end) + mark;
+}
 
 /** Rows a prune keeps (#2777), never NULL: a row it cannot classify is pruned, not silently kept by a
  * NULL comparison under NOT. Prompts, turn completions and final-flagged reports are exactly the
@@ -11657,6 +11690,43 @@ export class ControlPlaneDb {
       .run(now, now, runnerId);
   }
 
+  automaticUpdateMachines(): string[] {
+    return this.stmt("SELECT runner_id FROM automatic_updates").all().map(row => String(row.runner_id));
+  }
+
+  /** Server receipt time, reset by registration until this connection completes discovery. */
+  runnerAgentsRefreshedAt(runnerId: string): number | null {
+    const row = this.stmt("SELECT agents_refreshed_at FROM runners WHERE runner_id=?").get(runnerId);
+    return row?.agents_refreshed_at == null ? null : Number(row.agents_refreshed_at);
+  }
+
+  automaticUpdateState(runnerId: string): string | null {
+    const row = this.stmt("SELECT state FROM automatic_updates WHERE runner_id=?").get(runnerId);
+    return row ? String(row.state) : null;
+  }
+
+  saveAutomaticUpdateState(runnerId: string, state: string): void {
+    this.stmt(`INSERT INTO automatic_updates(runner_id,state) VALUES(?,?)
+      ON CONFLICT(runner_id) DO UPDATE SET state=excluded.state`).run(runnerId, state);
+  }
+
+  /** Includes archived/hidden work. Avoid projecting all sessions on a background timer.
+   * A parked session can resume later; its provider, if still alive, blocks on the runner. */
+  hasAutomaticUpdateWork(id: string): boolean {
+    return !!this.stmt(`SELECT 1 WHERE
+      EXISTS (SELECT 1 FROM sessions WHERE runner_id=? AND
+        (status NOT IN ('idle','completed','failed','stopped') OR pending_approval IS NOT NULL OR
+         queue_hold IS NOT NULL OR background_work_state='provider_running' OR worktree_switch IS NOT NULL))
+      OR EXISTS (SELECT 1 FROM workflow_decisions d JOIN sessions s ON s.id=d.session_id
+        WHERE s.runner_id=? AND d.status='pending')
+      OR EXISTS (SELECT 1 FROM session_shells WHERE runner_id=? AND status!='exited')
+      OR EXISTS (SELECT 1 FROM managed_background_jobs WHERE runner_id=? AND source_present=1 AND terminal_observed_at IS NULL)
+      OR EXISTS (SELECT 1 FROM session_prompt_commands WHERE runner_id=? AND state IN ('pending','sent','accepted','queued','started'))
+      OR EXISTS (SELECT 1 FROM session_command_invocations WHERE runner_id=? AND state IN ('pending','sent','accepted','queued','started'))
+      OR EXISTS (SELECT 1 FROM automation_commands WHERE runner_id=? AND state IN ('staged','pending','sent','accepted','started'))`)
+      .get(id, id, id, id, id, id, id);
+  }
+
   getRunner(runnerId: string, options?: { assumeOnline?: boolean }): RunnerView | null {
     const row = this.stmt(
         "SELECT runner_id, hostname, os, version, status, connected_at, last_seen, protocol_version, agents_refreshed_at, editors, runtime, container_targets, capacity_status, provider_accounts, provider_logins, antigravity_setup FROM runners WHERE runner_id=?",
@@ -13772,6 +13842,50 @@ export class ControlPlaneDb {
   sessionAgentQuestionPreference(sessionId: string): import("@wollipog/protocol").AgentQuestionPreference {
     if (this.reviewSessions.isReviewSession(sessionId) || this.campaignAncestryRoot(sessionId) !== "none") return "none";
     return this.agentQuestionPreference(this.artifactUploadPreferenceUser(sessionId));
+  }
+
+  /** Whether a user wants prompt suggestions (#5536): on until they turn them off. */
+  promptSuggestionsEnabled(userId: string | undefined): boolean {
+    if (!userId) return true;
+    const row = this.stmt("SELECT enabled FROM prompt_suggestion_settings WHERE user_id=?").get(userId) as
+      { enabled: number } | undefined;
+    return row?.enabled !== 0;
+  }
+
+  setPromptSuggestionsEnabled(userId: string, enabled: boolean): void {
+    if (typeof enabled !== "boolean") throw new Error("invalid prompt suggestion setting");
+    this.stmt(`INSERT INTO prompt_suggestion_settings (user_id, enabled) VALUES (?, ?)
+      ON CONFLICT(user_id) DO UPDATE SET enabled=excluded.enabled`).run(userId, enabled ? 1 : 0);
+  }
+
+  /** Records that a signed-in person wrote in this session; true when it is their first message. */
+  recordPersonMessage(sessionId: string, now: number): boolean {
+    return this.stmt(`INSERT OR IGNORE INTO session_person_messages (session_id, first_at)
+      SELECT id, ? FROM sessions WHERE id=?`).run(now, sessionId).changes > 0;
+  }
+
+  /** Undoes a first `recordPersonMessage` whose message was refused, so it was never written. */
+  forgetPersonMessage(sessionId: string): void {
+    this.stmt("DELETE FROM session_person_messages WHERE session_id=?").run(sessionId);
+  }
+
+  /** Whether a session's runner may offer prompt suggestions (#5536): its governing user (the one who
+   * governs its Artifact Uploads) wants them, and a person converses in it. A session under a parent,
+   * a review, a side chat and an Assistant never qualify; one an automation created qualifies from the
+   * first message a person writes in it. An Orchestrator qualifies like any other session, whatever
+   * its campaign's status. */
+  sessionPromptSuggestions(sessionId: string): boolean {
+    const eligible = this.stmt(
+      `SELECT 1 FROM sessions session
+        WHERE session.id=? AND session.parent_session_id IS NULL AND session.assistant_thread_id IS NULL
+          AND NOT EXISTS (SELECT 1 FROM session_side_chats side_chat WHERE side_chat.child_session_id=session.id)
+          AND (EXISTS (SELECT 1 FROM session_person_messages person WHERE person.session_id=session.id)
+            OR (NOT EXISTS (SELECT 1 FROM automation_session_origins origin WHERE origin.session_id=session.id)
+              AND NOT EXISTS (SELECT 1 FROM automation_commands command
+                WHERE command.session_id=session.id AND command.kind='start_session')))`,
+    ).get(sessionId) !== undefined;
+    return eligible && !this.reviewSessions.isReviewSession(sessionId) &&
+      this.promptSuggestionsEnabled(this.artifactUploadPreferenceUser(sessionId));
   }
 
   getOrchestratorDefaults(userId: string): OrchestratorDefaultsRecord | null {
@@ -16767,8 +16881,32 @@ export class ControlPlaneDb {
     ).get(boxId));
   }
 
+  holdDesktopRunner(boxId: string, digest: string): void {
+    this.stmt("INSERT OR REPLACE INTO control_plane_metadata(key,value) VALUES (?,?)")
+      .run("desktop_runner_hold:" + boxId, digest);
+  }
+
+  desktopRunnerHold(boxId: string): string | undefined {
+    const row = this.stmt("SELECT value FROM control_plane_metadata WHERE key=?")
+      .get("desktop_runner_hold:" + boxId) as { value: string } | undefined;
+    return row?.value;
+  }
+
+  clearDesktopRunnerHold(boxId: string): void {
+    this.stmt("DELETE FROM control_plane_metadata WHERE key=?").run("desktop_runner_hold:" + boxId);
+  }
+
   setBoxDeployedVersion(boxId: string, version: string, now: number): void {
     this.stmt("UPDATE boxes SET deployed_version=?, updated_at=? WHERE box_id=?").run(version, now, boxId);
+  }
+
+  /** Rehydrate may run between SSH promotion and registration. It must see
+   * either the old deployment and hold or the newly attested pair. */
+  setReviewedBoxDeployment(boxId: string, digest: string, now: number): void {
+    this.atomic(() => {
+      this.setBoxDeployedVersion(boxId, digest.slice(0, 16), now);
+      this.holdDesktopRunner(boxId, digest);
+    });
   }
 
   setBoxTriple(boxId: string, triple: string, now: number): void {
@@ -16792,6 +16930,7 @@ export class ControlPlaneDb {
     ).map((s) => s.id);
     this.db.exec("BEGIN");
     try {
+      this.clearDesktopRunnerHold(boxId);
       this.detachRunnerProjectLocations(row.runner_id, Date.now());
       if (this.legacySearchRowsPending()) {
         // Until mapping finishes, preserve one bulk scan rather than scanning once per session.
@@ -33769,6 +33908,94 @@ export class ControlPlaneDb {
     return { prompts, nextBefore: prompts[0]?.seq, hasMore: rows.length > limit };
   }
 
+  /** Every message the person typed, newest `limit`, oldest first (#8). Automatic prompts are told
+   * apart as the transcript does it: by their recorded origin, or by how a legacy notice begins. */
+  listPromptOutline(sessionId: string, limit: number): { prompts: SessionPromptOutlineEntry[]; truncated: boolean } {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 2_000) throw new RangeError("invalid prompt outline limit");
+    const rows = this.stmt(
+      `SELECT seq, substr(json_extract(payload,'$.text'), 1, 640) AS text
+         FROM session_events INDEXED BY idx_session_events_user_message
+        WHERE session_id=? AND kind='user_message'
+          AND COALESCE(json_extract(payload,'$.campaignContinuation'), 0)!=1
+          AND COALESCE(json_type(payload,'$.promptOrigin'), '')!='object'
+          AND NOT (json_type(payload,'$.promptOrigin') IS NULL
+            AND (${LEGACY_OWNER_CONFIRMATION_OPENINGS.map(({ length }) =>
+              `substr(json_extract(payload,'$.text'), 1, ${length})=?`).join(" OR ")}))
+        ORDER BY seq DESC LIMIT ?`,
+    ).all(sessionId, ...LEGACY_OWNER_CONFIRMATION_OPENINGS, limit + 1) as
+      unknown as Array<{ seq: number; text: string | null }>;
+    return {
+      prompts: rows.slice(0, limit).reverse().map(({ seq, text }) => ({
+        seq, text: clipText((text ?? "").replace(/\s+/g, " ").trim(), 160, "…"),
+      })),
+      truncated: rows.length > limit,
+    };
+  }
+
+  /** The start of the last top-level reply in the turn `seq` belongs to: null when the turn has none.
+   * `ended` once the turn completed, was stopped, or another one began. Undefined when `seq` is not a user message. */
+  promptReplyPreview(sessionId: string, seq: number): { reply: string | null; ended: boolean } | undefined {
+    const message = this.stmt(`SELECT json_extract(payload,'$.deliveryIntent') AS intent
+      FROM session_events INDEXED BY idx_session_events_user_message
+      WHERE session_id=? AND kind='user_message' AND seq=?`).get(sessionId, seq) as { intent: string | null } | undefined;
+    if (!message) return undefined;
+    const next = this.stmt(`SELECT seq FROM session_events INDEXED BY idx_session_events_turn_start
+      WHERE session_id=? AND kind='user_message' AND COALESCE(json_extract(payload, '$.deliveryIntent'), '')!='steer'
+        AND json_type(payload, '$.commandInvocation') IS NULL AND seq>? ORDER BY seq LIMIT 1`)
+      .get(sessionId, seq) as { seq: number } | undefined;
+    // A message sent while the agent works in a turn it began itself is recorded first and answered
+    // after that turn, whose completion comes in between and is not this message's own. The agent began
+    // it itself when its work follows the end of a turn. Work that follows a start needs no completion
+    // to be over: a turn without reply text records none.
+    const work = message.intent === "steer" ? undefined : this.stmt(`SELECT seq, kind FROM session_events
+      WHERE session_id=? AND seq<? AND (kind IN ('user_message','agent_response_completed','turn_interrupted','error')
+        OR (kind IN ('agent_message','agent_thought','tool_call') AND json_type(payload,'$.parentToolUseId') IS NULL))
+      ORDER BY seq DESC LIMIT 1`).get(sessionId, seq) as { seq: number; kind: string } | undefined;
+    const turn = !work || !["agent_message", "agent_thought", "tool_call"].includes(work.kind) ? undefined
+      : this.stmt(`SELECT kind FROM session_events WHERE session_id=? AND seq<?
+        AND (kind IN ('user_message','agent_response_completed','turn_interrupted')
+          OR (kind='stderr' AND json_type(payload,'$.backgroundPrompt') IS NOT NULL)
+          OR (kind='question_resolved' AND json_extract(payload,'$.startsTurn')=1)) ORDER BY seq DESC LIMIT 1`)
+        .get(sessionId, work.seq) as { kind: string } | undefined;
+    const working = turn?.kind === "agent_response_completed" || turn?.kind === "turn_interrupted";
+    const otherEnd = !working ? undefined : this.stmt(`SELECT seq FROM session_events
+      WHERE session_id=? AND seq>? AND seq<? AND kind='agent_response_completed' ORDER BY seq LIMIT 1`)
+      .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER) as { seq: number } | undefined;
+    // A finished background job, an answered question or the agent itself can start another turn
+    // before the next message. Runners before protocol 87 record no completion.
+    const boundary = this.stmt(`SELECT seq FROM session_events WHERE session_id=? AND seq>? AND seq<?
+      AND ((kind='agent_response_completed' AND seq>?) OR kind='turn_interrupted'
+        OR (kind='stderr' AND json_type(payload,'$.backgroundPrompt') IS NOT NULL)
+        OR (kind='question_resolved' AND json_extract(payload,'$.startsTurn')=1)) ORDER BY seq LIMIT 1`)
+      .get(sessionId, seq, next?.seq ?? Number.MAX_SAFE_INTEGER, otherEnd?.seq ?? 0) as { seq: number } | undefined ?? next;
+    const end = boundary?.seq ?? Number.MAX_SAFE_INTEGER;
+    const ended = boundary !== undefined;
+    type Part = { seq: number; text: string; final: number | null; messageId: string | null };
+    const columns = `seq, json_extract(payload,'$.text') AS text, json_extract(payload,'$.final') AS final,
+      json_extract(payload,'$.messageId') AS messageId`;
+    const last = this.stmt(`SELECT ${columns} FROM session_events
+      WHERE session_id=? AND seq>? AND seq<? AND kind='agent_message' AND json_type(payload,'$.parentToolUseId') IS NULL
+        AND trim(json_extract(payload,'$.text'), char(9,10,13,32))!='' ORDER BY seq DESC LIMIT 1`)
+      .get(sessionId, seq, end) as Part | undefined;
+    if (!last) return { reply: null, ended };
+    if (last.final) return { reply: clipText(last.text.trim(), PROMPT_REPLY_PREVIEW_LENGTH), ended };
+    // Streamed chunks: the provider's message id joins them, or else the run nothing visible interrupts.
+    const start = last.messageId !== null ? seq : (this.stmt(`SELECT seq FROM session_events
+      WHERE session_id=? AND seq>=? AND seq<? AND kind!='token_usage' AND NOT (kind='agent_message'
+        AND json_type(payload,'$.parentToolUseId') IS NULL AND json_type(payload,'$.messageId') IS NULL
+        AND COALESCE(json_extract(payload,'$.final'), 0)=0) ORDER BY seq DESC LIMIT 1`)
+      .get(sessionId, seq, last.seq) as { seq: number }).seq;
+    let text = "";
+    for (const part of this.stmt(`SELECT ${columns} FROM session_events
+      WHERE session_id=? AND seq>? AND seq<=? AND kind='agent_message' AND json_type(payload,'$.parentToolUseId') IS NULL
+        AND json_extract(payload,'$.messageId') IS ? ORDER BY seq`)
+      .iterate(sessionId, start, last.seq, last.messageId) as Iterable<Part>) {
+      text += part.text;
+      if (text.trimStart().length > PROMPT_REPLY_PREVIEW_LENGTH) break;
+    }
+    return { reply: clipText(text.trim(), PROMPT_REPLY_PREVIEW_LENGTH), ended };
+  }
+
   listEvents(sessionId: string, afterSeq = 0): SessionEvent[] {
     const rows = this.stmt(
         "SELECT id, session_id, seq, ts, payload FROM session_events WHERE session_id=? AND seq>? ORDER BY seq",
@@ -34001,6 +34228,21 @@ export class ControlPlaneDb {
     const page = this.listCachedEventPage(sessionId, Math.max(0, start - 1), limit);
     return { events: page.events, turnStartSeq: start, tailSeq, nextAfter: page.nextAfterSeq,
       hasMoreLater: page.hasMore, hasMoreOlder: start > (first?.seq ?? 0), turnAligned: anchor !== undefined };
+  }
+
+  /** The bounded reading window at one user message (#8), in the current-turn opening's shape. Null
+   * when `seq` is not a user message of this session. */
+  listCachedTurnWindow(sessionId: string, seq: number, limit: number):
+    ReturnType<ControlPlaneDb["listCachedCurrentTurnOpening"]> | null {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 200) {
+      throw new RangeError("limit must be a positive safe integer at most 200");
+    }
+    if (!this.stmt(`SELECT 1 FROM session_events INDEXED BY idx_session_events_user_message
+      WHERE session_id=? AND kind='user_message' AND seq=?`).get(sessionId, seq)) return null;
+    const page = this.listCachedEventPage(sessionId, seq - 1, limit);
+    const older = this.stmt("SELECT 1 FROM session_events WHERE session_id=? AND seq<? LIMIT 1").get(sessionId, seq);
+    return { events: page.events, turnStartSeq: seq, tailSeq: this.sessionEventTailSeq(sessionId),
+      nextAfter: page.nextAfterSeq, hasMoreLater: page.hasMore, hasMoreOlder: older !== undefined, turnAligned: true };
   }
 
   /** One bounded page from the CP cache. The extra row is observed only to compute hasMore. */

@@ -525,6 +525,8 @@ class FakeHub {
     return this.activeTurnIds.get(sessionId);
   }
 
+  syncSessionPromptSuggestions(): void {}
+
   setSessionQueue(sessionId: string, queue: QueuedPromptView[], held = false, activeTurnId?: string): void {
     this.queuedPrompts.set(sessionId, queue);
     this.calls.push({ method: "setSessionQueue", args: [sessionId, queue, held, activeTurnId] });
@@ -12782,6 +12784,26 @@ test("restart carries the session's current workspace strategy, not its creation
   const inPlaceSpec = hub.sentOfType("start_session").at(-1)!.spec;
   assert.equal(inPlaceSpec.useWorktree, false);
   assert.equal(inPlaceSpec.executionTarget?.id, hostTargetId("in_place"));
+});
+
+test("a runner's plain-folder fallback updates the session view and restart to in place", () => {
+  const { db, hub, svc } = makeHarness();
+  const id = seedSession(svc, hub, { useWorktree: true });
+  const initial = db.getSession(id)!.executionTarget!;
+  const target = {
+    ...initial, id: hostTargetId("in_place"), workspaceStrategy: "in_place" as const,
+    boundaries: { ...initial.boundaries, filesystem: "host" as const },
+  };
+  svc.applySessionRuntimeUpdate(RUNNER_ID, snapshot({
+    id, useWorktree: false, worktreePath: null, executionTarget: target,
+  }));
+  assert.deepEqual(db.getSession(id)!.executionTarget, target);
+  assert.equal(db.getSession(id)!.useWorktree, false);
+  hub.sentToRunner.length = 0;
+  assert.ok(svc.restart(id).ok);
+  const spec = hub.sentOfType("start_session").at(-1)!.spec;
+  assert.equal(spec.useWorktree, false);
+  assert.deepEqual(spec.executionTarget, target);
 });
 
 test("restart refuses a placement that cannot express the session's workspace strategy", () => {

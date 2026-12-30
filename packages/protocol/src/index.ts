@@ -187,6 +187,7 @@ export { PROMPT_TITLE_MAX, titleFromPrompt } from "./session-title.js";
 export { plainTextPreview } from "./plain-text-preview.js";
 export * from "./campaign-work-ledger.js";
 export * from "./historical-evidence.js";
+export * from "./prompt-suggestion.js";
 export {
   SLASH_COMMAND_NAME_CHARACTERS,
   isSlashCommandName,
@@ -344,6 +345,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   targetHarnessInstallations: 176,
   harnessUpdates: 438,
   verifiedHarnessReleases: 443,
+  automaticHarnessUpdates: 449,
   harnessInstallations: 175,
   harnessSelectionBackgroundConsumers: 177,
   automaticAccountSwitchHarnessSelection: 178,
@@ -654,6 +656,10 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * ways: the control plane sends it only to such a runner, and the runner adds the block only
    * when such a control plane sent it, so either older peer keeps today's prompts. */
   agentQuestionGuidance: 428,
+  /** v447 carries Suggested Follow-Ups (#5536). Checked both ways: the control plane says which
+   * sessions may have one only to such a runner, and the runner offers one only to such a control
+   * plane, so either older peer behaves as before. */
+  promptSuggestions: 447,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -1810,6 +1816,8 @@ export interface AgentCapabilities {
    * returned by a tool; see `imageToolResults`. */
   supportsImages: boolean;
   supportsApprovals: boolean;
+  /** Runner-attested (#5536): this installation can predict the person's next message. */
+  supportsPromptSuggestions?: boolean;
   /**
    * Runner-attested (protocol v179): this installation's MCP client hands `image` content from a
    * tool result to the model as image input, for every catalog model that does not advertise its
@@ -2034,6 +2042,8 @@ export interface ClaudeCodeCapabilities {
   /** The naming flags plus `--json-schema`: tool-less Decision calls with an enforced schema (#4101). */
   decisionCalls?: boolean;
   mutableSystemPromptFlag?: "--system-prompt-recording" | "--system-prompt-snapshot";
+  /** The installed CLI lists `--prompt-suggestions` (#5538). */
+  promptSuggestions?: boolean;
   auth: ClaudeCodeAuth;
   failure?: ClaudeCodeFailure;
 }
@@ -3168,7 +3178,39 @@ export interface HarnessUpdateResultMessage {
   outcome: "verified" | "busy" | "stale" | "failed" | "unverified";
 }
 
+export interface AutomaticUpdateTarget {
+  id: string;
+  name: string;
+  source: string;
+  policy: "notify" | "download" | "idle";
+  supported: "download" | "idle" | null;
+  hours: number;
+}
+
+export interface AutomaticUpdateActivity {
+  name: string;
+  from: string;
+  to: string;
+  at: number;
+  outcome: "Deferred" | "Failed" | "Unverified" | "Installed" | "Downloaded" | "Current" | "Preparing";
+  detail: string;
+}
+
+export interface MachineUpdates {
+  runnerId: string;
+  name: string;
+  revision: string;
+  excluded: boolean;
+  targets: AutomaticUpdateTarget[];
+  activity: AutomaticUpdateActivity[];
+}
+
+export type AutomaticUpdateChange = Pick<MachineUpdates, "runnerId" | "revision"> &
+  ({ excluded: boolean } | Pick<AutomaticUpdateTarget, "id" | "policy" | "hours">);
+
 export interface HarnessUpdateAssessment {
+  /** Only the private, pre-staged release manager can advertise this capability. */
+  operatorApproved?: true;
   status: "update_available" | "up_to_date" | "check_failed" | "version_unknown" | "preview_channel" | "managed_externally";
   installedVersion?: string;
   latestKnownCompatibleVersion?: string;
@@ -9120,6 +9162,9 @@ export interface SessionView {
   costUnpricedAcknowledged?: boolean;
   /** Prompts queued behind the running turn (ephemeral; absent/empty ⇒ nothing queued). */
   queued?: QueuedPromptView[];
+  /** The suggested follow-up to the last turn (#5536). Ephemeral: only dashboards of people who can
+   * send messages here receive it. It is never stored, exported, shared or sent to an agent. */
+  promptSuggestion?: import("./prompt-suggestion.js").PromptSuggestion;
   /** Durable user prompts rendered in the transcript while delivery remains incomplete/terminal. */
   pendingPrompts?: PendingPromptView[];
   /** The runner is temporarily holding the preserved FIFO behind a runtime or control boundary. */
@@ -10556,6 +10601,14 @@ export interface SessionQueueMessage {
   activeTurnId?: string;
 }
 
+/** v447 (#5536): a session's current suggested follow-up, or null once it no longer applies. It is
+ * ephemeral like the queue: replaced as a whole, sent again after a reconnect, never persisted. */
+export interface SessionPromptSuggestionMessage {
+  type: "session_prompt_suggestion";
+  sessionId: string;
+  suggestion: import("./prompt-suggestion.js").PromptSuggestion | null;
+}
+
 export type InterruptTurnResultReason =
   | "applied"
   | "session_not_found"
@@ -10910,6 +10963,7 @@ export type RunnerToControlPlane =
   | ShellInventoryCompleteMessage
   | ProcessStatusMessage
   | HarnessUpdateResultMessage
+  | { type: "idle_harness_update_ready"; requestId: string }
   | AgentsUpdatedMessage
   | ProviderLoginsUpdatedMessage
   | ProviderLoginResultMessage
@@ -10927,6 +10981,7 @@ export type RunnerToControlPlane =
   | SubscriptionUsageInventoryMessage
   | SubscriptionUsageRefreshResultMessage
   | SessionQueueMessage
+  | SessionPromptSuggestionMessage
   | InterruptTurnResultMessage
   | StopBackgroundJobResultMessage
   | ReleaseQueueHoldResultMessage
@@ -11032,6 +11087,8 @@ export interface SessionLaunchSpec {
   antigravityFullControlChild?: true;
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
+  /** v447 (#5536): whether this session may have suggested follow-ups. */
+  promptSuggestions?: boolean;
   projectMemory?: SessionProjectMemory;
   /** Protocol v334 (#4353): why the control plane chose `providerAccountId`. Never names an account. */
   providerAccountSelection?: import("./provider-account-selection.js").ProviderAccountSelectionRecord;
@@ -11084,6 +11141,11 @@ export interface StartSessionMessage {
 }
 
 export const OWNER_CONFIRMATION_NOTICE_PREFIX = "[Wollipog Owner Confirmation]";
+/** How a notice recorded without a prompt origin begins. Text that has only the prefix
+ * is a person's own. */
+export const LEGACY_OWNER_CONFIRMATION_OPENINGS: readonly string[] = [
+  'Your owner approved "', 'Your owner denied "', 'Your request for "',
+].map((opening) => `${OWNER_CONFIRMATION_NOTICE_PREFIX} ${opening}`);
 
 /** Display metadata for a prompt authored by Wollipog, never input to the provider. */
 export type WollipogPromptOrigin =
@@ -11106,6 +11168,8 @@ export interface PromptSessionMessage {
   issueClosureResume?: true;
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
+  /** v447 (#5536): whether this session may have suggested follow-ups. */
+  promptSuggestions?: boolean;
   projectMemory?: SessionProjectMemory;
   type: "prompt_session";
   sessionId: string;
@@ -11244,6 +11308,8 @@ export interface DurableSessionCommandMessage {
   /** Current policy outside the immutable command digest; refreshed on transport retry. */
   artifactUploads?: ArtifactUploadPreference;
   agentQuestions?: AgentQuestionPreference;
+  /** v447 (#5536): whether this session may have suggested follow-ups. */
+  promptSuggestions?: boolean;
   projectMemory?: SessionProjectMemory;
   type: "durable_session_command";
   requestId: string;
@@ -13170,6 +13236,7 @@ export type ControlPlaneToRunner =
   | AgentControlCredentialRegisteredMessage
   | { type: "set_session_artifact_uploads"; sessionId: string; preference: ArtifactUploadPreference }
   | { type: "set_session_agent_questions"; sessionId: string; preference: AgentQuestionPreference }
+  | { type: "set_session_prompt_suggestions"; sessionId: string; enabled: boolean }
   | { type: "set_session_project_memory"; sessionId: string; projectMemory: SessionProjectMemory }
   | StartSessionMessage
   | PromptSessionMessage
@@ -13194,6 +13261,8 @@ export type ControlPlaneToRunner =
   | SessionWorktreeRequestMessage
   | WorkspaceWorktreeSetupRequestMessage
   | UpdateHarnessMessage
+  | (Omit<UpdateHarnessMessage, "type"> & { type: "prepare_idle_harness_update" })
+  | { type: "authorize_idle_harness_update"; requestId: string; allowed: boolean }
   | RediscoverMessage
   | ConfigureRunnerCapacityMessage
   | ConfigureAutomaticAccountSwitchMessage
@@ -13905,13 +13974,41 @@ export interface SessionPromptHistoryPage {
   cacheComplete: boolean;
 }
 
+/** One message the person typed, as the transcript minimap lists it (#8). */
+export interface SessionPromptOutlineEntry {
+  seq: number;
+  /** One line, clipped. Empty for a message that carried only attachments. */
+  text: string;
+}
+
+export interface SessionPromptOutline {
+  /** Oldest first. Prompts Wollipog sent on its own are left out. */
+  prompts: SessionPromptOutlineEntry[];
+  /** Older prompts exist beyond the outline's bound. */
+  truncated: boolean;
+  eventEpoch: number;
+  cacheComplete: boolean;
+}
+
+export interface SessionPromptReply {
+  seq: number;
+  eventEpoch: number;
+  /** The start of the turn's last top-level reply, as Markdown; null when it has none. */
+  reply: string | null;
+  /** The turn is over and all of it is stored, so the reply will not change. */
+  final: boolean;
+  /** The turn is the one the session is working on, so any reply so far is not its answer. */
+  running: boolean;
+}
+
 export interface SessionEventsResponse {
   events: SessionEvent[];
   /** Opt-in current-turn opening: the visible prefix starts here, never at the tail. Zero means
    * the cache is empty. An absent semantic anchor is reported by turnAligned=false. */
   turnStartSeq?: number;
-  /** Point-in-time cached tail. A prefix is incomplete while hasMoreLater is true, even when
-   * cacheComplete proves that the server has finished hydrating its cache. */
+  /** Point-in-time cached tail of an opening or forward read. A prefix is incomplete while
+   * hasMoreLater is true, even when cacheComplete proves that the server has finished hydrating its
+   * cache. Absent on forward reads of older control planes. */
   tailSeq?: number;
   hasMoreLater?: boolean;
   /** CP-owned replacement generation for stale-page rejection. Absent on legacy control planes. */

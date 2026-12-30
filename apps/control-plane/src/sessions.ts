@@ -2,6 +2,7 @@ import { isManagedModelChoice, resolveManagedModelChoice } from "@wollipog/proto
 import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, signedLinkHasRawCharacter, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, ANTIGRAVITY_FULL_PERMISSIONS_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
 import type { WollipogPromptOrigin } from "@wollipog/protocol";
+import { normalizePromptSuggestion } from "@wollipog/protocol";
 import { normalizeWorkflowDecisionOwnerRule, sameWorkflowDecisionOwnerRule } from "@wollipog/protocol";
 import { personalRuleDelegation } from "./personal-rule-delegation.js";
 import { scheduledAssistantOwner, type AssistantAutomationAuthorization } from "./assistant-automation-authority.js";
@@ -2671,6 +2672,8 @@ export class SessionsService {
   private readonly refusedWorktreeSweep = new Map<string, { at: number; after: string }>();
   /** Full Control campaigns whose first message is being established (#2940). */
   private readonly firstMessagesInFlight = new Set<string>();
+  /** How many messages from signed-in people are being sent to a session none has written in yet (#5536). */
+  private readonly unsettledPersonMessages = new Map<string, number>();
   /** The one session whose established first message is being admitted right now. */
   private firstMessageDelivery: string | null = null;
   /** Bounded on-demand forge read, wired by the server once its observer exists. A delivered item's
@@ -4518,6 +4521,8 @@ export class SessionsService {
       /** Trusted launcher attribution (#3840) when it is not the authenticated human above, such as
        * a side chat's parent's launcher. A child or review session always inherits instead. */
       launcherUserId?: string;
+      /** This session is a side chat, whose relationship is recorded only once it exists. */
+      sideChat?: true;
       parentSessionId?: string;
       orchestratorDefaults?: OrchestratorSettingsView;
       validateOrchestratorDefaults?: (defaults: OrchestratorCampaignPolicy) => string | null;
@@ -5908,7 +5913,9 @@ export class SessionsService {
       }
       const sent = this.hub.sendToRunner(req.runnerId, {
         ...command,
-        spec,
+        // A side chat never offers prompt suggestions (#5536).
+        spec: creationContext?.sideChat && runnerSupportsProtocol(this.db.getRunner(req.runnerId)?.protocolVersion, "promptSuggestions")
+          ? { ...spec, promptSuggestions: false } : spec,
       });
       if (humanLaunch && sent) this.db.settleHumanCampaignDispatch(session.id, true);
       if (!sent) {
@@ -6091,6 +6098,66 @@ export class SessionsService {
     this.hub.sessionChangedById(sessionId);
   }
 
+  /** Records a signed-in person's message before it is delivered (#5536): the first one makes a
+   * session an automation created eligible for prompt suggestions, and the turn it reaches must
+   * already run with them on; the hub sends that value with, or right ahead of, every message.
+   *
+   * The returned function settles it with the answer the person gets. A message refused there and
+   * then is undone, unless another one that was sent meanwhile got through. Any other counts for
+   * good: the person wrote in the session, even if their message later expires or is rejected. */
+  private beginPersonMessage(sessionId: string): (sent: boolean) => void {
+    const first = this.db.recordPersonMessage(sessionId, Date.now());
+    const unsettled = this.unsettledPersonMessages.get(sessionId) ?? 0;
+    if (!first && !unsettled) return () => {};
+    this.unsettledPersonMessages.set(sessionId, unsettled + 1);
+    return (sent) => {
+      const left = this.unsettledPersonMessages.get(sessionId);
+      if (left === undefined) return; // another message already got through
+      if (!sent && left > 1) {
+        this.unsettledPersonMessages.set(sessionId, left - 1);
+        return;
+      }
+      this.unsettledPersonMessages.delete(sessionId);
+      if (sent) return;
+      this.db.forgetPersonMessage(sessionId);
+      const runnerId = this.db.sessionRouting(sessionId)?.runnerId;
+      if (runnerId) this.hub.syncSessionPromptSuggestions({ id: sessionId, runnerId });
+    };
+  }
+
+  private asPersonMessage<T>(sessionId: string, send: () => ServiceResult<T>): ServiceResult<T> {
+    const settle = this.beginPersonMessage(sessionId);
+    let sent = false;
+    try {
+      const result = send();
+      sent = result.ok;
+      return result;
+    } finally { settle(sent); }
+  }
+
+  /** A provider command a signed-in person sends. Repeating one that is already stored writes nothing
+   * new, whoever sent it first. */
+  invokeSessionCommandFromHuman(sessionId: string, request: InvokeSessionCommandRequest): ServiceResult<SessionCommandInvocationView> {
+    if (typeof request?.submissionId === "string" && this.db.getSessionCommandInvocationBySubmission(sessionId, request.submissionId)) {
+      return this.invokeSessionCommand(sessionId, request);
+    }
+    return this.asPersonMessage(sessionId, () => this.invokeSessionCommand(sessionId, request));
+  }
+
+  /** A signed-in person steers the running turn. Promoting a queued message or repeating a stored
+   * steer writes nothing new, and one answered with a rejection was never part of the conversation. */
+  async steerFromHuman(sessionId: string, request: SteerRequest): Promise<ServiceResult<SteeringAttemptView>> {
+    if (request?.promotePromptId !== undefined || (typeof request?.submissionId === "string" &&
+        this.db.findSteeringAttemptBySubmission(sessionId, request.submissionId))) return this.steer(sessionId, request);
+    const settle = this.beginPersonMessage(sessionId);
+    let sent = false;
+    try {
+      const result = await this.steer(sessionId, request);
+      sent = result.ok && result.data?.state !== "rejected";
+      return result;
+    } finally { settle(sent); }
+  }
+
   /** The authenticated Human's message. To a Full Control campaign still waiting for its first
    * message, it is the task (#2940): see `deliverFirstFullControlMessage`. */
   async promptFromHuman(
@@ -6108,7 +6175,8 @@ export class SessionsService {
       // A Custom campaign launched without a message gets its epic seed from the first one (#4104),
       // decided before this message is recorded and kept only once it is admitted.
       const seed = slashCommand ? null : this.firstMessageIssueScopeSeed(sessionId, text);
-      const admitted = await this.promptFromUser(principal.userId, sessionId, text, images, slashCommand, config, reviewedResultRevision);
+      const admitted = await this.asPersonMessage(sessionId, () =>
+        this.promptFromUser(principal.userId, sessionId, text, images, slashCommand, config, reviewedResultRevision));
       if (admitted.ok && seed && this.db.beginCampaignIssueScopeSeed(sessionId, seed, Date.now())) {
         this.hub.sessionChangedById(sessionId);
         if (seed.state === "pending") this.startCampaignIssueScopeSeed(sessionId, text.trim(), this.db.isSessionOwner(principal, sessionId) ? "owner" : "other");
@@ -6241,11 +6309,12 @@ export class SessionsService {
     let result: ServiceResult<PromptAdmissionView>;
     try {
       // Admitted to the durable queue under its delivery id, where it stays held until established.
-      result = this.promptFromUser(principal.userId, sessionId, text, images, slashCommand, config, reviewedResultRevision, {
-        durable: true,
-        stage: (runnerId, command, at) => this.promptOutbox.stage(sessionId, runnerId, command, at, deliveryId),
-        claimImmediate: () => true,
-      });
+      result = this.asPersonMessage(sessionId, () =>
+        this.promptFromUser(principal.userId, sessionId, text, images, slashCommand, config, reviewedResultRevision, {
+          durable: true,
+          stage: (runnerId, command, at) => this.promptOutbox.stage(sessionId, runnerId, command, at, deliveryId),
+          claimImmediate: () => true,
+        }));
     } finally { this.firstMessageDelivery = null; }
     if (!result.ok) {
       this.db.settleFirstMessageDelivery(sessionId, messageDigest, false, Date.now());
@@ -8978,6 +9047,17 @@ export class SessionsService {
     return true;
   }
 
+
+  /** The owning runner's suggested next message, or its withdrawal (#5536). Anything malformed reads as
+   * none, silently; the hub holds it in memory for dashboards and nothing here stores it. */
+  onPromptSuggestion(runnerId: string, sessionId: string, value: unknown): boolean {
+    if (this.db.getSession(sessionId)?.runnerId !== runnerId) return false;
+    const offered = value !== null && typeof value === "object" ? value as { id?: unknown; text?: unknown } : {};
+    const text = normalizePromptSuggestion(offered.text);
+    const id = typeof offered.id === "string" && offered.id && offered.id.length <= 256 ? offered.id : null;
+    this.hub.setPromptSuggestion(runnerId, sessionId, id && text ? { id, text } : null);
+    return true;
+  }
 
   private sendStopCommand(runnerId: string, sessionId: string): boolean {
     let intent = this.db.sessionStopIntent(sessionId);
@@ -24061,7 +24141,7 @@ export class SessionsService {
       useWorktree: true,
       config,
       ...(workspacePath ? { workspacePath } : {}),
-    }, undefined, scope, true, true, true, parentLauncher ? { launcherUserId: parentLauncher } : undefined);
+    }, undefined, scope, true, true, true, { sideChat: true, ...(parentLauncher ? { launcherUserId: parentLauncher } : {}) });
     if (!created.ok || !created.data) return failAs(created, "side chat could not be started");
 
     const now = Date.now();
@@ -24072,8 +24152,7 @@ export class SessionsService {
       this.delete(created.data.id);
       return fail("side chat relationship could not be created", 409);
     }
-    const child = this.db.getSession(created.data.id)!;
-    return ok({ parentSessionId, session: child, createdAt: now }, 201);
+    return ok({ parentSessionId, session: this.db.getSession(created.data.id)!, createdAt: now }, 201);
   }
 
   private deleteMaterializedSession(session: SessionView): void {

@@ -32,7 +32,7 @@ health checklist.
   active or queued request `false` and clears feedback timers.
 - **A desktop update held for running work is one confirmation.** Installing an update restarts
   Wollipog, which stops agent turns, so the shell holds an unconfirmed install while work is in flight
-  and answers with the working sessions' ids. The update toast and Settings › About then open the same
+  and answers with the working sessions' ids. Updates and Settings › About then open the same
   dialog through one helper (`confirmHeldUpdate`): the danger-toned title "Restart to Install
   Update", a body naming the version and how many sessions stop (or, with no count, that any turn in
   progress stops), the sessions the loaded local instance can name as detail rows with the rest

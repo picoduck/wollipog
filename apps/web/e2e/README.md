@@ -233,6 +233,12 @@ Chromium-measured geometry, so WebKit runs just the specs listed in `WEBKIT_SPEC
   millions of days falls back, and the page never pauses for a second (#5305). WebKit gives the
   renderer frame no thread of its own, so the frame's date-step budget is all that keeps that walk
   from freezing the page; ordinary charts, including one with CRLF line endings, still render.
+- `prompt-suggestion.spec.ts`: a suggested message shows whole in the empty message box on a phone and
+  a desktop, and the keys, a paste and the **Use** button do what they say (#5537). The suggestion is
+  the box's placeholder, and engines differ in how a placeholder sizes a text box.
+- `transcript-minimap-selection.spec.ts`: the text of a message's preview can be selected and copied
+  (#8), and a drag past its edge takes no transcript text. Without selection turned off elsewhere
+  during the drag, WebKit selects the transcript too, even though the preview captures the pointer.
 
 CI runs them in the **WebKit End-to-End Tests** job, beside the Chromium shards rather than inside
 one, so they add nothing to the browser job's budget. That job is part of the required check: a

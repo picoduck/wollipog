@@ -24,8 +24,12 @@ export type DesktopUpdateCheck = (
 
 export interface DesktopUpdateStatus {
   currentVersion: string;
+  /** Older shells install the newest release, ignoring a reviewed target. */
+  reviewedInstall?: boolean;
   install: DesktopUpdateInstall;
   automaticChecks: boolean;
+  automaticDownloads?: boolean;
+  lastDownload?: { version: string; failures: number; at: number } | null;
   /** Absent on older shells that do not support channel selection. */
   prereleaseUpdates?: boolean;
   /** False when the installation turned every update request off. */
@@ -85,6 +89,17 @@ export function installDesktopUpdate(confirmed: boolean, desktop: DesktopUpdateR
   return desktop.invoke<DesktopUpdateOutcome>("install_desktop_update", { confirmed });
 }
 
+export function installReviewedDesktopUpdate(
+  reviewed: { version: string; releaseUrl: string; prereleaseUpdates: boolean },
+  desktop: DesktopUpdateRuntime = runtime,
+): Promise<DesktopUpdateOutcome> {
+  return desktop.invoke<DesktopUpdateOutcome>("install_desktop_update", { confirmed: false, reviewed });
+}
+
+export function writeAutomaticDownloads(enabled: boolean, desktop: DesktopUpdateRuntime = runtime) {
+  return desktop.invoke<DesktopUpdateStatus>("set_automatic_downloads", { enabled });
+}
+
 export function writeAutomaticUpdateChecks(enabled: boolean, desktop: DesktopUpdateRuntime = runtime): Promise<boolean> {
   return desktop.invoke<boolean>("set_automatic_update_checks", { enabled });
 }
@@ -95,15 +110,6 @@ export function writePrereleaseUpdates(enabled: boolean, desktop: DesktopUpdateR
 
 export function openReleasePage(url: string, desktop: DesktopUpdateRuntime = runtime): Promise<void> {
   return desktop.invoke<void>("open_external_url", { url });
-}
-
-export function availableUpdateMessage(version: string): string {
-  return `Wollipog ${version} is available.`;
-}
-
-/** The update toast's sentence: an in-place install is ready now, a package install is only out. */
-export function updateToastMessage(version: string, install: DesktopUpdateInstall): string {
-  return install.mode === "inPlace" ? `Wollipog ${version} is ready to install.` : availableUpdateMessage(version);
 }
 
 /**
@@ -134,7 +140,7 @@ export interface HeldUpdateRequest {
 
 /**
  * Ask whether to restart over running work (#1975, docs/design-system.md §7.4). The one confirmation
- * both the update toast and Settings › About open, so the decision has one title and one set of
+ * both Updates and Settings › About open, so the decision has one title and one set of
  * buttons wherever it starts.
  *
  * The working sessions are named the way the quit confirmation names them (#1965): the shell sends

@@ -2195,11 +2195,11 @@ for (const width of [1280, 390]) {
   });
 }
 
-test("a dismissed harness release keeps its exact Update action in Agent Details", async ({ page }) => {
+test("repeated release discovery stays quiet and keeps its exact Update action in Agent Details", async ({ page }) => {
   const report = () => page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.setAgentAvailabilityScenario("managed-update"));
   await report();
   const dismiss = page.getByRole("button", { name: "Dismiss Harness Releases" });
-  await dismiss.click();
+  await expect(dismiss).toHaveCount(0);
   await report();
   await expect(dismiss).toHaveCount(0);
   await agentRow(page, "Codex App Server (v0.199.0)").click();

@@ -199,7 +199,8 @@ test("the transcript's lower edge has one floating tail control, and context and
   assert.match(detail, /usage=\{composerAnswerActive \? <>\s*<ContextWindowMeter session=\{session\} resolution=\{contextWindow\} \/>\s*<SessionUsageControl session=\{session\} models=\{agentCaps\?\.models\} \/>\s*<\/> : null\}\s*usageOwnRow=\{composerUsageNarrow\}/);
   // The Reply shortcut's hint is a keycap in the idle, unfocused composer's placeholder row.
   assert.match(detail, /const composerReplyKeycap = sessionReadingKeys && canPrompt && activePane === "reader" && !composerHasText &&\s*!composerIdleCollapsed && !composerAnswerActive;/);
-  assert.match(detail, /\{composerReplyKeycap && \([\s\S]*<div className="composer-reply-hint" aria-hidden="true">\s*<kbd>\{shortcutDisplay\("session-reading-reply"\)\}<\/kbd>\s*<\/div>\s*\)\}\s*<ComposerTextarea/,
+  // A suggested next message takes that row for the key that accepts it (#5537).
+  assert.match(detail, /\{\(promptSuggestion \? !composerIdleCollapsed && !coarsePointer : composerReplyKeycap\) && \([\s\S]*<div className="composer-reply-hint" aria-hidden="true">\s*<kbd>\{promptSuggestion \? "→" : shortcutDisplay\("session-reading-reply"\)\}<\/kbd>\s*<\/div>\s*\)\}\s*<ComposerTextarea/,
     "the keycap sits in a zero-height row directly above the textarea");
   // #781: the cost control remains distinct from the neighboring context meter.
   assert.doesNotMatch(detail, /of \$\{[a-zA-Z]+\} context|sessionPreviewUsage/,
