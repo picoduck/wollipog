@@ -18844,7 +18844,8 @@ button.review-finding-location {
   .transcript-minimap-mark[data-active] { background: Highlight; }
 }
 /* Beside the mark it describes; TranscriptMinimap keeps it whole inside the reader. Its text can be
-   selected, so it takes the pointer, and stays open while the pointer is over it. */
+   selected, so it takes the pointer, and stays open while the pointer is over it. A swipe over it is
+   relayed to the transcript (useScrollPassThrough), so the browser must not take it. */
 .transcript-minimap-card {
   position: absolute;
   z-index: var(--z-sticky);
@@ -18857,6 +18858,7 @@ button.review-finding-location {
   border-radius: var(--radius-md);
   background: var(--bg-elev);
   box-shadow: var(--elev-2);
+  touch-action: none;
 }
 /* The gap is part of the card, so the pointer can cross it. */
 .transcript-minimap-card::before {
@@ -18867,9 +18869,10 @@ button.review-finding-location {
   bottom: 0;
   width: calc(var(--space-1) + 2px);
 }
-/* During a drag that began in the card, so that it selects nothing past the card's edge. */
+/* During a drag that began in the card, so that it selects nothing past the card's edge. Firefox selects
+   nothing at all unless the card itself is selectable too, and CI does not run Firefox. */
 body.transcript-minimap-selecting * { user-select: none; }
-body.transcript-minimap-selecting .transcript-minimap-card * { user-select: text; }
+body.transcript-minimap-selecting .transcript-minimap-card, body.transcript-minimap-selecting .transcript-minimap-card * { user-select: text; }
 /* Clipped, not hidden: a selection dragged past the edge must not scroll the text along. */
 .transcript-minimap-prompt {
   overflow: clip;

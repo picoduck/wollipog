@@ -138,6 +138,7 @@ export const TranscriptMinimap = memo(function TranscriptMinimap({
     setActive(indexAt(event.clientY));
   };
   const onPointerLeave = (event: PointerEvent) => {
+    pointerRef.current.pressed = false;
     const to = event.relatedTarget;
     if (to instanceof Node && (railRef.current?.contains(to) || cardRef.current?.contains(to))) return;
     pointerInsideRef.current = false;
@@ -285,16 +286,15 @@ function PromptPreview({
   useTextSelectionHold({ cardRef, selectingRef, pointerInsideRef, onClose,
     onChange: (held) => setSelecting(held ? contentRef.current : null) });
 
-  // Beside its mark, and always whole inside the reader, which clips and which both are placed in.
+  // Beside its mark, and always whole inside the reader, which clips and which both are placed in. CSS
+  // does the limiting, so it also holds for a preview kept still while the window gets shorter.
   useLayoutEffect(() => {
     const card = cardRef.current, track = trackRef.current, reader = railRef.current?.parentElement;
     if (!card || !track || !reader || selecting) return;
     const trackRect = track.getBoundingClientRect(), readerRect = reader.getBoundingClientRect();
     const height = card.offsetHeight;
-    const centered = trackRect.top + place * trackRect.height - height / 2;
-    const lowest = Math.max(readerRect.top + CARD_MARGIN_PX, readerRect.bottom - CARD_MARGIN_PX - height);
-    const top = Math.min(lowest, Math.max(readerRect.top + CARD_MARGIN_PX, centered));
-    card.style.transform = `translateY(${Math.round(top - readerRect.top)}px)`;
+    const centered = Math.round(trackRect.top + place * trackRect.height - height / 2 - readerRect.top);
+    card.style.top = `max(${CARD_MARGIN_PX}px, min(${centered}px, 100% - ${height + CARD_MARGIN_PX}px))`;
   });
 
   return (
@@ -351,12 +351,14 @@ function useTextSelectionHold({ cardRef, selectingRef, pointerInsideRef, onChang
     };
     const onPointerDown = (event: globalThis.PointerEvent) => {
       if (card.contains(event.target as Node | null)) {
-        if (event.button !== 0) return;
+        // A finger scrolls the transcript, and selects by holding still, which arrives as a selection.
+        if (event.button !== 0 || event.pointerType === "touch") return;
         press(true);
         // The transcript under a drag past the edge must not take it for one of its own and stop following.
         card.setPointerCapture(event.pointerId);
         hold(true);
-      } else if (selectingRef.current) {
+      } else if (selectingRef.current && event.isTrusted) {
+        // Not the copy of a finger's press here that useScrollPassThrough hands the transcript.
         release();
         onClose();
       }

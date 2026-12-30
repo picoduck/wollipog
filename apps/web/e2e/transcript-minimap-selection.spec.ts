@@ -115,17 +115,40 @@ test("the preview closes when the pointer leaves it, and a wheel over it scrolls
   await expect(card(page)).toHaveCount(0);
 });
 
-test("selecting transcript text across the rail opens no preview", async ({ page }) => {
+test("selecting transcript text across the rail opens no preview, also after a mark was clicked", async ({ page }) => {
   await open(page);
-  const line = (await page.locator("[data-virtual-row]", { hasText: "Step 9 of turn 60" }).boundingBox())!;
   const mark = await markPoint(page, 30);
-  await page.mouse.move(line.x + 200, line.y + line.height / 2);
-  await page.mouse.down();
-  await page.mouse.move(mark.x, line.y, { steps: 10 });
-  await page.mouse.move(mark.x, mark.y, { steps: 10 });
-  await expect(card(page)).toHaveCount(0);
-  await page.mouse.up();
-  expect(await selected(page)).not.toBe("");
+  for (const clicked of [false, true]) {
+    if (clicked) {
+      const last = await markPoint(page, 60);
+      await page.mouse.click(last.x, last.y);
+      await page.waitForTimeout(300);
+    }
+    // One step, so the rail hears nothing between its own press and this one.
+    const line = (await page.locator("[data-virtual-row]", { hasText: "Step 4 of turn 60" }).boundingBox())!;
+    await page.mouse.move(line.x + 200, line.y + line.height / 2);
+    await page.mouse.down();
+    await page.mouse.move(mark.x, line.y, { steps: 10 });
+    await page.mouse.move(mark.x, mark.y, { steps: 10 });
+    await expect(card(page)).toHaveCount(0);
+    expect(await selected(page)).not.toBe("");
+    await page.mouse.up();
+    await page.mouse.click(line.x + 600, line.y + line.height / 2);
+  }
+});
+
+test("a selection's preview stays whole when the window gets shorter", async ({ page }) => {
+  await open(page);
+  await drag(page, await reachPreview(page, 60), 100, 0);
+  const copied = await selected(page);
+  expect(copied).not.toBe("");
+  await page.setViewportSize({ width: 1440, height: 480 });
+  await expect(page.locator(".transcript-minimap")).toBeVisible();
+  await expect.poll(async () => {
+    const [box, frame] = [(await card(page).boundingBox())!, (await page.locator(".detail-reader").boundingBox())!];
+    return box.y >= frame.y && box.y + box.height <= frame.y + frame.height;
+  }).toBe(true);
+  expect(await selected(page)).toBe(copied);
 });
 
 test("selecting past the end of a long preview neither scrolls nor moves its text", async ({ page }) => {
