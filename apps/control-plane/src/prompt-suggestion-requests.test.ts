@@ -824,7 +824,7 @@ test("a suggestion whose cost had to wait for the history counts on the day it w
   } finally { h.db.close(); }
 });
 
-test("a history replaced or cleared before it was read to its end still counts everything once", () => {
+test("a history replaced, cleared or renumbered before it was read to its end still counts everything once", () => {
   const events: SessionEventPayload[] = [
     { kind: "token_usage", model: "rated", inputTokens: 2_000, outputTokens: 0, promptSuggestions: [used({ id: "a", inputTokens: 100, outputTokens: 0, at: Date.now() })] },
     suggestion({ id: "b", inputTokens: 200, outputTokens: 0, at: Date.now() }),
@@ -833,7 +833,7 @@ test("a history replaced or cleared before it was read to its end still counts e
   const today = () => h.db.userCostTodayUsd(h.local.organizationId, h.local.userId);
   let cases = 0;
   try {
-    for (const change of ["replaced", "cleared"]) for (let kept = 0; kept < events.length; kept++) for (let first = kept; first <= events.length; first++)
+    for (const change of ["replaced", "cleared", "renumbered"]) for (let kept = 0; kept < events.length; kept++) for (let first = kept; first <= events.length; first++)
       for (let prices = 0; prices < 1 << events.length; prices++) {
         const id = `s${++cases}`, before = today();
         h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(PROTOCOL_VERSION);
@@ -848,9 +848,10 @@ test("a history replaced or cleared before it was read to its end still counts e
         apply();
         read(kept, first);
         if (change === "cleared") h.db.clearSessionEvents(id);
-        const epoch = change === "replaced" ? 21 : 20;
+        if (change === "renumbered") renumber(h.db, id);
+        const epoch = change === "replaced" ? 21 : 20, from = change === "renumbered" ? first : 0;
         apply(epoch);
-        read(0, 2, epoch); read(2, events.length, epoch);
+        read(from, 2, epoch); read(Math.max(from, 2), events.length, epoch);
         apply(epoch);
         assert.deepEqual([near9(h.db.getSession(id)!.costUsd), near9(today() - before)], [near9(total), near9(total)],
           `${change} after ${kept} kept and ${first} read, prices ${prices.toString(2)}`);
@@ -878,6 +879,14 @@ function buckets(db: ControlPlaneDb) {
 const reader = (h: Pick<ReturnType<typeof harness>, "db">, id: string, events: readonly SessionEventPayload[]) =>
   (from: number, to: number, historyEpoch = 20) => { if (to > from) assert.equal(h.db.appendHydratedPage(id, { afterSeq: from, historyEpoch, eventEpoch: h.db.getSession(id)!.eventEpoch ?? 0 },
     events.slice(from, to).map((payload, index) => ({ seq: from + index + 1, ts: MIDNIGHT, payload }))).applied, true); };
+
+/** What the first event replayed after a crash of the host does: the log stays, dashboards see new numbers. */
+function renumber(db: ControlPlaneDb, id: string): void {
+  const inner = db as unknown as { atomic(work: () => void): void; advanceEventEpochInTransaction(id: string): number };
+  const before = db.getSession(id)!.eventEpoch ?? 0;
+  inner.atomic(() => { inner.advanceEventEpochInTransaction(id); });
+  assert.equal(db.getSession(id)!.eventEpoch, before + 1);
+}
 
 /* Whenever a runner's price came and however much was read by then, a turn stays where its price was booked and a suggestion ends in its own hour. */
 test("cost booked before its suggestion was read moves to the suggestion's own hour and model, and nothing else does", () => {
@@ -1001,11 +1010,11 @@ test("a move leaves a campaign's totals as they were", () => {
   } finally { h.db.close(); }
 });
 
-test("a history replaced or cleared before it was read still tells which booked cost was a suggestion's", () => {
+test("a history replaced, cleared or renumbered before it was read still tells which booked cost was a suggestion's", () => {
   const turn = (costUsd: number, ...promptSuggestions: PromptSuggestionUsageRecord[]): SessionEventPayload =>
     ({ kind: "token_usage", model: "turns", inputTokens: 10, outputTokens: 0, costUsd, promptSuggestions });
   const events = [turn(1, used({ id: "a", at: MIDNIGHT - HOUR, costUsd: 0.5, model: "asks", inputTokens: 1, outputTokens: 0 })), turn(2)];
-  for (const change of ["replaced", "cleared"] as const) for (const read of [0, 1]) {
+  for (const change of ["replaced", "cleared", "renumbered"] as const) for (const read of [0, 1]) {
     const h = harness();
     try {
       h.create("s", { model: "turns" });
@@ -1016,9 +1025,10 @@ test("a history replaced or cleared before it was read still tells which booked 
       h.db.updateSessionFromSnapshot("s", last, MIDNIGHT);
       reader(h, "s", events)(0, read);
       if (change === "cleared") h.db.clearSessionEvents("s");
+      if (change === "renumbered") renumber(h.db, "s");
       const epoch = change === "replaced" ? 21 : 20;
       h.db.updateSessionFromSnapshot("s", { ...last, historyEpoch: epoch }, MIDNIGHT + HOUR);
-      reader(h, "s", events)(0, 2, epoch);
+      reader(h, "s", events)(change === "renumbered" ? read : 0, 2, epoch);
       assert.deepEqual([buckets(h.db).hours, h.db.getSession("s")!.costUsd], [{ "-1h asks": 500_000, "0h turns": 3_000_000 }, 3.5], `${change}, ${read} read`);
     } finally { h.db.close(); }
   }
@@ -1785,5 +1795,124 @@ test("a replaced history gives its own order: neither its numbers nor its turns 
     // The clock stepped back between the two.
     assert.deepEqual(page(2, NOW - 5_000, made("new", 600, NOW - 5_000)), [1.65, null], "a suggestion after it");
     assert.deepEqual(page(3, NOW - 4_000, turn(1)), [1.651, "cost_budget"], "the next turn");
+  } finally { h.db.close(); }
+});
+
+/** One session with a $1.00 budget whose log is read event by event; what it cost, what is held and its card after each. */
+function logReader(h: ReturnType<typeof harness>, config: SessionConfig = { model: "rated", costBudgetUsd: 1 }) {
+  h.create("s", config);
+  const snapshot = (extra: Partial<SessionSnapshot> = {}) => h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", config, ...extra }, NOW);
+  snapshot();
+  const look = () => { h.svc.onSessionStatus("s", "idle"); const { costUsd, pendingApproval } = h.db.getSession("s")!; return [near9(costUsd), near9(h.db.heldSuggestionCostUsd("s")), pendingApproval?.kind ?? null]; };
+  const read = (seq: number, ts: number, payload: SessionEventPayload, historyEpoch = 20) => {
+    assert.equal(h.db.appendHydratedPage("s", { afterSeq: seq - 1, historyEpoch, eventEpoch: h.db.getSession("s")!.eventEpoch ?? 0 }, [{ seq, ts, payload }]).applied, true);
+    return look();
+  };
+  return { snapshot, look, read };
+}
+const ratedTurn = (inputTokens: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0 });
+const ratedSuggestion = (inputTokens: number, at: number, id = "a") => suggestion({ id, model: "rated", inputTokens, outputTokens: 0, at });
+const passed = () => { const from = Date.now(); while (Date.now() - from < 3); return Date.now(); };
+
+test("an older log's later turn counts by its time, not as the replaced log's last", () => {
+  const h = harness(), minutes = (count: number) => NOW - HOUR + count * 60_000;
+  try {
+    const { read } = logReader(h);
+    read(1, minutes(0), ratedTurn(250)); read(2, minutes(10), ratedTurn(250));
+    assert.equal(h.db.reconcileRunnerHistory("s", 21, 2)!.reset, true);
+    read(1, minutes(0), ratedTurn(250), 21);
+    assert.deepEqual(read(2, minutes(5), ratedSuggestion(600, minutes(5)), 21), [1.1, 0, "cost_budget"]);
+  } finally { h.db.close(); }
+});
+
+test("a price that waits for an older log meets the replaced log's later turns, and no earlier one", () => {
+  const h = harness();
+  try {
+    const { read, look } = logReader(h);
+    h.db.raw().prepare("UPDATE runners SET protocol_version=?").run(SUPPORTED - 1);
+    h.svc.applySessionRuntimeUpdate("r", { ...SNAPSHOT, status: "idle", config: { model: "rated", costBudgetUsd: 1 }, seq: 2, tokensIn: 100, costUsd: 1.1, acknowledgedCostUsd: 1.1 });
+    assert.deepEqual(look(), [1.1, 1.1, null]);
+    const later = passed();
+    assert.equal(h.db.reconcileRunnerHistory("s", 21, 5)!.reset, true);
+    for (const seq of [1, 2, 3]) assert.deepEqual(read(seq, NOW - HOUR, ratedTurn(1), 21).slice(1), [1.1, null], `an earlier turn, number ${seq}`);
+    assert.deepEqual(read(4, later, ratedTurn(1), 21).slice(1), [0, "cost_budget"], "a later one");
+  } finally { h.db.close(); }
+});
+
+test("a replay after a crash goes on in the same log, whatever number its events get here", () => {
+  const h = harness();
+  try {
+    const { read } = logReader(h);
+    read(1, NOW, ratedTurn(500));
+    renumber(h.db, "s");
+    assert.deepEqual(read(2, NOW - HOUR, ratedSuggestion(600, NOW - HOUR)), [1.1, 0.6, null], "a suggestion after the turn, whose clock stepped back");
+    renumber(h.db, "s");
+    assert.deepEqual(read(3, NOW - 2 * HOUR, ratedTurn(1)), [1.101, 0, "cost_budget"], "the next turn");
+  } finally { h.db.close(); }
+});
+
+test("events read again from the same log follow nothing they came before", () => {
+  // Also with a clock that runs ahead, and with turns an older version counted without noting them.
+  for (const [label, ahead, noted] of [["on time", 0, true], ["from ahead", HOUR, true], ["not noted", 0, false]] as const) {
+    const h = harness();
+    try {
+      const { read, look, snapshot } = logReader(h);
+      const events = [ratedTurn(500), ratedSuggestion(600, NOW - 10 + ahead + 1), ratedTurn(1)];
+      const next = (seq: number) => { passed(); return read(seq, NOW - 10 + ahead + seq, events[seq - 1]!); };
+      next(1); next(2);
+      if (!noted) h.db.raw().exec("DELETE FROM usage_session_real");
+      assert.deepEqual(look(), [1.1, 0.6, null], label);
+      h.db.clearSessionEvents("s");
+      snapshot({ seq: 2, tokensIn: 500, costUsd: 0.5, acknowledgedCostUsd: 0.5 });
+      assert.deepEqual([next(1), next(2)], [[1.1, 0.6, null], [1.1, 0.6, null]], `${label}, both again`);
+      assert.deepEqual(next(3), [1.101, 0, "cost_budget"], `${label}, the next turn`);
+    } finally { h.db.close(); }
+  }
+});
+
+test("a turn that is wanted meets what its log told by then, read or not, and nothing after it", () => {
+  const h = harness();
+  try {
+    const { read, snapshot } = logReader(h, { model: "rated" });
+    snapshot({ seq: 2 });
+    h.db.noteTurnWanted("s", Date.now());
+    // The runner's clock is behind this one.
+    const at = NOW - HOUR;
+    assert.deepEqual([read(1, at, ratedTurn(500)), read(2, at, ratedSuggestion(600, at)), read(3, at, ratedSuggestion(10, at, "b"))].map(([, held]) => held), [0, 0, 0.01]);
+  } finally { h.db.close(); }
+});
+
+test("what a session counted before its log's epoch was known belongs to that log", () => {
+  const h = harness();
+  try {
+    h.create("s", { model: "rated", costBudgetUsd: 1 });
+    h.svc.onSessionEvent("s", ratedTurn(500), 1, NOW, "r");
+    assert.equal(h.db.getRunnerHistoryState("s")!.historyEpoch, null);
+    h.db.updateSessionFromSnapshot("s", { ...SNAPSHOT, status: "idle", seq: 1, tokensIn: 500, costUsd: 0.5, acknowledgedCostUsd: 0.5, config: { model: "rated", costBudgetUsd: 1 } }, NOW);
+    h.svc.onSessionEvent("s", ratedSuggestion(600, NOW - HOUR), 2, NOW - HOUR, "r");
+    h.svc.onSessionStatus("s", "idle");
+    assert.deepEqual([near9(h.db.getSession("s")!.costUsd), near9(h.db.heldSuggestionCostUsd("s")), h.db.getSession("s")!.pendingApproval], [1.1, 0.6, null]);
+  } finally { h.db.close(); }
+});
+
+test("a suggestion known from an older log takes its order from the replaced log once it is read there, and not before", () => {
+  const h = harness();
+  try {
+    const { read } = logReader(h);
+    read(1, NOW - 50, ratedTurn(500)); read(2, NOW - 20, ratedSuggestion(600, NOW - 20));
+    assert.equal(h.db.reconcileRunnerHistory("s", 21, 4)!.reset, true);
+    // The turn is two events here, so the second has the number the suggestion had.
+    assert.deepEqual([read(1, NOW - 50, ratedTurn(250), 21), read(2, NOW - 49, ratedTurn(250), 21), read(3, NOW - 20, ratedSuggestion(600, NOW - 20), 21)].map(([, ...rest]) => rest),
+      [[0.6, null], [0.6, null], [0.6, null]]);
+    assert.deepEqual(read(4, NOW - HOUR, ratedTurn(1), 21).slice(1), [0, "cost_budget"], "the next turn, whose clock stepped back");
+  } finally { h.db.close(); }
+});
+
+test("a clock that steps back between two turns leaves a suggestion after both", () => {
+  const h = harness();
+  try {
+    const { read } = logReader(h);
+    read(1, NOW, ratedTurn(250)); read(2, NOW - HOUR, ratedTurn(250));
+    assert.deepEqual(read(3, NOW - HOUR + 1, ratedSuggestion(600, NOW - HOUR + 1)), [1.1, 0.6, null]);
   } finally { h.db.close(); }
 });
