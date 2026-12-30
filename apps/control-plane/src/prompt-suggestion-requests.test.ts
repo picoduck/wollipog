@@ -2014,6 +2014,45 @@ for (const waiting of [false, true]) {
   });
 }
 
+test("a suggestion after a session's next turn raises no card, though a refused message met another session's in its own millisecond and the runner's clock is behind", () => {
+  const h = harness();
+  let now = NOW;
+  const clock = mock.method(Date, "now", () => now);
+  try {
+    for (const id of ["s", "t", "u"]) h.create(id, { model: "rated" });
+    h.db.setUsageDailyBudget(h.local.organizationId, 1.5, NOW);
+    h.svc.onSessionEvent("t", ratedTurn(500), 1, NOW - 2_000, "r");
+    h.svc.onSessionEvent("s", ratedSuggestion(600, NOW), 1, NOW, "r");
+    h.db.noteTurnWanted("t", NOW);
+    now += 5_000;
+    h.svc.onSessionEvent("t", ratedTurn(10), 2, NOW - 1_000, "r");
+    h.svc.onSessionEvent("t", ratedSuggestion(600, NOW - 900), 3, NOW - 900, "r");
+    const look = () => { h.svc.onSessionStatus("u", "idle"); return [near9(h.db.userCostTodayUsd(h.local.organizationId, h.local.userId)), near9(h.db.heldSuggestionCostTodayUsd(h.local.organizationId, h.local.userId, now)), h.db.getSession("u")!.pendingApproval?.kind ?? null]; };
+    assert.deepEqual(look(), [1.71, 0.6, null]);
+    h.svc.onSessionEvent("t", ratedTurn(10), 4, NOW - 800, "r");
+    assert.deepEqual(look(), [1.72, 0, "daily_budget"], "the turn after it");
+  } finally { clock.mock.restore(); h.db.close(); }
+});
+
+test("refused messages of one millisecond each come after what was told before them, and a later suggestion after them", () => {
+  const h = harness();
+  const clock = mock.method(Date, "now", () => NOW);
+  try {
+    for (const id of ["s", "t", "u"]) h.create(id, { model: "rated" });
+    const held = () => near9(h.db.heldSuggestionCostTodayUsd(h.local.organizationId, h.local.userId, NOW));
+    h.svc.onSessionEvent("s", ratedTurn(1), 1, NOW, "r");
+    h.svc.onSessionEvent("s", ratedSuggestion(600, NOW), 2, NOW, "r");
+    assert.equal(held(), 0.6);
+    h.db.noteTurnWanted("s", NOW);
+    assert.equal(held(), 0);
+    h.db.noteTurnWanted("t", NOW);
+    h.svc.onSessionEvent("t", ratedSuggestion(500, NOW - 1_000), 1, NOW - 1_000, "r");
+    assert.equal(held(), 0.5, "t's log has it after t's message, and that came after s's");
+    h.db.noteTurnWanted("u", NOW);
+    assert.equal(held(), 0);
+  } finally { clock.mock.restore(); h.db.close(); }
+});
+
 test("a suggestion that its own session's next turn carries meets every budget, though both have the same time", () => {
   const h = harness();
   const clock = mock.method(Date, "now", () => NOW);
@@ -2055,5 +2094,7 @@ test("a turn that is wanted meets another session's later suggestion, though its
     assert.equal(held(), 0.6);
     h.db.noteTurnWanted("t", Date.now());
     assert.equal(held(), 0);
+    h.svc.onSessionEvent("s", ratedSuggestion(100, NOW + 1, "b"), 2, NOW + 1, "r");
+    assert.equal(held(), 0, "spent before that turn was wanted, though told later");
   } finally { h.db.close(); }
 });

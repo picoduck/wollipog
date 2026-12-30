@@ -18175,7 +18175,7 @@ export class ControlPlaneDb {
       this.countSuggestionsInTransaction(sessionId, payload, occurredAt, occurredAt, !!unread?.cost_unnamed, source?.runnerSeq);
       if (eventId !== undefined) this.stmt("DELETE FROM usage_uncounted_suggestion_events WHERE event_id=?").run(eventId);
     }
-    if (payload.kind === "token_usage" && !promptSuggestionUsageOnly(payload)) this.noteRealUsageInTransaction(sessionId, occurredAt, source?.runnerSeq, !!source);
+    if (payload.kind === "token_usage" && !promptSuggestionUsageOnly(payload)) this.noteRealUsageInTransaction(sessionId, Math.min(occurredAt, Date.now()), source?.runnerSeq, !!source);
     if (unread) this.settleReadHistoryInTransaction(sessionId, source!.runnerSeq, occurredAt);
   }
 
@@ -18196,10 +18196,10 @@ export class ControlPlaneDb {
     }
   }
 
-  /** Real usage was spent at `spentAt` (#5539), after what the runner's log says up to `runnerSeq` and all of it
+  /** Real usage was spent `at` that time (#5539), after what the runner's log says up to `runnerSeq` and all of it
    * told so far: a log is read in order. An event that a snapshot already told of is no later usage. */
-  private noteRealUsageInTransaction(sessionId: string, spentAt: number, runnerSeq = 0, event = false): void {
-    const at = Math.min(spentAt, Date.now()), logEpoch = this.accountingEventEpoch(sessionId);
+  private noteRealUsageInTransaction(sessionId: string, at: number, runnerSeq = 0, event = false): void {
+    const logEpoch = this.accountingEventEpoch(sessionId);
     this.stmt(`INSERT INTO usage_session_real (session_id, log_epoch, runner_seq, log_at, placed_at)
       SELECT ?1, ?2, ?3, MAX(?4, COALESCE(MAX(log_at), 0)), MAX(?4, COALESCE(MAX(placed_at), 0)) FROM usage_session_suggestions WHERE session_id=?1 AND log_epoch=?2
       ON CONFLICT(session_id) DO UPDATE SET placed_at=MAX(placed_at, excluded.placed_at), log_epoch=excluded.log_epoch,
@@ -18221,12 +18221,12 @@ export class ControlPlaneDb {
   noteTurnWanted(sessionId: string, now: number): void {
     this.atomic(() => {
       const { tail_seq: tailSeq } = this.stmt("SELECT runner_history_tail_seq AS tail_seq FROM sessions WHERE id=?").get(sessionId) as { tail_seq: number };
-      this.noteRealUsageInTransaction(sessionId, now, tailSeq);
+      // It comes after everything told so far, so also after other sessions' of the same millisecond.
+      const { after } = this.stmt(`SELECT MAX(COALESCE((SELECT MAX(placed_at) FROM usage_session_suggestions), 0) + 1,
+        COALESCE((SELECT MAX(held_at) FROM usage_session_unread_bookings), 0) + 1, COALESCE((SELECT MAX(placed_at) FROM usage_session_real), 0)) AS after`).get() as { after: number };
+      this.noteRealUsageInTransaction(sessionId, Math.max(now, after), tailSeq);
       this.meetSuggestionsInTransaction(sessionId);
       this.stmt("UPDATE usage_session_unread_bookings SET held_at=0 WHERE session_id=?").run(sessionId);
-      // It comes after everything told so far, so also after another session's of the same millisecond.
-      this.stmt(`UPDATE usage_session_real AS u SET placed_at=placed_at+1 WHERE session_id=?
-        AND (EXISTS (SELECT 1 FROM usage_session_suggestions WHERE placed_at=u.placed_at) OR EXISTS (SELECT 1 FROM usage_session_unread_bookings WHERE held_at=u.placed_at))`).run(sessionId);
     });
   }
 
