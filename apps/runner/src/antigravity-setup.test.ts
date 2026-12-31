@@ -100,6 +100,7 @@ test("checks, sign-in and verification all run without ambient credentials", asy
     await setup.check();
     setup.startSignIn();
     const waiting = await until(setup, (view) => view.signIn?.status === "awaiting_code");
+    assert.ok(setup.busyWithOperation(), "SSH migration must wait while the user signs in");
     setup.submitCode(waiting.signIn!.operationId, "FIXTURE-GOOD-CODE");
     await until(setup, (view) => view.signIn?.status === "succeeded");
   } finally {

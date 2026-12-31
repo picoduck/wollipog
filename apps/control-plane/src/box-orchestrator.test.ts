@@ -1119,6 +1119,7 @@ test("background setup reserves ownership before install and only falls back on 
     });
     const harness = orchestrator as unknown as BinaryHarness & BootstrapHarness & {
       deployTokenFile(): Promise<void>;
+      joinService(cfg: NonNullable<ReturnType<typeof db.getBoxConfig>>, runtime: TestRuntime, epoch: number): Promise<void>;
       launch(...args: unknown[]): void;
     };
     const runtime = {
@@ -1164,8 +1165,18 @@ esac
       assert.equal(db.getBox(id)?.status, "offline");
       assert.equal(db.getBox(id)?.lastError, null);
       assert.equal(db.getBox(id)?.connectionNotice, undefined);
-    } else if (outcome === "installed") assert.ok(Array.isArray(launches[0]![7]));
-    else assert.equal(db.getBox(id)?.status, "failed");
+    } else if (outcome === "installed") {
+      assert.ok(Array.isArray(launches[0]![7]));
+      const cfg = db.getBoxConfig(id)!;
+      const binding = cfg.service!;
+      assert.equal(binding.installing, undefined);
+      // An update started after a lost install response joins the trial build.
+      // Starting it must preserve both the rollback digest and the pending trial.
+      const candidate = "b".repeat(64);
+      db.bindBackgroundService(id, { ...binding, installing: true, candidate });
+      await harness.joinService({ ...cfg, service: { ...binding, installing: true, sha256: candidate } }, runtime, 1);
+      assert.deepEqual(db.getBoxConfig(id)?.service, { ...binding, candidate });
+    } else assert.equal(db.getBox(id)?.status, "failed");
     await orchestrator.shutdown();
     db.close();
   }

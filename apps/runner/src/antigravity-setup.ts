@@ -1438,7 +1438,7 @@ export class AntigravitySetupSupervisor {
     this.transientRetry = timer;
   }
 
-  private busyWithOperation(): boolean {
+  busyWithOperation(): boolean {
     return !!this.installing || !!(this.signIn && !this.signIn.ended);
   }
 

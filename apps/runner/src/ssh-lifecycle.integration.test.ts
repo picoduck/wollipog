@@ -117,6 +117,10 @@ printf '{"ok":true,"installed":true,"running":%s,"credentialId":"%s","sha256":"%
   write("installed", initial);
   write("credential", credential.credentialId);
   write("ssh", `#!/bin/sh
+case "$*" in
+  *"umask 077; mkdir -p .agent-manager/credentials"*)
+    if test -f "${dir}/drop-copy"; then cat >/dev/null; exit 255; fi ;;
+esac
 exec /usr/bin/ssh ${prefix.join(" ")} "$@"
 `);
   if (legacy) {
@@ -249,14 +253,17 @@ exec /usr/bin/ssh ${prefix.join(" ")} "$@"
     if (!opened.ok) assert.fail(await opened.text());
     const { shell } = await opened.json() as { shell: { shellId: string } };
     const terminal = shells + "/" + shell.shellId;
-    assert.ok((await request(terminal + "/input", { data: "sleep 120\n" })).ok);
+    assert.ok((await request(terminal + "/input", { data: "sleep 7\n" })).ok);
     assert.equal((await mode(true)).status, 409, "a running shell prevents migration");
     await change(true, "idle");
     await delay(5500);
     assert.ok((await request(terminal + "/input", { data: "\n" })).ok, "When Idle left the terminal running");
     await change(true, "cancel");
+    // Closing a tab acknowledges dispatch before the process has necessarily
+    // exited. Wait for the runner's exit frame before testing a separate race.
+    assert.ok((await request(terminal + "/input", { data: "exit\n" })).ok);
+    await wait(async () => (await (await request(shells)).text()).includes('"status":"exited"'));
     assert.ok((await request(terminal, undefined, "DELETE")).ok);
-    await delay(500);
     write("pause", "yes");
     const race = mode(true);
     await wait(() => existsSync(path("checking")));
@@ -268,6 +275,12 @@ exec /usr/bin/ssh ${prefix.join(" ")} "$@"
     assert.equal(read("installed"), "");
     await request("sessions/" + sid + "/approve", { requestId: (await session()).pendingApproval!.requestId, optionId: "allow" });
     await wait(async () => (await session()).status === "idle");
+    write("drop-copy", "yes");
+    await change(true, "idle");
+    await wait(async () => (await (await request("boxes")).text()).includes("ssh exited 255"));
+    assert.match(await (await request("boxes")).text(), /"modeChange":"waiting"/);
+    await change(true, "cancel");
+    rmSync(path("drop-copy"));
     write("hide-agent", "yes");
     await change(true);
     await wait(async () => (await (await request("boxes")).text()).includes("Agent unavailable: mock"));

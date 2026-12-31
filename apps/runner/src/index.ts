@@ -3142,7 +3142,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         const active = msg.modeChange
           ? sessions.hasSshMigrationWork() || sessionStarts.busy || agentTuiPreparations.busy ||
             shells.snapshots().some(shell => shell.status !== "exited") || npmRecovery.running || harnessUpdater.running ||
-            antigravitySetup.current().managedInstall?.operation?.status === "running" ||
+            antigravitySetup.busyWithOperation() ||
             !!metadata.providerLogins?.some(login => ["starting", "awaiting_code", "waiting_for_provider"].includes(login.status))
           : sessions.liveSessionIds().length > 0 || store.listSessions().some(meta => !isTerminal(meta.status));
         // Never queue or replay this answer on a replacement connection.

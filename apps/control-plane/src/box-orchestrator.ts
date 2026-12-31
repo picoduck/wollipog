@@ -2051,7 +2051,11 @@ export class BoxOrchestrator {
     if (!state.running) throw new Error("SSH service did not start.");
     if (!this.live(rt, epoch)) return;
     if (binding.installing) {
-      this.deps.db.bindBackgroundService(cfg.boxId, { ...binding, installing: undefined });
+      // The launch target can be a trial build, or recovery may already have
+      // cleared a replacement. Only acknowledge startup on the durable binding.
+      const persisted = this.deps.db.getBoxConfig(cfg.boxId)?.service;
+      if (!persisted || persisted.credentialId !== binding.credentialId) return;
+      this.deps.db.bindBackgroundService(cfg.boxId, { ...persisted, installing: undefined });
       this.deps.hub.boxChanged(cfg.boxId);
     }
     const args = await backgroundTunnel(cfg, this.deps.cpPort, await localSshSupportsStdinNull());
@@ -2489,15 +2493,20 @@ export class BoxOrchestrator {
       };
       const timer = setTimeout(() => {
         try { child.kill(); } catch { /* process already exited */ }
-        finish(new Error(`${cmd} timed out while deploying the runner credential`));
+        finish(new ServiceTransportError(`${cmd} timed out while deploying the runner credential`));
       }, 120_000);
       child.stderr?.on("data", (b: Buffer) => {
         stderr = (stderr + b.toString()).slice(-1000);
       });
-      child.on("error", (e) => finish(new Error(`${cmd} failed: ${e.message}`)));
-      child.on("exit", (code) => finish(code === 0 ? undefined : new Error(`${cmd} exited ${code}: ${stderr.trim()}`)));
-      child.stdin?.write(input);
-      child.stdin?.end();
+      child.on("error", (e) => finish(new ServiceTransportError(`${cmd} failed: ${e.message}`)));
+      child.on("exit", (code) => {
+        const Failure = code === 255 || code === null ? ServiceTransportError : Error;
+        finish(code === 0 ? undefined : new Failure(`${cmd} exited ${code}: ${stderr.trim()}`));
+      });
+      // SSH can exit before it reads stdin. Never let a broken pipe crash the
+      // control plane, or treat a partial credential write as a successful copy.
+      child.stdin?.on("error", () => finish(new ServiceTransportError("SSH closed during credential deployment.")));
+      child.stdin?.end(input);
     });
   }
 }
