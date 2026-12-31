@@ -146,7 +146,12 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
     const response = await fetch(cp!.origin + "/api/" + path, { method: body ? "POST" : "GET",
       headers: { authorization: "Bearer " + owner, "content-type": "application/json" },
       body: body && JSON.stringify(body) });
-    const result = await response.json() as { id: string; boxes: [{ status: string }]; runners: [{ agents: { id: string; available: boolean }[] }]; session: { status: string; queued?: unknown[]; pendingApproval: { requestId: string } } };
+    const result = await response.json() as {
+      id: string;
+      boxes: [{ status: string }];
+      runners: [{ agentsRefreshed: boolean; agents: { id: string; available: boolean }[] }];
+      session: { status: string; queued?: unknown[]; pendingApproval: { requestId: string } };
+    };
     assert.ok(response.ok, JSON.stringify(result));
     return result;
   };
@@ -201,7 +206,10 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
     if (cold) await until("cold launch during outage", () => read(turns).includes("cold permission"));
     await delay(800);
     if (mode !== "tunnel") cp = await start();
-    await until("rejoined", online);
+    // Registration first exposes a snapshot, then the runner flushes earlier runtime
+    // updates before republishing discovery. Wait for that per-connection marker
+    // before answering an approval that those earlier updates predate.
+    await until("rejoined and refreshed", async () => await online() && (await api("runners")).runners[0].agentsRefreshed);
     if (cold) {
       await until("offline agent kept permission checks", async () => (await api(cold!)).session.status === "input_required");
       const approval = (await api(cold)).session.pendingApproval;
@@ -234,9 +242,6 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   assert.deepEqual((await Promise.all([reconnect(), reconnect()])).map(r => r.status).sort(), [200, 409]);
   await until("fresh tunnel", () => read(join(dir, "tunnels")).trim().split("\n").length === 5);
   await until("manual reconnect", online);
-  const check = ControlPlaneDb.open(databasePath);
-  assert.equal(check.raw().prepare("SELECT count(*) AS n FROM runner_credentials").get()?.n, 1);
-  check.close();
 
   const competitor = new ProviderHomeLeaseRegistry("c".repeat(64));
   const home = join(dir, "home");
@@ -260,9 +265,16 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   await until("resumed turn finished", idle);
 
   await cp.stop();
+  // ControlPlaneDb.open writes startup metadata. Inspect all rejoins, including
+  // the one after parking, only once the test control plane has exited.
+  assert.ok(cp.child.exitCode !== null || cp.child.signalCode !== null);
   const offline = ControlPlaneDb.open(databasePath);
-  assert.equal(offline.revokeRunnerCredential(id, PERSONAL_ORGANIZATION_ID, Date.now()), true);
-  offline.close();
+  try {
+    assert.equal(offline.raw().prepare("SELECT count(*) AS n FROM runner_credentials").get()?.n, 1);
+    assert.equal(offline.revokeRunnerCredential(id, PERSONAL_ORGANIZATION_ID, Date.now()), true);
+  } finally {
+    offline.close();
+  }
   const tunnels = read(join(dir, "tunnels"));
   cp = await start();
   await until("credential rejection", async () => (await api("boxes")).boxes[0].status === "failed");
