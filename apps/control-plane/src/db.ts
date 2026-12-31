@@ -3027,15 +3027,17 @@ CREATE TABLE IF NOT EXISTS usage_session_real (
 ) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS idx_usage_session_suggestions_spent ON usage_session_suggestions(spent_at);
 
--- While a replaced history is read again: what the ledger has of the session's turns and the new log has not shown yet
--- (#5539). Up to where that log went when it came, its turns are that usage until it is used up, and new from there.
--- Cache tokens are those of records priced by rate: a snapshot tells no others. NULL if they are not all known.
+-- While a replaced history is read again: what is known of the session's turns and the new log has not shown yet (#5539).
+-- Up to where that log went when it came, its turns are that usage until it is used up, and new from there. Counted
+-- tokens; cache tokens of records priced by rate, NULL if not all are known; and tokens of requests only shown live.
 CREATE TABLE IF NOT EXISTS usage_session_replay (
-  session_id    TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
-  through_seq   INTEGER NOT NULL,
-  input_tokens  INTEGER NOT NULL,
-  output_tokens INTEGER NOT NULL,
-  cache_tokens  INTEGER
+  session_id         TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  through_seq        INTEGER NOT NULL,
+  input_tokens       INTEGER NOT NULL,
+  output_tokens      INTEGER NOT NULL,
+  cache_tokens       INTEGER,
+  live_input_tokens  INTEGER NOT NULL,
+  live_output_tokens INTEGER NOT NULL
 ) WITHOUT ROWID;
 
 -- A deleted session's cost stays in its person's day and its campaign, so what those may not raise a card for, and
@@ -5167,8 +5169,8 @@ const USAGE_LEDGER_V103_COLUMNS = [
 ] as const;
 const USAGE_LEDGER_ACCUMULATE_SQL = USAGE_LEDGER_V103_COLUMNS
   .map((column) => `${column}=${column}+excluded.${column}`).join(",\n                     ");
-/** Turn tokens a replaced history has not shown again yet (#5539). */
-type ReplayedUsage = { input: number; output: number; cache: number | null };
+/** Known usage a replaced history has not shown again yet (#5539). */
+type ReplayedUsage = { input: number; output: number; cache: number | null; liveInput: number; liveOutput: number };
 /** `usage_session_rate_priced` columns, in `RATE_PRICED_USAGE_BUCKETS` order. */
 const RATE_PRICED_COLUMNS = [
   "input_tokens", "net_input_tokens", "output_tokens", "cached_input_tokens", "cache_creation_tokens", "reasoning_tokens",
@@ -18514,37 +18516,45 @@ export class ControlPlaneDb {
       buckets, hasTokens: inputTokens > 0 || outputTokens > 0 || cachedInputTokens > 0 || cacheCreationTokens > 0, reported, priced };
   }
 
-  /** A replaced history is read before any snapshot of it (#5539). An event can tell of it before its tail is known,
-   * so it goes at least to `receivedSeq`. */
-  private replayUsageInTransaction(sessionId: string, historyEpoch: number, now: number, receivedSeq = 0): void {
+  /** A replaced history is read before a snapshot of all of it (#5539). An event can tell of it before its tail is
+   * known, so it goes at least to `receivedSeq`. Called before the live window is cleared; `booked` may settle it. */
+  private replayUsageInTransaction(sessionId: string, receivedSeq = 0, booked = { inputTokens: 0, outputTokens: 0 }): void {
     const suggestions = this.sessionSuggestionUsage(sessionId);
-    this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
-    this.compareReplayInTransaction(sessionId, receivedSeq, { inputTokens: suggestions.tokensIn, outputTokens: suggestions.tokensOut, cacheTokens: 0 });
+    this.stmt(`INSERT OR REPLACE INTO usage_session_replay
+      SELECT u.session_id, MAX(?, s.runner_history_tail_seq), MAX(0, u.input_tokens-?), MAX(0, u.output_tokens-?),
+        CASE u.rate_priced_status WHEN 0 THEN (SELECT COALESCE(SUM(cached_input_tokens+cache_creation_tokens), 0) FROM usage_session_rate_priced WHERE session_id=u.session_id) END,
+        MAX(0, s.live_input_tokens-?), MAX(0, s.live_output_tokens-?)
+      FROM usage_session_state u JOIN sessions s ON s.id=u.session_id WHERE u.session_id=?`)
+      .run(receivedSeq, suggestions.tokensIn, suggestions.tokensOut, booked.inputTokens, booked.outputTokens, sessionId);
+  }
+
+  /** A page or event tells of a replaced history before any snapshot does. */
+  private replaceUsageHistoryInTransaction(sessionId: string, historyEpoch: number, now: number, receivedSeq = 0): void {
+    this.replayUsageInTransaction(sessionId, receivedSeq);
     this.stmt("UPDATE usage_session_state SET runner_history_epoch=?, covered_through_seq=0, updated_at=? WHERE session_id=?").run(historyEpoch, now, sessionId);
     // The replaced history may have closed a live Claude window that is not charged again (#3086),
     // and a stale estimate would keep tripping cost guardrails (#3112).
     this.clearLiveUsageInTransaction(sessionId);
   }
 
-  /** What the ledger has beyond `shown` is still to be shown again, unless it was already (#5539). */
-  private compareReplayInTransaction(sessionId: string, receivedSeq: number, shown: { inputTokens: number; outputTokens: number; cacheTokens: number | null }): void {
-    this.stmt(`INSERT INTO usage_session_replay SELECT u.session_id, MAX(?, s.runner_history_tail_seq), MAX(0, u.input_tokens-?), MAX(0, u.output_tokens-?),
-        CASE u.rate_priced_status WHEN 0 THEN MAX(0, (SELECT COALESCE(SUM(cached_input_tokens+cache_creation_tokens), 0) FROM usage_session_rate_priced WHERE session_id=u.session_id)-?) END
-      FROM usage_session_state u JOIN sessions s ON s.id=u.session_id WHERE u.session_id=?
-      ON CONFLICT(session_id) DO UPDATE SET input_tokens=MIN(input_tokens, excluded.input_tokens),
-        output_tokens=MIN(output_tokens, excluded.output_tokens), cache_tokens=MIN(cache_tokens, excluded.cache_tokens)`)
-      .run(receivedSeq, shown.inputTokens, shown.outputTokens, shown.cacheTokens, sessionId);
-  }
-
-  /** Whether a replaced history shows this usage only again (#5539). In doubt it does: the next cumulative snapshot
-   * adds what is missing. */
-  private readAgainInTransaction(sessionId: string, payload: TokenUsagePayload, left: ReplayedUsage): boolean {
+  /** What a replaced history shows with this event (#5539): usage already counted, a request already shown live, or
+   * something new. In doubt it was counted: the next cumulative snapshot adds what is missing. An event that a
+   * snapshot covers uses up what is known like any other. */
+  private replayedUsageInTransaction(sessionId: string, payload: TokenUsagePayload, left: ReplayedUsage): "counted" | "shown" | "new" {
     const inputTokens = ControlPlaneDb.usageToken(payload.inputTokens), outputTokens = ControlPlaneDb.usageToken(payload.outputTokens);
+    if (payload.liveUsage === "provisional") {
+      if (left.input || left.output || left.cache) return "counted";
+      if (!left.liveInput && !left.liveOutput) return "new";
+      this.stmt(`UPDATE usage_session_replay SET live_input_tokens=MAX(0, live_input_tokens-?), live_output_tokens=MAX(0, live_output_tokens-?)
+        WHERE session_id=?`).run(inputTokens, outputTokens, sessionId);
+      return "shown";
+    }
+    if (!ControlPlaneDb.accruesUsage(payload)) return "new";
     const rated = ratePricedUsageRecord(payload), cacheTokens = rated ? rated.cachedInputTokens + rated.cacheCreationInputTokens : 0;
-    if (!left.input && !left.output && !left.cache && (inputTokens || outputTokens || (cacheTokens && left.cache !== null))) return false;
+    if (!left.input && !left.output && (inputTokens || outputTokens || (cacheTokens && left.cache === 0))) return "new";
     this.stmt(`UPDATE usage_session_replay SET input_tokens=MAX(0, input_tokens-?), output_tokens=MAX(0, output_tokens-?),
       cache_tokens=MAX(0, cache_tokens-?) WHERE session_id=?`).run(inputTokens, outputTokens, cacheTokens, sessionId);
-    return true;
+    return "counted";
   }
 
   /** Whether that was usage of a turn, counted or shown live for the first time. */
@@ -18562,6 +18572,7 @@ export class ControlPlaneDb {
       const dimensions = this.usageDimensions(sessionId);
       if (dimensions?.driver === "claude-code") this.flagClaudeRunningTotalInTransaction(sessionId, eventId, payload, occurredAt, dimensions);
     }
+    let replayed: "counted" | "shown" | "new" | undefined;
     if (source) {
       let state = this.stmt(
         `SELECT runner_history_epoch, covered_through_seq FROM usage_session_state WHERE session_id=?`,
@@ -18589,26 +18600,26 @@ export class ControlPlaneDb {
         } else {
           // A snapshot normally establishes the new generation first. If skew violates that order,
           // charge only what the replaced history has beyond the usage already counted.
-          this.replayUsageInTransaction(sessionId, source.historyEpoch, occurredAt, source.runnerSeq);
+          this.replaceUsageHistoryInTransaction(sessionId, source.historyEpoch, occurredAt, source.runnerSeq);
           state = { runner_history_epoch: source.historyEpoch, covered_through_seq: 0 };
         }
       }
+      const replay = payload.kind === "token_usage"
+        ? this.stmt(`SELECT input_tokens AS input, output_tokens AS output, cache_tokens AS cache, live_input_tokens AS liveInput, live_output_tokens AS liveOutput
+            FROM usage_session_replay WHERE session_id=? AND through_seq>=?`).get(sessionId, source.runnerSeq) as ReplayedUsage | undefined
+        : undefined;
+      if (replay) replayed = this.replayedUsageInTransaction(sessionId, payload as TokenUsagePayload, replay);
       if (source.runnerSeq <= state.covered_through_seq) return false;
     }
     let real = false;
     const closesLiveUsage = payload.kind === "token_usage" && payload.liveUsage === "settled";
-    const replay = source && payload.kind === "token_usage"
-      ? this.stmt("SELECT input_tokens AS input, output_tokens AS output, cache_tokens AS cache FROM usage_session_replay WHERE session_id=? AND through_seq>=?")
-        .get(sessionId, source.runnerSeq) as ReplayedUsage | undefined
-      : undefined;
     const accrues = payload.kind === "token_usage" && ControlPlaneDb.accruesUsage(payload);
-    const readAgain = replay !== undefined && accrues && this.readAgainInTransaction(sessionId, payload, replay);
-    if (replay && accrues && !readAgain) this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
+    if (accrues && replayed === "new") this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
     if (payload.kind === "token_usage" && payload.liveUsage !== undefined) {
       // Live Claude usage (#3086). A provisional request is shown, rate-priced, but never accrued:
       // the checkpoint or republished record that closes its window accounts the same request. One read again
       // may be accounted already: show too little rather than count it twice (#5539).
-      if (payload.liveUsage === "provisional" && !replay?.input && !replay?.output && !replay?.cache) {
+      if (payload.liveUsage === "provisional" && replayed !== "counted") {
         const dimensions = this.usageDimensions(sessionId);
         const model = typeof payload.model === "string" ? payload.model.trim().slice(0, 128) : "";
         const inputTokens = ControlPlaneDb.usageToken(payload.inputTokens);
@@ -18619,8 +18630,7 @@ export class ControlPlaneDb {
         }, null, payload.pricingContext);
         const unpriced = priced.costSource === "unpriced" && (inputTokens > 0 || outputTokens > 0 ||
           ControlPlaneDb.usageToken(payload.cachedInputTokens) > 0 || ControlPlaneDb.usageToken(payload.cacheCreationInputTokens) > 0);
-        // Read again in a replaced history, it can't be told from one shown before; its settlement can.
-        real = !replay && (inputTokens > 0 || outputTokens > 0 || unpriced || priced.costUsd > 0);
+        real = replayed !== "shown" && (inputTokens > 0 || outputTokens > 0 || unpriced || priced.costUsd > 0);
         // A new request means no checkpoint is mid-flight. If one left the window open, counting its
         // requests twice is the fail-closed side (#3112).
         this.stmt(
@@ -18630,7 +18640,7 @@ export class ControlPlaneDb {
         ).run(inputTokens, outputTokens, priced.costUsd, unpriced ? 1 : 0, occurredAt, occurredAt, sessionId);
       }
     }
-    if (accrues && !readAgain) {
+    if (accrues && replayed !== "counted") {
       const dimensions = this.usageRecordDimensions(payload, this.usageDimensions(sessionId));
       const { inputTokens, outputTokens, reasoningTokens, buckets, hasTokens, reported, priced } = this.priceUsageRecord(payload, dimensions);
       const cost = ControlPlaneDb.usageCostParts(suggestion?.costPending ? 0 : priced.costUsd);
@@ -18963,6 +18973,11 @@ export class ControlPlaneDb {
     const nextCovered = row?.runner_history_epoch === (snapshot.historyEpoch ?? null)
       ? Math.max(row.covered_through_seq, snapshot.seq)
       : snapshot.seq;
+    if (row && row.runner_history_epoch !== null && row.runner_history_epoch !== snapshot.historyEpoch) {
+      // A snapshot of a part of a replaced history leaves the rest to be read again (#5539).
+      if (snapshot.historyEpoch === undefined) this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
+      else this.replayUsageInTransaction(sessionId, 0, { inputTokens: Math.max(0, target.inputTokens - row.input_tokens), outputTokens: Math.max(0, target.outputTokens - row.output_tokens) });
+    }
     if (nextCovered > (row?.covered_through_seq ?? 0) || row?.runner_history_epoch !== (snapshot.historyEpoch ?? null)) {
       // Events this snapshot covers will never be ingested, possibly including the record that
       // closed a live Claude window (#3086). Show too little rather than count it twice.
@@ -18971,14 +18986,6 @@ export class ControlPlaneDb {
     // Tokens beyond the known ones are a turn's, counted now: a snapshot never has a suggestion's. Cost alone is
     // only a price for what was counted before (#5539).
     if (residualTokens || ratePricedResiduals.length > 0) this.noteRealUsageInTransaction(sessionId, now);
-    // What a replaced history still has to show again is what the ledger has beyond its snapshot.
-    const replaced = row !== undefined && row.runner_history_epoch !== null && row.runner_history_epoch !== snapshot.historyEpoch;
-    if (replaced) this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
-    if (snapshot.historyEpoch !== undefined && (replaced || this.stmt("SELECT 1 FROM usage_session_replay WHERE session_id=?").get(sessionId))) {
-      this.compareReplayInTransaction(sessionId, 0, { ...target,
-        cacheTokens: entries?.reduce((sum, entry) => sum + entry.cachedInputTokens + entry.cacheCreationInputTokens, 0) ?? null });
-      this.stmt("DELETE FROM usage_session_replay WHERE session_id=? AND through_seq<=?").run(sessionId, nextCovered);
-    }
     if (costUnnamed && flatCostMicrousd > 0 && dimensions) {
       // Claude Code's own suggestions are in no price.
       this.noteUnnamedBookingInTransaction(sessionId, flatCostMicrousd, nextCovered, now, dimensions,
@@ -34342,7 +34349,7 @@ export class ControlPlaneDb {
       if (usageGeneration && usageGeneration.runner_history_epoch !== null &&
           usageGeneration.runner_history_epoch !== expected.historyEpoch) {
         // A known-to-known epoch change is replacement history.
-        this.replayUsageInTransaction(sessionId, expected.historyEpoch, Date.now());
+        this.replaceUsageHistoryInTransaction(sessionId, expected.historyEpoch, Date.now());
       }
 
       let cpSeq = this.sessionSeqHighWater(sessionId);

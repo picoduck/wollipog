@@ -2219,6 +2219,60 @@ test("a replaced history's new record with cache tokens only is charged at its e
   }
 });
 
+test("a replaced Claude history: what is new counts at once, whatever a snapshot of a part of it had or left out", () => {
+  const usage = (inputTokens: number, liveUsage: "provisional" | "settled", extra = {}) => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0, liveUsage, ...extra }) as SessionEventPayload;
+  const old = usage(10, "settled", { costUsd: 0.01 }), open = usage(20, "provisional"), closed = usage(20, "settled", { costUsd: 0.02 });
+  const cached = usage(0, "settled", { cachedInputTokens: 20 }), message = { kind: "agent_message", text: "x" } as SessionEventPayload;
+  // What was read before, the new log, the snapshot (after how many of its events, how many it has, its tokens),
+  // whether it names price keys, and then: cost, live cost, whether the suggestion still waits.
+  const cases: Array<[string, SessionEventPayload[], SessionEventPayload[], [number, number, number] | null, boolean, [number, number, boolean]]> = [
+    ["a record with cache tokens only, no price keys in the snapshot", [old], [old, cached], [1, 1, 10], false, [0.03, 0, false]],
+    ["a new request after a snapshot of all that was counted", [old], [old, open], [1, 1, 10], true, [0.01, 0.02, false]],
+    ["a new request without any snapshot", [old], [old, open], null, true, [0.01, 0.02, false]],
+    ["an open request again", [old, open], [old, open], null, true, [0.01, 0.02, true]],
+    ["an open request again, after a snapshot", [old, open], [old, open], [1, 1, 10], true, [0.01, 0.02, true]],
+    ["an open request again, and a new one", [old, open], [old, open, open], null, true, [0.01, 0.04, false]],
+    ["an open request again under a snapshot, and a new one", [old, open], [old, open, open], [0, 2, 10], true, [0.01, 0.02, false]],
+    ["an open request that a snapshot settled", [old, open], [old, open, closed, message], [0, 3, 30], true, [0.03, 0, false]],
+  ];
+  for (const [label, known, log, told, keys, [cost, live, waits]] of cases) {
+    const { h, page, look, close } = sharedDay();
+    try {
+      h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
+      const snapshot = (seq: number, tokensIn: number, historyEpoch = 21) => h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running", config: { model: "rated" },
+        historyEpoch, seq, tokensIn, costUsd: tokensIn / 1_000, ...(keys ? { ratePricedUsage: [] } : {}) }, NOW);
+      snapshot(0, 0, 20);
+      known.forEach((payload, index) => page("t", index + 1, payload));
+      h.svc.onSessionEvent("s", ratedSuggestion(980, NOW), 1, NOW, "r");
+      assert.equal(h.db.reconcileRunnerHistory("t", 21, log.length)!.reset, true);
+      log.forEach((payload, index) => {
+        if (told?.[0] === index) snapshot(told[1], told[2]);
+        page("t", index + 1, payload, NOW, 21);
+      });
+      assert.deepEqual([near9(h.db.getSession("t")!.costUsd), near9(h.db.getSession("t")!.liveUsage?.costUsd ?? 0), Number(look()[1]) > 0], [cost, live, waits], label);
+    } finally { close(); }
+  }
+});
+
+test("a request a snapshot of a replaced history settled is not taken for the next one", () => {
+  const usage = (liveUsage: "provisional" | "settled") => ({ kind: "token_usage", model: "rated", inputTokens: 20, outputTokens: 0, liveUsage, ...(liveUsage === "settled" ? { costUsd: 0.02 } : {}) }) as SessionEventPayload;
+  const { h, page, look, close } = sharedDay();
+  try {
+    h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
+    const snapshot = (seq: number, tokensIn: number, historyEpoch: number) => h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running", config: { model: "rated" },
+      historyEpoch, seq, tokensIn, costUsd: tokensIn / 1_000, ratePricedUsage: [] }, NOW);
+    snapshot(0, 0, 20);
+    page("t", 1, usage("provisional"));
+    assert.equal(h.db.reconcileRunnerHistory("t", 21, 3)!.reset, true);
+    snapshot(2, 20, 21);
+    h.svc.onSessionEvent("s", ratedSuggestion(980, NOW), 1, NOW, "r");
+    [usage("provisional"), usage("settled")].forEach((payload, index) => page("t", index + 1, payload, NOW, 21));
+    assert.equal(look()[1], 0.98, "all of it was counted before the suggestion");
+    page("t", 3, usage("provisional"), NOW, 21);
+    assert.deepEqual([near9(h.db.getSession("t")!.costUsd), look()[1]], [0.02, 0], "the next one is new");
+  } finally { close(); }
+});
+
 test("an event that tells of a replaced history before its tail is known is not charged again", () => {
   for (const [seq, inputTokens] of [[3, 10], [3, 400], [5, 10]] as const) {
     const { h, look, close } = sharedDay();
