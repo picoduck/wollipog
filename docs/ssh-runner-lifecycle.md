@@ -101,6 +101,38 @@ tunnel could not be established, and automatic reconnect keeps trying fresh port
 backoff. Bootstrap failures are labelled by stage (`SSH connection failed`, `Runner installation
 failed`, `Runner credential deployment failed`) so they are not mistaken for a tunnel failure.
 
+### Private tunnel transport (inactive)
+
+No Machine selects this transport yet. The Linux background service can pass
+`--control-plane-url ssh-tunnel` with the managed `box-xxxxxxxx` runner id. Before attestation the
+runner binds a process-lifetime loopback port and uses it for the runner WebSocket, authenticated
+HTTP side channels, and both direct and relayed Agent Control. The control plane still validates
+every credential. The proxy has no device or dashboard route and supplies no credentials.
+
+For a background connection, serialize these steps per Machine.
+
+1. Run `preparePrivateTunnelCommand(boxId)` over SSH and keep its numeric stdout. This verifies the
+   private directory and removes only this account's verified listener at
+   `/tmp/wollipog-<uid>-<boxId>/control`. A killed SSH client can leave that socket behind.
+2. Pass that stdout as `preparedUid` to `privateTunnelArgs` and spawn the dedicated OpenSSH child
+   without a shell. Linux and macOS control planes use the same OpenSSH syntax. Preparation
+   reports Windows as unsupported. Use `privateTunnelFailure` for a bounded explanation when
+   preparation or forwarding fails. Keep the connection-tied option available.
+3. Close only that child on disconnect. Never unlink the socket from an exit handler. The runner
+   checks listener identity and closes channels to the previous listener on replacement, even if
+   its SSH process is still alive. Startup and WebSocket retry intervals cap at one second.
+
+Agent calls fail during an outage. A failed mutation can already have reached the control plane,
+so check its result before retrying. The forwarder never retries a request. Before dispatch, a
+health probe with a 2.75-second deadline detects a silent SSH connection. A busy control plane
+that cannot answer in time can also refuse a new call. Once dispatched, requests keep their own
+deadlines and are interrupted by channel closure or listener replacement. A network stall that
+starts mid-request can therefore take longer to report than one already present at dispatch.
+
+Run `node --import tsx --test apps/runner/src/private-ssh-tunnel.integration.test.ts apps/control-plane/src/ssh-runner-launch.test.ts`
+as an unprivileged Linux account with OpenSSH client and server installed. These tests use only
+disposable loopback servers and keys. They do not select a configured SSH host.
+
 ## Deployment and rollback contract
 
 Bootstrap detects one of four shipped Unix triples: Linux or macOS on x86-64 or ARM64. It resolves

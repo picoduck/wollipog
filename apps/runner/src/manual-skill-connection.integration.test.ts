@@ -82,6 +82,7 @@ function fixture(t: TestContext) {
     }
   }
   const scope: Record<string, any> = {
+    tunnel: null, // Match runner startup for a connection without private SSH forwarding.
     ws: null, republishWindow: null, registered: true, controlPlanePeerRefused: false, controlPlaneProtocolVersion: PROTOCOL_VERSION,
     automaticAccountSwitchConfigurationSynchronized: true,
     heartbeatPongObserved: false, missedHeartbeatPongs: 3,

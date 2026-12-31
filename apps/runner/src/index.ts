@@ -371,6 +371,7 @@ import {
   type RunnerDataDirLease,
 } from "./runner-data-dir.js";
 import { waitForRunnerControlPlaneAttestation } from "./control-plane-attestation.js";
+import { PRIVATE_TUNNEL_RETRY_MS, startPrivateSshTunnel, TUNNEL_UNREACHABLE } from "./private-ssh-tunnel.js";
 import {
   readSubscriptionIdentity,
   shouldPublishSubscriptionUsageInventory,
@@ -460,6 +461,9 @@ if (process.env.WOLLIPOG_SSH_SUPERVISED === "1") {
     onSshTransportClosed();
   });
 }
+// Reserved for the background service. No supervised bootstrap selects this transport.
+const tunnel = config.controlPlaneUrl === "ssh-tunnel" ? await startPrivateSshTunnel(config.runnerId) : null;
+if (tunnel) config = { ...config, controlPlaneUrl: tunnel.controlPlaneUrl };
 validateControlPlaneUrl(config.controlPlaneUrl, allowInsecureTransport);
 const warnLegacyEnvironment = (message: string) => console.warn(`[runner ${config.runnerId}] ${message}`);
 const claudeHookFeatureEnabled = claudeHooksEnabled(process.env, warnLegacyEnvironment);
@@ -480,6 +484,7 @@ const attestation = await waitForRunnerControlPlaneAttestation({
     ? { priorCredentialHash: v1CredentialHash }
     : {}),
   onRetry: (error, delayMs) => log(`${error.message}; retrying in ${delayMs}ms`),
+  maxRetryMs: tunnel ? PRIVATE_TUNNEL_RETRY_MS : undefined,
 });
 const runnerDataIdentity = {
   runnerId: config.runnerId,
@@ -563,9 +568,19 @@ const claudeHookHost = {
   managerHookRelay: !sandboxHidesGuardState && process.platform === "linux",
 };
 const agentControlHost = defaultAgentControlHost(config.dataDir);
-const agentControlRelays = new AgentControlRelaySockets(relayAgentControlRequest);
+// A pending credential must never hold an outage-time mutation for a future connection.
+let tunnelConnection: AbortController | undefined;
+const connectionSignal = tunnel ? () => {
+  if (registered && ws?.readyState === WebSocket.OPEN && tunnelConnection) return tunnelConnection.signal;
+  return AbortSignal.abort(new Error(TUNNEL_UNREACHABLE));
+} : undefined;
+const relay: import("./agent-control-relay.js").AgentControlRelayHandler = connectionSignal
+  ? (id, request, signal) => relayAgentControlRequest(id, request, signal, fetch, connectionSignal())
+  : relayAgentControlRequest;
+const agentControlRelays = new AgentControlRelaySockets(relay);
 /** Assistant thread proxies (#4663): each holds its thread credential in this process only. */
 const assistantProxies = new AssistantProxies({
+  connectionSignal,
   // Kept in the hook state directory, which every sandboxed launch hides from other sessions.
   configDir: claudeHookHost.configDir,
   credentialRejected: (sessionId, rejected) => sessions.setAssistantToolsUnavailable(sessionId, rejected),
@@ -582,7 +597,7 @@ const resendAssistantRegistrations = () => {
 // The same relay through FIFOs, for a CLI inside a provider sandbox that refuses every socket
 // (#3270). Measured only against Codex's Linux sandbox, so other hosts keep the loopback relay.
 const agentControlFifoRelays = process.platform === "linux"
-  ? new AgentControlFifoRelays(agentControlFifoRelayBase(agentControlHost.configDir), relayAgentControlRequest)
+  ? new AgentControlFifoRelays(agentControlFifoRelayBase(agentControlHost.configDir), relay)
   : undefined;
 sweepClaudeHookFiles(claudeHookHost.configDir);
 // Verdict sockets (#1336). A runner that sandboxes its providers serves a path socket inside the
@@ -2908,7 +2923,7 @@ function scheduleReconnect(): void {
   if (shuttingDown) return;
   log(`reconnecting in ${Math.round(backoff / 1000)}s`);
   reconnectTimer = setTimeout(connect, backoff);
-  backoff = Math.min(backoff * 2, MAX_BACKOFF_MS);
+  backoff = Math.min(backoff * 2, tunnel ? PRIVATE_TUNNEL_RETRY_MS : MAX_BACKOFF_MS);
 }
 
 // Contain a fire-and-forget async command handler. A malformed frame that reaches one of these
@@ -5146,6 +5161,11 @@ function connect(): void {
   chunkedSkillsSync.reset();
   skillStateReporter.beginConnection();
   const socket = new WebSocket(validateControlPlaneUrl(config.controlPlaneUrl, allowInsecureTransport));
+  if (tunnel) {
+    const connection = new AbortController();
+    tunnelConnection = connection;
+    socket.once("close", () => connection.abort(new Error(TUNNEL_UNREACHABLE)));
+  }
   ws = socket;
 
   socket.on("open", () => {
@@ -5242,6 +5262,7 @@ function shutdown(exitCode = 0): void {
   };
   bestEffort("discard staged credential", () => stagedRunnerCredential.discard());
   bestEffort("stop heartbeat", () => stopHeartbeat());
+  bestEffort("close private SSH tunnel", () => tunnel?.close());
   bestEffort("clear timers", () => {
     clearInterval(sessionCommandRecoveryTimer);
     clearInterval(credentialRegistrationRetryTimer);

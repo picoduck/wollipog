@@ -53,6 +53,8 @@ interface ProxyState {
 }
 
 export interface AssistantProxyDeps {
+  /** In background SSH mode, capture one registration lifetime per call, including credential refresh. */
+  connectionSignal?: () => AbortSignal;
   /** Where launches write Claude Code's proxy server entry; removed when the proxy closes. */
   configDir?: string;
   /** Sends `assistant_credential` with the hash; the answer arrives through `acknowledge`. */
@@ -146,6 +148,7 @@ export class AssistantProxies {
   }
 
   private async ready(sessionId: string, state: ProxyState, signal: AbortSignal): Promise<ThreadCredential> {
+    signal.throwIfAborted();
     let credential = state.credential;
     const now = this.now();
     // Refresh well before expiry, and retry after a refusal so the assistant hears the current reason.
@@ -159,6 +162,7 @@ export class AssistantProxies {
       const aborted = new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
       await Promise.race([credential.settled, timedOut, aborted]);
       clearTimeout(timer);
+      signal.throwIfAborted();
     }
     if (state.credential !== credential) throw new Error("The Wollipog Assistant thread credential was replaced or revoked.");
     if (credential.refusal) throw new Error(`Wollipog refused this thread's Assistant access: ${credential.refusal}.`);
@@ -183,19 +187,24 @@ export class AssistantProxies {
     }
     const inspect = message?.method === "tools/call" && message.params?.name === ASSISTANT_EVIDENCE_INSPECT;
     const body = inspect ? JSON.stringify({ ...message, method: ASSISTANT_EVIDENCE_RELAY_DELIVER }) : request.body;
-    const send = async (credential: ThreadCredential, payload: string) => (this.deps.fetch ?? globalThis.fetch)(new URL(ASSISTANT_MCP_PATH, state.cpUrl), {
-      method: "POST",
-      headers: { authorization: `Bearer ${credential.token}`, "content-type": "application/json", accept: "application/json" },
-      body: payload,
-      signal,
-    });
-    let credential = await this.ready(sessionId, state, signal);
+    const connection = this.deps.connectionSignal?.();
+    const beforeDispatch = connection ? AbortSignal.any([signal, connection]) : signal;
+    const send = async (credential: ThreadCredential, payload: string) => {
+      beforeDispatch.throwIfAborted();
+      return (this.deps.fetch ?? globalThis.fetch)(new URL(ASSISTANT_MCP_PATH, state.cpUrl), {
+        method: "POST",
+        headers: { authorization: `Bearer ${credential.token}`, "content-type": "application/json", accept: "application/json" },
+        body: payload,
+        signal,
+      });
+    };
+    let credential = await this.ready(sessionId, state, beforeDispatch);
     let response = await send(credential, body);
     // An expired credential (clock skew, or a long gap) is replaced once; a refusal of the new
     // one reaches the assistant with the control plane's reason.
     if (response.status === 401 && this.states.get(sessionId) === state && state.credential === credential) {
       credential.refusal = "expired";
-      credential = await this.ready(sessionId, state, signal);
+      credential = await this.ready(sessionId, state, beforeDispatch);
       response = await send(credential, body);
     }
     if ((response.status === 401 || response.ok) &&

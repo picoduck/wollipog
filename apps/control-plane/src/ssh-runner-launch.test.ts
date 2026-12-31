@@ -6,6 +6,36 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { localSshSupportsStdinNull, sshLaunchDiagnostic, supervisedSshCommand } from "./ssh-runner-launch.js";
 import { buildSshArgs } from "./box-orchestrator.js";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { skipLoopbackSsh, startLoopbackSsh } from "../test-support/loopback-sshd.js";
+
+test("legacy TCP launch and stdin shutdown still work when SSH forbids socket forwarding", {
+  skip: skipLoopbackSsh, timeout: 15_000,
+}, async t => {
+  const ssh = await startLoopbackSsh(t, false);
+  const control = createServer((_req, res) => res.end("legacy")).listen(0, "127.0.0.1");
+  t.after(() => { control.close(); control.closeAllConnections(); });
+  await once(control, "listening");
+  const address = control.address();
+  assert.ok(address && typeof address !== "string");
+  const reservation = createServer().listen(0, "127.0.0.1");
+  await once(reservation, "listening");
+  const remote = reservation.address();
+  assert.ok(remote && typeof remote !== "string");
+  await new Promise<void>(resolve => reservation.close(() => resolve()));
+  // A stand-in for an old runner needs only today's TCP URL and stdin lifetime.
+  const child = ssh.spawn(buildSshArgs({
+    ...ssh, cpPort: address.port, remotePort: remote.port, remoteCommand: "echo ready && exec cat",
+  }));
+  const exited = once(child, "close");
+  const [ready] = await once(child.stdout, "data");
+  assert.equal(String(ready).trim(), "ready");
+  const response = await fetch(`http://127.0.0.1:${remote.port}/api/compatibility`);
+  assert.equal(await response.text(), "legacy");
+  child.stdin.end();
+  assert.deepEqual(await exited, [0, null]);
+});
 
 test("owned SSH options preserve the user's portable IgnoreUnknown configuration", async t => {
   if (spawnSync("ssh", ["-V"]).error) { t.skip("OpenSSH client unavailable"); return; }

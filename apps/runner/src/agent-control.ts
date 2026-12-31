@@ -401,11 +401,13 @@ async function waitForMemoryCredential(
   sessionId: string,
   state: AgentControlMemoryState,
   signal: AbortSignal,
+  connection?: AbortSignal,
 ): Promise<void> {
   const deadline = Date.now() + 10_000;
   while (Date.now() < deadline) {
     const current = agentControlMemory.get(sessionId);
     if (current !== state) throw new Error("Agent Control relay credential was replaced");
+    connection?.throwIfAborted();
     if (state.ready) return;
     if (signal.aborted) throw new Error("Agent Control relay request was cancelled");
     await new Promise<void>((resolvePromise) => setTimeout(resolvePromise, 50));
@@ -420,6 +422,7 @@ export async function relayAgentControlRequest(
   request: AgentControlRelayRequest,
   signal: AbortSignal,
   fetchImpl: typeof globalThis.fetch = globalThis.fetch,
+  connection?: AbortSignal,
 ): Promise<AgentControlRelayResponse> {
   const state = memoryStateForRelay(sessionId, request.key);
   if (!state) throw new Error("Agent Control relay authentication failed");
@@ -427,7 +430,8 @@ export async function relayAgentControlRequest(
   if (request.method === "GET" && request.path === COMMAND_APPROVAL_PATH) {
     return { status: 200, body: JSON.stringify({ commandApproval: state.commandApproval?.() ?? "unknown" }) };
   }
-  await waitForMemoryCredential(sessionId, state, signal);
+  await waitForMemoryCredential(sessionId, state, signal, connection);
+  connection?.throwIfAborted();
   const base = new URL(state.cpUrl);
   if (!request.path.startsWith("/") || request.path.startsWith("//") || request.path.includes("#")) {
     throw new Error("Agent Control relay path is invalid");

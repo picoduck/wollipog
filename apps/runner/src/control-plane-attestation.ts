@@ -186,6 +186,7 @@ export async function attestRunnerControlPlane(
 export async function waitForRunnerControlPlaneAttestation(
   options: ControlPlaneAttestationOptions & {
     wait?: (delayMs: number) => Promise<void>;
+    maxRetryMs?: number;
     onRetry?: (error: Error, delayMs: number) => void;
   },
 ): Promise<RunnerControlPlaneAttestation> {
@@ -198,7 +199,7 @@ export async function waitForRunnerControlPlaneAttestation(
       if (!(error instanceof ControlPlaneAttestationError) || !error.retryable) throw error;
       options.onRetry?.(error, delayMs);
       await wait(delayMs);
-      delayMs = Math.min(delayMs * 2, 30_000);
+      delayMs = Math.min(delayMs * 2, options.maxRetryMs ?? 30_000);
     }
   }
 }

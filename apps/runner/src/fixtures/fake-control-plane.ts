@@ -38,6 +38,7 @@ interface FakeControlPlane {
 // it runs with autoPong DISABLED, so it receives the runner's ws-level pings but never replies — the
 // exact half-open signature (socket readable as OPEN, peer silent) the runner must detect.
 export async function startFakeControlPlane(options: {
+  onRequest?: import("node:http").RequestListener;
   pongAfterPingCount?: number;
   manualRegistration?: boolean;
   protocolVersion?: (connection: number) => number;
@@ -58,6 +59,7 @@ export async function startFakeControlPlane(options: {
       }));
       return;
     }
+    if (options.onRequest) return options.onRequest(req, res);
     res.writeHead(404).end();
   });
   server.on("upgrade", (req, socket, head) => {
