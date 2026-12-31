@@ -58,7 +58,7 @@ if test "$3" = --automatic; then
     touch checking
     for n in $(seq 1 300); do test -e pause || break; sleep 0.1; done
   fi
-  echo ssh-auto-v1
+  if test -f detached; then echo ssh-auto-v2; else echo ssh-auto-v1; fi
   exit 0
 fi
 if test "$1" = --version; then echo ${legacy ? "ssh-tunnel-v1" : "ssh-tunnel-v2"}; exit 0; fi
@@ -79,7 +79,8 @@ fi
 digest=$(basename "$(dirname "$0")")
 case "$2" in
   status) ;;
-  install)
+  check) test -f detached && test -f available || { echo '{"ok":false,"reason":"user-manager-unavailable"}'; exit 1; } ;;
+  install|auto-install)
     test ! -e running && { test ${legacy} = true || test "$6" = "$4" || test "$6" = "$(cat credential)"; } || exit 1
     echo "$4" > credential
     echo "$digest" > installed
@@ -90,7 +91,7 @@ case "$2" in
     for n in $(seq 1 1000); do test -e request || break; sleep 0.02; done
     test ! -e request || exit 1
     if test "$2" = uninstall; then
-      rm -f installed
+      rm -f installed detached
       if test -e cut-after-uninstall; then exit 1; fi
     fi
     ;;
@@ -99,7 +100,9 @@ esac
 if test ! -e installed; then echo '{"ok":true,"installed":false,"running":false}'; exit 0; fi
 running=false
 if test -e running; then running=true; fi
-printf '{"ok":true,"installed":true,"running":%s,"credentialId":"%s","sha256":"%s"}' "$running" "$(cat credential)" "$(cat installed)"
+extra=""
+if test -f detached; then extra=',"detached":true,"pid":123,"generation":"fixture"'; fi
+printf '{"ok":true,"installed":true,"running":%s,"credentialId":"%s","sha256":"%s"%s}' "$running" "$(cat credential)" "$(cat installed)" "$extra"
 `;
     const digest = createHash("sha256").update(bytes).digest("hex");
     const remote = contentAddressedRunnerPath(digest);
@@ -287,9 +290,24 @@ exec /usr/bin/ssh ${prefix.join(" ")} "$@"
     await supervised();
     await resume("after rollback");
     rmSync(path("hide-agent"));
+    write("detached", "yes");
     await change(true);
     await ready(initial);
     await resume("after migration");
+    assert.match(await (await request("boxes")).text(), /"disconnectMode":"until_reboot"/);
+    const upgrade = () => request(machine + "/disconnect-mode", { when: "now", background: true, upgrade: true });
+    const pid = read("running");
+    const denied = await upgrade();
+    assert.equal(denied.status, 409);
+    assert.match(await denied.text(), /systemd user manager/);
+    assert.equal(read("running"), pid);
+    write("available", "yes");
+    const switched = await upgrade();
+    assert.ok(switched.ok, await switched.text());
+    await wait(async () => (await (await request("boxes")).text()).includes('"disconnectMode":"service"'));
+    await ready(initial);
+    assert.notEqual(read("running"), pid);
+    await resume("after service switch");
     const history = await (await request("sessions/" + sid + "/events")).text();
     for (const message of ["ask permission", "after reverse", "after rollback", "after migration"]) assert.ok(history.includes(message));
     return;

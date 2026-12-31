@@ -3901,13 +3901,13 @@ app.post("/api/boxes/:id/disconnect-mode", async (req, reply) => {
   const principal = requestHuman(req) ?? localApiPrincipal().principal;
   if (principal.role !== "owner" && principal.role !== "admin") return reply.code(403).send({ error: "Machine administrator required." });
   const id = (req.params as { id: string }).id;
-  const { background, when } = (req.body ?? {}) as Record<string, unknown>;
+  const { background, when, upgrade } = (req.body ?? {}) as Record<string, unknown>;
   if (typeof background !== "boolean" || (when !== "now" && when !== "idle" && when !== "cancel")) {
     return reply.code(400).send({ error: "Invalid change." });
   }
   const cfg = db.getBoxConfig(id);
   if (!cfg || !db.canAccessRunner(principal, cfg.runnerId)) return reply.code(404).send({ error: "Machine not found." });
-  const error = await orchestrator.changeMode(id, background, when);
+  const error = await orchestrator.changeMode(id, background, when, undefined, upgrade === true);
   if (error) return reply.code(409).send({ error });
   return { ok: true };
 });

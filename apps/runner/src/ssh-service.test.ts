@@ -4,6 +4,7 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSyn
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
+import { logLimit, runnerLog } from "./detached-ssh.js";
 import { defaultServiceHost } from "./service-cli.js";
 import { runSshService } from "./ssh-service.js";
 import { stageRunnerCredentialFile } from "./runner-credential-file.js";
@@ -197,6 +198,37 @@ for (const [command, reason] of Object.entries({
   refuse(command);
   assert.deepEqual(await run("install"), { ok: false, reason });
   assert.deepEqual(writes, []);
+});
+
+for (const [command, reason] of Object.entries({
+  systemctl: "user-manager-unavailable", "systemd-run": "cgroup-delegation-unavailable", "enable-linger": "linger-refused",
+})) test("automatic setup uses a private detached installation on " + reason, linux, async t => {
+  const { host, unit, dir, refuse } = fixture(t);
+  refuse(command);
+  const invoke = (...args: string[]) => runSshService(host, "/bin/bash", args);
+  const install = () => invoke("auto-install", box, credential, "ssh-tunnel", credential);
+  const result = await install();
+  assert.ok(result.ok && "detached" in result && result.detached && "reason" in result && result.reason === reason);
+  assert.equal(existsSync(unit), false);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  // A stale launch record containing another program's PID cannot prove liveness
+  // or authorize a signal. Stop succeeds and the test process keeps running.
+  writeFileSync(join(dir, "launch"), String(process.pid), { mode: 0o600 });
+  assert.deepEqual(await invoke("status", box), result);
+  assert.deepEqual(await invoke("stop", box, credential), result);
+  const log = join(dir, "runner.log");
+  const output = runnerLog(log);
+  for (let i = 0; i < 4; i++) output.log("a".repeat(logLimit + 1024));
+  for (const name of [log, log + ".1"]) {
+    assert.equal(statSync(name).size, logLimit);
+    assert.equal(statSync(name).mode & 0o077, 0);
+  }
+  refuse("");
+  host.execPath = host.execPath.replace(digest, "d".repeat(64));
+  const updated = await install();
+  assert.ok(updated.ok && "detached" in updated && updated.detached && "sha256" in updated && updated.sha256 === "d".repeat(64));
+  assert.deepEqual(await invoke("uninstall", box, credential), { ok: true, installed: false, running: false });
+  assert.deepEqual(readdirSync(dir), []);
 });
 
 test("failed enable leaves no new unit and restores the previous credential on refresh", linux, async t => {

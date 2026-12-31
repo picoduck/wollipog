@@ -29,6 +29,7 @@ import {
 } from "node:fs";
 import { createHash, randomInt, randomUUID } from "node:crypto";
 import { join } from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { pipeline } from "node:stream/promises";
 import { get as httpsGet } from "node:https";
 import { decideScopedBoxLifecycleForRunners } from "./box-lifecycle.js";
@@ -1494,10 +1495,11 @@ export class BoxOrchestrator {
     this.idleTimers.set(id, timer);
   }
 
-  async changeMode(id: string, background: boolean, when: "now" | "idle" | "cancel", ticket?: string) {
+  async changeMode(id: string, background: boolean, when: "now" | "idle" | "cancel", ticket?: string, upgrade = false) {
     const { db, hub } = this.deps;
     const cfg = db.getBoxConfig(id);
-    if (!cfg || this.stopping || !!cfg.service === background || cfg.service?.transition) return "Machine state changed.";
+    if (!cfg || this.stopping || cfg.service?.transition ||
+        (upgrade ? !cfg.service?.detached || !background || when !== "now" : !!cfg.service === background)) return "Machine state changed.";
     const queued = db.sshChange(id);
     if (when === "cancel" && queued) {
       clearTimeout(this.idleTimers.get(id));
@@ -1526,7 +1528,7 @@ export class BoxOrchestrator {
     if (!rt?.child || !rt.activeBinarySha256 || !runnerSupportsProtocol(hub.runnerProtocolVersion(cfg.runnerId), "sshModeChange")) {
       return "Connect and update the runner before changing this machine.";
     }
-    const operation = this.moveIdle(cfg, rt, rt.activeBinarySha256, ticket ?? null);
+    const operation = this.moveIdle(cfg, rt, rt.activeBinarySha256, ticket ?? null, upgrade);
     this.lifecycleOperations.set(id, operation);
     try { return await operation; }
     catch (error) {
@@ -1540,7 +1542,7 @@ export class BoxOrchestrator {
     } finally { this.lifecycleOperations.delete(id); }
   }
 
-  private async moveIdle(cfg: BoxConfig, rt: BoxRuntime, sha256: string, ticket: string | null) {
+  private async moveIdle(cfg: BoxConfig, rt: BoxRuntime, sha256: string, ticket: string | null, upgrade: boolean) {
     const { db, hub } = this.deps;
     const { boxId, runnerId, service } = cfg;
     const epoch = rt.epoch;
@@ -1561,7 +1563,11 @@ export class BoxOrchestrator {
     const path = contentAddressedRunnerPath(sha256);
     if (!await this.remoteRunnerMatches(cfg, sha256)) throw new ServiceTransportError("Cannot verify the running binary.");
     if (service) await checkInstalledService(cfg, path);
-    else await checkServiceSupport(cfg, path, this.deps.cpPort);
+    const allowDetached = !service && await checkServiceSupport(cfg, path, this.deps.cpPort);
+    if (upgrade) {
+      const checked = await serviceState(cfg, path, "check", service!.credentialId);
+      if (!checked.detached || !checked.running || checked.sha256 !== sha256) throw new Error("Detached runner changed.");
+    }
     const stamp = hub.dispatchStamp(runnerId);
     if (!await runnerIdle()) return wait;
     const runner = db.getRunner(runnerId);
@@ -1575,13 +1581,21 @@ export class BoxOrchestrator {
     hub.fenceSshLaunches(runnerId, true);
     try {
       if (service) {
-        db.bindBackgroundService(boxId, { ...service, transition: "remove" });
+        let switchCredential: string | undefined;
+        if (upgrade) {
+          const secret = this.deps.issueCredential(runnerId);
+          await this.deployTokenFile(cfg, secret);
+          if (changed()) return wait;
+          switchCredential = secret.credential.credentialId;
+        }
+        db.bindBackgroundService(boxId, { ...service, transition: "remove", switchCredential,
+          ...(upgrade ? { baseline: runnerHarnessReadiness(runner) } : {}) });
       } else {
         const baseline = runnerHarnessReadiness(runner);
         const secret = this.deps.issueCredential(runnerId);
         await this.deployTokenFile(cfg, secret);
         if (changed()) return wait;
-        db.bindBackgroundService(boxId, { lifecycle: true, port: cfg.sshPort, sha256,
+        db.bindBackgroundService(boxId, { lifecycle: true, allowDetached, port: cfg.sshPort, sha256,
           credentialId: secret.credential.credentialId, baseline, transition: "verify" });
       }
       rt.fallback = undefined;
@@ -2046,16 +2060,33 @@ export class BoxOrchestrator {
     rt.installingService = false;
     if (!this.live(rt, epoch)) return;
     if (state.sha256 != null && state.sha256 !== binding.sha256) throw new Error("Unexpected SSH service build.");
-    if (!state.running) state = await serviceState(cfg, path, "start");
+    const starting = !state.running;
+    if (starting) state = await serviceState(cfg, path, "start", state.detached ? binding.credentialId : undefined);
     if (state.sha256 != null && state.sha256 !== binding.sha256) throw new Error("Unexpected running SSH service build.");
     if (!state.running) throw new Error("SSH service did not start.");
     if (!this.live(rt, epoch)) return;
-    if (binding.installing) {
+    if (state.detached && (starting || binding.installing || binding.transition === "verify")) {
+      // The start command has exited and its independent SSH login is closed.
+      // Leave a gap before opening another login, then verify this exact process.
+      await delay(2000);
+      if (!this.live(rt, epoch)) return;
+      const after = await serviceState(cfg, path, "status");
+      if (!this.live(rt, epoch)) return;
+      if (!after.running || after.generation !== state.generation || after.pid !== state.pid) {
+        if (after.running || !after.installed || !after.detached) throw new Error("The detached SSH runner changed during setup.");
+        const reason = "The runner stopped after SSH logout. This machine may end background processes at logout.";
+        if (rt.trial) throw new Error(reason);
+        this.deps.db.bindBackgroundService(cfg.boxId, { ...binding, transition: "remove", reason });
+        return this.bootstrap(this.deps.db.getBoxConfig(cfg.boxId)!, rt, epoch, null);
+      }
+    }
+    if (binding.installing || state.detached !== !!binding.detached) {
       // The launch target can be a trial build, or recovery may already have
       // cleared a replacement. Only acknowledge startup on the durable binding.
       const persisted = this.deps.db.getBoxConfig(cfg.boxId)?.service;
       if (!persisted || persisted.credentialId !== binding.credentialId) return;
-      this.deps.db.bindBackgroundService(cfg.boxId, { ...persisted, installing: undefined });
+      this.deps.db.bindBackgroundService(cfg.boxId, { ...persisted, installing: undefined,
+        allowDetached: state.detached, detached: state.detached, reason: state.detached ? state.reason : undefined });
       this.deps.hub.boxChanged(cfg.boxId);
     }
     const args = await backgroundTunnel(cfg, this.deps.cpPort, await localSshSupportsStdinNull());
@@ -2084,6 +2115,11 @@ export class BoxOrchestrator {
         if (!await this.remoteRunnerMatches(cfg, sha256)) throw new Error("Cannot verify the installed runner.");
         await serviceState(cfg, contentAddressedRunnerPath(sha256), "uninstall", credentialId);
         if (!this.live(rt, epoch)) return;
+        if (cfg.service.switchCredential) {
+          this.deps.db.bindBackgroundService(cfg.boxId, { lifecycle: true, allowDetached: true, sha256,
+            port: cfg.sshPort, credentialId: cfg.service.switchCredential, baseline: cfg.service.baseline, transition: "verify" });
+          return this.bootstrap(this.deps.db.getBoxConfig(cfg.boxId)!, rt, epoch, null);
+        }
         this.deps.db.holdDesktopRunner(cfg.boxId, sha256);
         this.deps.db.setSshReason(cfg.boxId, reason ?? "Background operation was turned off.");
         this.deps.db.clearBackgroundService(cfg.boxId, cfg.sshPort);
@@ -2117,10 +2153,11 @@ export class BoxOrchestrator {
       }
       rt.activeBinaryVerified = binaryReadiness.kind === "verified";
       rt.activeBinarySha256 = binaryReadiness.sha256;
+      let allowDetached = false;
       if (rt.installingService) {
         try {
           if (!triple.includes("-linux-") || !binaryReadiness.sha256) throw new ServiceUnavailable("A verified Linux runner is required.");
-          await checkServiceSupport(cfg, binaryReadiness.runnerPath, this.deps.cpPort);
+          allowDetached = await checkServiceSupport(cfg, binaryReadiness.runnerPath, this.deps.cpPort);
         } catch (error) {
           if (!(error instanceof ServiceUnavailable)) throw error;
           this.deps.db.setSshReason(cfg.boxId, error.message);
@@ -2139,7 +2176,7 @@ export class BoxOrchestrator {
       if (!fresh) return;
       if (rt.installingService && binaryReadiness.sha256) {
         stage = "install";
-        const service = { installing: true as const, lifecycle: true, sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
+        const service = { installing: true as const, allowDetached, lifecycle: true, sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
         this.deps.db.bindBackgroundService(cfg.boxId, service);
         await this.joinService({ ...fresh, service }, rt, epoch);
         return;

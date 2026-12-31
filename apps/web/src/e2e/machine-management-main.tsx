@@ -535,6 +535,8 @@ if (sshState && runner) {
   };
   if (fixtureParams.has("background") || fixtureParams.has("supervised")) {
     box.disconnectMode = fixtureParams.has("untilReboot") ? "until_reboot" : box.background ? "service" : "supervised";
+    if (fixtureParams.has("untilReboot")) box.disconnectReason = "The systemd user manager is unavailable.";
+    if (fixtureParams.has("logout")) box.disconnectReason = "The runner stopped after SSH logout. This machine may end background processes at logout.";
     if (fixtureParams.has("waiting")) box.modeChange = "waiting";
     runner.os = "linux";
     box.triple = "x86_64-unknown-linux-gnu";

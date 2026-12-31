@@ -1106,14 +1106,16 @@ test("background setup reserves ownership before install and only falls back on 
   const path = process.env.PATH;
   t.after(() => { process.env.PATH = path; rmSync(dir, { recursive: true, force: true }); });
   process.env.PATH = dir + ":" + path;
-  for (const outcome of ["refused", "uncertain", "installed"]) {
+  for (const outcome of ["refused", "uncertain", "installed", "logout"]) {
     const db = ControlPlaneDb.open(":memory:");
     const id = "box-0123abcd";
     db.createBox({ boxId: id, runnerId: id, sshTarget: "fixture.invalid", sshPort: 2222,
       workspaces: [{ id: "home", name: "home", path: "." }], autoReconnect: false,
       runnerDataDir: managedBoxRunnerDataDir(id), now: 1 });
     const orchestrator = new BoxOrchestrator({
-      db, hub: { boxChanged() {} } as unknown as Hub, cpPort: 4317, backgroundSsh: true,
+      db, hub: { boxChanged() {
+        if (outcome === "logout") assert.notEqual(db.getBox(id)?.disconnectMode, "until_reboot");
+      }, fenceSshLaunches() {} } as unknown as Hub, cpPort: 4317, backgroundSsh: true,
       issueCredential: makeManagedBoxRunnerCredentialIssuer(db),
       resolveBinary: async () => { throw new Error("fixture already deployed"); },
     });
@@ -1138,15 +1140,24 @@ test("background setup reserves ownership before install and only falls back on 
     writeFileSync(join(dir, "ssh"), `#!/bin/sh
 for arg do command=$arg; done
 case "$command" in
-  *--version*) echo ssh-auto-v1 ;;
-  *"--ssh-service status"*) echo '{"ok":true,"installed":false,"running":false}' ;;
+  *--version*) echo ${outcome === "logout" ? "ssh-auto-v2" : "ssh-auto-v1"} ;;
+  *"--ssh-service status"*)
+    if test -f "$(dirname "$0")/logout"; then
+      echo '{"ok":true,"installed":true,"detached":true,"running":false,"credentialId":"'$(cat "$(dirname "$0")/credential")'"}'
+    else echo '{"ok":true,"installed":false,"running":false}'; fi ;;
+  *"--ssh-service auto-install"*)
+    touch "$(dirname "$0")/logout"
+    echo '{"ok":true,"installed":true,"detached":true,"running":false,"credentialId":"'$(cat "$(dirname "$0")/credential")'"}' ;;
+  *"--ssh-service uninstall"*)
+    rm "$(dirname "$0")/logout"
+    echo '{"ok":true,"installed":false,"running":false}' ;;
   *"--ssh-service install"*)
     case ${outcome} in
       refused) echo '{"ok":false,"reason":"linger-refused"}'; exit 1 ;;
       uncertain) exit 255 ;;
       installed) echo '{"ok":true,"installed":true,"running":false,"credentialId":"'$(cat "$(dirname "$0")/credential")'"}' ;;
     esac ;;
-  *"--ssh-service start"*) echo '{"ok":true,"installed":true,"running":true,"credentialId":"'$(cat "$(dirname "$0")/credential")'"}' ;;
+  *"--ssh-service start"*) echo '{"ok":true,"installed":true,"running":true,"detached":${outcome === "logout"},"pid":100,"generation":"initial","credentialId":"'$(cat "$(dirname "$0")/credential")'"}' ;;
   *"id -u"*) echo 1000 ;;
   true) exit 0 ;;
   *) exit 2 ;;
@@ -1154,9 +1165,13 @@ esac
 `, { mode: 0o700 });
     await harness.bootstrap(db.getBoxConfig(id)!, runtime, 1, null);
     const port = db.raw().prepare("SELECT ssh_port FROM boxes").get()?.ssh_port;
-    assert.equal(port, outcome === "refused" ? 2222 : 0);
+    assert.equal(port, outcome === "refused" || outcome === "logout" ? 2222 : 0);
     assert.equal(launches.length, outcome === "uncertain" ? 0 : 1, db.getBox(id)?.lastError ?? outcome);
-    if (outcome === "refused") {
+    if (outcome === "logout") {
+      assert.equal(db.getBox(id)?.disconnectMode, "supervised");
+      assert.match(db.getBox(id)?.disconnectReason ?? "", /SSH logout/);
+      assert.equal(launches[0]![7], undefined);
+    } else if (outcome === "refused") {
       assert.equal(launches[0]![7], undefined);
       orchestrator.onRunnerRegistered(id, runtime.activeCredentialId!);
       assert.match(db.getBox(id)?.connectionNotice ?? "", /run after logout/);

@@ -51,6 +51,13 @@ for (const width of [320, 393, 1280]) test(`SSH disconnect settings are keyboard
     await page.goto(`/machine-management-e2e.html?ssh=online&busy&${query}&${DESIGN_WORKSTATION}`);
     const region = page.getByRole("region", { name: "When Disconnected" });
     await expect(region.getByRole("status")).toContainText(label);
+    if (query.includes("untilReboot")) {
+      await expect(region.getByRole("status")).toContainText("systemd user manager");
+      await expectNoHorizontalOverflow(region);
+      const upgrade = region.getByRole("button", { name: "Switch to User Service" });
+      await upgrade.click();
+      await expect(region.getByRole("alert")).toContainText("Wait for work to finish");
+    }
     const button = region.getByRole("button", { name: action });
     await button.press("Enter");
     await expect(button).toHaveAttribute("aria-expanded", "true");

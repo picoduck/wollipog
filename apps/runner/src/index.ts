@@ -31,7 +31,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import { homedir, hostname } from "node:os";
 import { createHash, randomUUID } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { CampaignLaunchInspections } from "./campaign-launch-inspection.js";
 import WebSocket from "ws";
@@ -420,7 +420,7 @@ function detectOs(): OS {
 const parsed = parseArgs(process.argv.slice(1));
 if (parsed.showVersion) {
   const background = process.argv[2] === "--version" && process.argv[3] === "--background-ssh";
-  console.log(background ? process.argv[4] === "--automatic" ? "ssh-auto-v1" : "ssh-tunnel-v2" : VERSION);
+  console.log(background ? process.argv[4] === "--automatic" ? "ssh-auto-v2" : "ssh-tunnel-v2" : VERSION);
   process.exit(0);
 }
 
@@ -468,6 +468,12 @@ if (process.env.WOLLIPOG_SSH_SUPERVISED === "1") {
   });
 }
 // Reserved for the background service. No supervised bootstrap selects this transport.
+const generation = process.env.WOLLIPOG_DETACHED_LAUNCH;
+delete process.env.WOLLIPOG_DETACHED_LAUNCH;
+if (generation && config.controlPlaneUrl === "ssh-tunnel" && tokenFile) {
+  const { serveDetached } = await import("./detached-ssh.js");
+  await serveDetached(config.runnerId, dirname(tokenFile), generation, () => onSshTransportClosed());
+}
 const tunnel = config.controlPlaneUrl === "ssh-tunnel" ? await startPrivateSshTunnel(config.runnerId) : null;
 if (tunnel) config = { ...config, controlPlaneUrl: tunnel.controlPlaneUrl };
 validateControlPlaneUrl(config.controlPlaneUrl, allowInsecureTransport);
