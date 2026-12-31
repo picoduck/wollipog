@@ -39,21 +39,76 @@ const OTHER_MESSAGE_MAX_CHARS = 3_000;
 const SCAN_PAGES = 20;
 const SCAN_PAGE_EVENTS = 200;
 
-/** The events that make up the conversation's text. */
-const isMessage = ({ payload }: StoredEvent): boolean => payload.kind === "user_message" ||
-  payload.kind === "agent_message" && !payload.parentToolUseId || payload.kind === "agent_response_completed";
+/** The end of `text` that an excerpt can use. */
+const end = (text: string): string => text.slice(-EXCERPT_MAX_CHARS);
+/** A slice would keep the whole text it was taken from in memory. */
+const copy = (text: string): string => Buffer.from(text, "utf16le").toString("utf16le");
 
-const hasText = ({ payload }: StoredEvent, kind: "user_message" | "agent_message"): boolean =>
-  payload.kind === kind && payload.text.trim() !== "";
+/** What an event adds to the conversation's text, and nothing else of it: events can be megabytes. */
+interface Part {
+  /** None for the end of a response. */
+  role?: ConversationMessage["role"];
+  text: string;
+  final: boolean;
+}
 
-/** Without what no excerpt can use, so that a long search keeps little: after the last text from the agent,
- * only the person's newest messages with text count. `events` must reach the conversation's end, since
- * an agent's blank text matters when more of its reply follows. */
-function usable(events: readonly StoredEvent[]): StoredEvent[] {
-  let reply = events.length;
-  while (reply > 0 && !hasText(events[reply - 1]!, "agent_message")) reply--;
-  return [...events.slice(0, reply),
-    ...events.slice(reply).filter((event) => hasText(event, "user_message")).slice(-EXCERPT_MAX_MESSAGES)];
+function partOf({ payload }: StoredEvent): Part | undefined {
+  if (payload.kind === "agent_response_completed") return { text: "", final: false };
+  if (payload.kind !== "user_message" && (payload.kind !== "agent_message" || payload.parentToolUseId)) return undefined;
+  let { text } = payload;
+  if (text.length > EXCERPT_MAX_CHARS) {
+    // Blank text at the end counts when more of the message follows, but takes no room from the rest.
+    const said = text.trimEnd();
+    text = copy(end(said) + end(text.slice(said.length)));
+  }
+  return payload.kind === "user_message" ? { role: "user", text, final: false } : { role: "assistant", text, final: payload.final === true };
+}
+
+/** The end of a conversation, put together backwards, so that it holds only what an excerpt can use however
+ * long the conversation is. Everything the agent said between two of the person's messages is one reply. */
+class ConversationEnd {
+  readonly messages: ConversationMessage[] = [];
+  /** The text read before belongs to another part of the reply than what comes now. */
+  private closed = true;
+  /** The text read before was complete, and replaces the streamed text that comes now. */
+  private replaces = false;
+  /** Blank text between the two. */
+  private space = "";
+
+  prepend({ role, text, final }: Part): void {
+    if (role !== "assistant" || final) {
+      this.closed = true;
+      this.replaces = false;
+      this.space = "";
+    }
+    const said = text.trim() !== "";
+    // Of the messages after the agent's last reply, only the newest count.
+    if (role === "user" && said && (this.hasReply() || this.messages.length < EXCERPT_MAX_MESSAGES)) {
+      this.messages.unshift({ role, text: text.trim() });
+    }
+    if (role !== "assistant" || this.replaces) return;
+    if (!said) {
+      if (!this.closed) this.space = copy(end(text + this.space));
+      return;
+    }
+    const reply = this.messages[0];
+    if (reply?.role !== "assistant") this.messages.unshift({ role, text: text.trimEnd() });
+    else if (reply.text.length < EXCERPT_MAX_CHARS) {
+      reply.text = copy(end(this.closed ? `${text.trimEnd()}\n\n${reply.text}` : text + this.space + reply.text));
+    }
+    this.closed = false;
+    this.replaces = final;
+    this.space = "";
+  }
+
+  hasReply(): boolean {
+    return this.messages.some(({ role }) => role === "assistant");
+  }
+
+  /** The oldest message may have begun before what was read, so it isn't counted. */
+  complete(): boolean {
+    return this.messages.length > EXCERPT_MAX_MESSAGES && this.messages.slice(1).some(({ role }) => role === "assistant");
+  }
 }
 
 interface ConversationHistory {
@@ -64,44 +119,34 @@ interface ConversationHistory {
 /** The end of a session's conversation, read backwards so a long history costs no more than a short one.
  * The runner's other work gets its turn between two reads. */
 export async function recentConversation(store: ConversationHistory, sessionId: string, signal?: AbortSignal): Promise<ConversationMessage[]> {
-  let end = store.usageHistoryTail(sessionId).seq;
-  let events: StoredEvent[] = [];
-  let messages: ConversationMessage[] = [];
+  const conversation = new ConversationEnd();
+  let before = store.usageHistoryTail(sessionId).seq;
   /** From the first read on, so that history replaced between two of them fails the next. */
   let frozen: { logEpoch: number; throughSeq: number } | undefined;
-  // One message more than is used, since the oldest may have begun before what was read.
-  const enough = (scanned: number) => messages.some(({ role }) => role === "assistant") &&
-    (scanned >= SCAN_PAGES || messages.length > EXCERPT_MAX_MESSAGES);
-  for (let scanned = 0; end > 0 && !enough(scanned); scanned++) {
-    const start = Math.max(0, end - SCAN_PAGE_EVENTS);
-    const window: StoredEvent[] = [];
+  for (let scanned = 0; before > 0 && !(scanned >= SCAN_PAGES && conversation.hasReply()); scanned++) {
+    const start = Math.max(0, before - SCAN_PAGE_EVENTS);
+    const parts: Part[] = [];
     // A page is also bounded in bytes, so one window can take several.
-    for (let afterSeq = start; afterSeq < end;) {
+    for (let afterSeq = start; afterSeq < before;) {
       if (frozen) await new Promise((resolve) => { setImmediate(resolve); });
       if (signal?.aborted) return [];
-      const page = store.readEventPage(sessionId, { afterSeq, limit: end - afterSeq, ...frozen });
+      const page = store.readEventPage(sessionId, { afterSeq, limit: before - afterSeq, ...frozen });
       if (!page.ok) throw new Error(`conversation history could not be read: ${page.code}`);
       frozen ??= { logEpoch: page.page.logEpoch, throughSeq: page.page.throughSeq };
-      window.push(...page.events.filter((event) => event.seq <= end && isMessage(event)));
+      for (const event of page.events) {
+        const part = event.seq <= before ? partOf(event) : undefined;
+        if (part) parts.push(part);
+      }
       if (!page.page.hasMore || page.page.nextAfterSeq <= afterSeq) break;
       afterSeq = page.page.nextAfterSeq;
     }
-    events = usable([...window, ...events]);
-    end = start;
-    messages = joinReplies(conversationMessages(events));
+    for (const part of parts.reverse()) {
+      conversation.prepend(part);
+      if (conversation.complete()) return conversation.messages;
+    }
+    before = start;
   }
-  return messages;
-}
-
-/** Everything the agent said between two of the person's messages is one reply. */
-function joinReplies(messages: readonly ConversationMessage[]): ConversationMessage[] {
-  const joined: ConversationMessage[] = [];
-  for (const message of messages) {
-    const last = joined.at(-1);
-    if (last?.role === "assistant" && message.role === "assistant") last.text = `${last.text}\n\n${message.text}`;
-    else joined.push({ ...message });
-  }
-  return joined;
+  return conversation.messages;
 }
 
 /** JSON keeps every message's bounds whatever its text says, and escaping `<` keeps the text from

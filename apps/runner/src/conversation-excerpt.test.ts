@@ -3,7 +3,9 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
 import type { SessionEventPayload } from "@wollipog/protocol";
+import { spawnSync } from "@wollipog/test-support/bounded-child-process";
 import {
   conversationMessages, encodedExcerpt, EXCERPT_MAX_CHARS, EXCERPT_MAX_MESSAGES, excerptPrompt, recentConversation, type ConversationMessage,
 } from "./conversation-excerpt.js";
@@ -148,6 +150,46 @@ test("a conversation reads the same however its events are divided into reads", 
       assert.deepEqual(await recentConversation(history([REPLY[0], ...spaced, ...tools(after)], perPage), "s"), [user("Fix it"), agent("Two words")]);
     }
   }
+});
+
+test("a reply is read to its start, or to what an excerpt can use of it, before the search ends", async () => {
+  const later = Array.from({ length: EXCERPT_MAX_MESSAGES }, (_, i) => ({ kind: "user_message", text: `later ${i}` }));
+  const said = (texts: string[]) => texts.map((text) => ({ kind: "agent_message", text }));
+  // The step of 200 events begins between the reply's two updates.
+  const [first] = decode(encodedExcerpt(await recentConversation(history([REPLY[0], ...said(["Start ", "end."]), ...tools(190), ...later]), "s")));
+  assert.equal(first!.text, "Start end.");
+  const long = await recentConversation(history([REPLY[0], ...said([...Array.from({ length: 900 }, () => "word ".repeat(100)), "end."])]), "s");
+  assert.ok(long.at(-1)!.text.length <= EXCERPT_MAX_CHARS && long.at(-1)!.text.endsWith("word word end."), `${long.at(-1)!.text.length}`);
+  assert.ok(decode(encodedExcerpt(long)).at(-1)!.text.startsWith("…"));
+});
+
+test("events far larger than the memory there is are read without being kept", () => {
+  // 160 MiB in every case, three events a read, in a process that has 64.
+  const script = `
+    import { recentConversation } from ${JSON.stringify(new URL("./conversation-excerpt.ts", import.meta.url).href)};
+    const big = (text, blank) => (blank ? text + " ".repeat(2 << 20) : "x".repeat(2 << 20) + text);
+    for (const make of [
+      (seq) => ({ kind: "user_message", text: big("ask " + seq) }),
+      (seq) => ({ kind: "user_message", text: big("ask " + seq, true) }),
+      (seq) => ({ kind: "agent_message", text: big("say " + seq) }),
+      (seq) => ({ kind: "agent_message", text: big("say " + seq, true), final: true }),
+      () => ({ kind: "agent_message", text: big("", true) }),
+    ]) {
+      const throughSeq = 81;
+      const messages = await recentConversation({
+        usageHistoryTail: () => ({ seq: throughSeq }),
+        readEventPage(_id, { afterSeq, limit }) {
+          const events = Array.from({ length: Math.min(3, limit) }, (_, i) => afterSeq + i + 1).map((seq) => ({ seq, ts: 1,
+            payload: seq === throughSeq ? { kind: "agent_message", text: "Done." } : JSON.parse(JSON.stringify(make(seq))) }));
+          const nextAfterSeq = events.at(-1).seq;
+          return { ok: true, events, page: { logEpoch: 1, throughSeq, nextAfterSeq, hasMore: nextAfterSeq < throughSeq } };
+        },
+      }, "s");
+      if (!messages.at(-1).text.endsWith("Done.")) throw new Error("the last reply is missing");
+    }`;
+  const child = spawnSync(process.execPath, ["--max-old-space-size=64", "--import", "tsx", "--input-type=module", "-e", script],
+    { encoding: "utf8", cwd: fileURLToPath(new URL("..", import.meta.url)) });
+  assert.equal(child.status, 0, child.stderr.slice(-2_000));
 });
 
 test("a conversation that begins with an empty final update is still read", () => {
