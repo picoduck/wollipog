@@ -300,6 +300,115 @@ test("pre-catch-up runner keeps the ordinary permission wire", t => {
   assert.ok(permission && !("occurrenceId" in permission));
 });
 
+test("recovered permission policy uses the active turn and new cost even after a provisional stop", t => {
+  const { db, hub, svc } = fixture();
+  t.after(() => db.close());
+  const sent: ControlPlaneToRunner[] = [];
+  hub.attachRunner("r", { send(data: string) { sent.push(JSON.parse(data)); } }, PROTOCOL_VERSION);
+  for (const effect of ["ask", "deny"] as const) {
+    assert.ok(svc.upsertGovernancePolicy({ policyId: effect, name: effect, priority: 10,
+      enabled: true, effect, scope: { toolName: effect },
+      conditions: { minCostUsd: 5, statuses: ["running"], ...(effect === "ask" ? { humanRequired: true } : {}) } }).ok);
+  }
+  const cached = ["ask", "deny"].map(id => ({ ...base, id, status: "idle" as const, costUsd: 1 }));
+  svc.hydrateRunnerSessions("r", cached);
+  const waiting = cached.map(s => ({ ...s, costUsd: 6, status: "input_required" as const,
+    pendingApproval: { ...ask, occurrenceId: "request_" + s.id, context: { toolName: s.id } } }));
+  svc.applySessionRuntimeUpdates("r", [waiting[1]!]);
+  assert.equal(db.getSession("deny")?.pendingApproval, null);
+  assert.deepEqual(sent.filter(m => m.type === "resolve_permission").map(m => m.optionId), [null]);
+  svc.failRunnerSessions("r");
+  assert.equal(db.getSession("ask")?.status, "stopped");
+  svc.hydrateRunnerSessions("r", [waiting[0]!, cached[1]!]);
+  svc.applySessionRuntimeUpdates("r", [waiting[0]!]);
+  const card = db.getSession("ask")?.pendingApproval;
+  assert.equal(card?.governancePolicyId, "ask");
+  assert.equal(card?.humanRequired, true);
+});
+
+test("count rules and live requests wait for unread pages without reviving resolved occurrences", async t => {
+  const { db, hub, svc, pushes } = fixture();
+  t.after(() => db.close());
+  const sent: ControlPlaneToRunner[] = [];
+  const prefix = Array.from({ length: 401 }, (_, i): SessionEventPayload =>
+    ({ kind: "tool_call", toolCallId: String(i), title: "Read", status: "completed" }));
+  const permission = { kind: "permission_request", ...ask, context: { toolName: "Read" } } as const;
+  const question = { kind: "question_request" as const, requestId: "question", occurrenceId: "q1",
+    questions: [{ id: "q", header: "Choice", question: "Pick", options: [{ label: "Yes" }] }] };
+  const events: Record<string, SessionEventPayload[]> = {
+    inventory: [...prefix, permission], denied: [...prefix, { ...permission, context: { toolName: "Write" } }],
+    live: [...prefix], question: [...prefix], replaced: [...prefix], resolved: [...prefix], allowed: [...prefix],
+  };
+  const socket = { send(data: string) {
+    const message = JSON.parse(data) as ControlPlaneToRunner;
+    sent.push(message);
+    if (message.type !== "session_history_page") return;
+    const { afterSeq, requestId, sessionId, limit } = message;
+    const throughSeq = message.throughSeq ?? events[sessionId]!.length;
+    const page = events[sessionId]!.slice(afterSeq, Math.min(throughSeq, afterSeq + limit))
+      .map((payload, i) => ({ seq: afterSeq + i + 1, ts: afterSeq + i + 10, payload }));
+    setImmediate(() => hub.resolveRunnerRequest({ type: "session_history_page_result", requestId, sessionId,
+      ok: true, events: page, page: { logEpoch: 1, throughSeq, nextAfterSeq: afterSeq + page.length,
+        hasMore: afterSeq + page.length < throughSeq } }, "r"));
+  } };
+  hub.attachRunner("r", socket, PROTOCOL_VERSION);
+  for (const effect of ["ask", "deny", "allow"] as const) {
+    assert.ok(svc.upsertGovernancePolicy({ policyId: effect, name: effect, priority: 10,
+      enabled: true, effect, scope: { toolName: effect === "ask" ? "Read" : effect === "deny" ? "Write" : "List" },
+      conditions: { minToolCalls: 400, ...(effect === "ask" ? { humanRequired: true } : {}) } }).ok);
+  }
+  const sessions = Object.keys(events).map(id => ({ ...base, id, config: {}, historyEpoch: 1 }));
+  svc.hydrateRunnerSessions("r", sessions);
+  const inventory = sessions.map((s): SessionSnapshot => {
+    const last = events[s.id]!.at(-1)!;
+    return { ...s, seq: events[s.id]!.length, ...(last.kind === "permission_request" ?
+      { status: "input_required", pendingApproval: { ...ask, context: last.context } } : {}) };
+  });
+  svc.hydrateRunnerSessions("r", inventory.map(s => ({ ...s, seq: 0, historyEpoch: undefined })));
+  assert.equal(db.getSession("inventory")?.pendingApproval, null);
+  svc.applySessionRuntimeUpdates("r", inventory);
+  await turn();
+  const firstPage = sent.find(m => m.type === "session_history_page");
+  assert.equal(firstPage?.throughSeq, inventory[0]!.seq);
+  for (const id of ["inventory", "denied"]) assert.equal(db.getSession(id)?.pendingApproval, null);
+  for (const id of ["live", "question", "resolved", "replaced", "allowed"]) {
+    const payload = id === "question" || id === "resolved" ? question :
+      id === "allowed" ? { ...permission, context: { toolName: "List" } } : permission;
+    const tail = events[id]!.push(payload);
+    svc.onSessionEvent(id, payload, tail, 500, "r");
+    if (id === "resolved") {
+      const resolution = { kind: "question_resolved" as const, requestId: "question", occurrenceId: "q1", answered: false };
+      svc.onSessionEvent(id, resolution, events[id]!.push(resolution), 501, "r");
+    }
+    if (id === "replaced") svc.applySessionRuntimeUpdate("r", { ...base, id, historyEpoch: 1, seq: tail });
+  }
+  for (let pass = 0; pass < 2; pass++) {
+    await Promise.all(sessions.map(s => svc.hydrateHistory(s.id, { force: true })));
+    for (const id of ["inventory", "live"]) {
+      const card = db.getSession(id)?.pendingApproval;
+      assert.equal(card?.occurrenceId, ask.occurrenceId);
+      assert.equal(card?.humanRequired, true);
+      assert.equal(card?.governancePolicyId, "ask");
+    }
+    assert.equal(db.getSession("question")?.pendingApproval?.occurrenceId, "q1");
+    for (const id of ["denied", "resolved", "replaced", "allowed"]) assert.equal(db.getSession(id)?.pendingApproval, null);
+    assert.deepEqual(sent.filter(m => m.type === "resolve_permission").map(m => [m.sessionId, m.optionId]).sort(),
+      [["allowed", "allow"], ["denied", null]]);
+    assert.equal(pushes.length, 3);
+  }
+  // The old connection's history reply can still arrive after replacement.
+  // Its live permission must not be answered through the new connection.
+  const next = { ...permission, occurrenceId: "new", context: { toolName: "List" } };
+  events.allowed!.push({ kind: "agent_message", text: "next turn" }, next);
+  svc.onSessionEvent("allowed", next, events.allowed!.length, 600, "r");
+  await turn();
+  hub.attachRunner("r", { ...socket }, PROTOCOL_VERSION);
+  await svc.hydrateHistory("allowed");
+  assert.equal(db.getHydratedSeq("allowed"), events.allowed!.length);
+  assert.equal(db.getSession("allowed")?.pendingApproval, null);
+  assert.equal(sent.filter(m => m.type === "resolve_permission").length, 2);
+});
+
 test("negotiated history resumes after a mid-page disconnect and matches uninterrupted ingestion", async t => {
   const ids = ["one", "two", "three"];
   const events = [...Array.from({ length: 720 }, (_, i): SessionEventPayload => ({ kind: "agent_message", text: String(i) })),

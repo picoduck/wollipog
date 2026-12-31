@@ -222,6 +222,10 @@ gives its history priority. The runner discards the old connection's message que
 control plane confirms this mode. Earlier control planes and supervised machines keep their
 existing reconnect behavior.
 
+When a policy depends on tool counts, an approval waits for the missing history so the
+control plane can check the full count. Requests that arrive during catch-up appear once
+the control plane catches up, unless they have already been resolved or withdrawn.
+
 An approval can be answered as soon as it appears. The control plane retains an unconfirmed
 answer for that exact request until the runner acknowledges it or reports it gone. Secret
 answers are never saved for retry. If the connection drops before one reaches the runner,
