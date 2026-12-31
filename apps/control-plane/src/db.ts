@@ -16571,7 +16571,8 @@ export class ControlPlaneDb {
   backgroundPolicyTargets(runnerId: string, sessionId?: string) {
     return this.stmt(`SELECT id, workspace_id, agent_id, parent_session_id IS NOT NULL
         OR session_role='orchestrator' AS campaign FROM sessions
-      WHERE runner_id=? AND (? IS NULL OR id=?) AND archived=0`)
+      WHERE runner_id=? AND archived=0 AND
+        ((? IS NULL AND status NOT IN ('completed','failed','stopped')) OR id=?)`)
       .all(runnerId, sessionId ?? null, sessionId ?? null) as Array<{
         id: string; workspace_id: string | null; agent_id: string | null; campaign: number | null;
       }>;

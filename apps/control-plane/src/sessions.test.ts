@@ -7428,6 +7428,33 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
     return { db, hub, svc, parent: parent.data, child, createChild, arm, receipt, permission, runnerEvent };
   };
 
+  for (const effect of ["ask", "deny"] as const) {
+    await t.test("a disconnected armed command must still honor " + effect + " on replay", async () => {
+      const { db, hub, svc, child, arm, permission } = setup();
+      try {
+        db.isBackgroundRunner = () => true;
+        const armed = await arm(1140);
+        assert.ok(svc.upsertGovernancePolicy({
+          policyId: "protect-merge", name: "Protect Merge", priority: 100, enabled: true,
+          effect, scope: { toolName: "commandExecution" },
+          ...(effect === "ask" ? { conditions: { humanRequired: true } } : {}),
+        }).ok);
+        svc.onSessionEvent(child.id, { ...permission(armed.command), disconnectedPolicy: "awaiting" });
+        const resolutions = hub.sentOfType("resolve_permission");
+        if (effect === "ask") {
+          assert.equal(resolutions.length, 0);
+          const approval = db.getSession(child.id)?.pendingApproval;
+          assert.equal(approval?.humanRequired, true);
+          assert.equal(approval?.governancePolicyId, "protect-merge");
+          assert.equal(parentControlRequestEligible("questions_and_approvals", approval!), false);
+        } else {
+          assert.deepEqual(resolutions.map(r => r.optionId), [null]);
+        }
+        assert.equal(db.workflowDecisionByOccurrence(armed.decision.occurrenceId)?.status, "approved");
+      } finally { db.close(); }
+    });
+  }
+
   await t.test("exact Guardian and existing permission paths each consume only once", async () => {
     const { db, hub, svc, child, arm, receipt, permission } = setup();
     try {
@@ -17587,6 +17614,11 @@ test("background hook parity, disconnected asks and receipt idempotency across r
   db.registerRunner(runnerMeta(), Date.now(), 450);
   assert.equal(actual.backgroundApprovalSnapshots(RUNNER_ID), undefined);
   db.registerRunner(runnerMeta(), Date.now(), PROTOCOL_VERSION);
+  const finished = seedSession(svc, hub);
+  db.updateSessionStatus(finished, "stopped", Date.now());
+  assert.deepEqual(actual.backgroundApprovalSnapshots(RUNNER_ID)?.map(rule => rule.sessionId), [id]);
+  assert.equal(actual.backgroundApprovalSnapshots(RUNNER_ID, finished)?.[0]?.sessionId, finished,
+    "explicit restart refreshes the snapshot even before the session is marked running");
   const engine = new BackgroundPolicies(root, {
     readMeta: () => ({ status: "running", costUsd: 0 } as SessionMeta), toolCallIds: () => [],
   }, () => false);
@@ -17608,6 +17640,12 @@ test("background hook parity, disconnected asks and receipt idempotency across r
     for (let i = 0; i < 20; i++) assert.equal(engine.hook(id, request(effect + i)).decision, expected?.decision);
     assert.equal(engine.hook(id, { ...request("tampered"), policies: [] }).decision, "deny");
   }
+  const slowProbe = new BackgroundPolicies(root, {
+    readMeta: () => ({ status: "running", costUsd: 0 } as SessionMeta), toolCallIds: () => [],
+  }, () => true);
+  slowProbe.update({ sessionId: id, campaign: false, policies: [] });
+  assert.equal(slowProbe.hook(id, request("busy")).decision, "ask",
+    "an HTTP probe deadline alone does not authorize a local decision");
   const ask = engine.hook(id, request("wait"));
   assert.equal(ask.decision, "ask");
   const poll = { ...request("wait"), approvalRequestId: ask.approvalRequestId };

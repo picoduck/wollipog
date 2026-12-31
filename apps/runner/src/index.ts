@@ -1363,10 +1363,9 @@ tunnel?.setPolicyHook((id, token, unreachable) => {
   if (!isCurrentPolicyHookCredential(claudeHookHost.configDir, id, hash)) {
     return () => ({ decision: "deny", reason: "Unknown policy hook credential." });
   }
-  // A failed preflight did not dispatch the POST. Retire a half-open WebSocket first,
-  // so a subsequent rejoin must refresh rules and drain the receipts.
-  if (unreachable) ws?.terminate();
-  if (backgroundPolicies.intercept(id)) return body => backgroundPolicies.hook(id, body);
+  // A slow HTTP probe is not proof that the WebSocket died. While registered the
+  // hook only waits. Let heartbeat or socket loss establish the outage.
+  if (unreachable || backgroundPolicies.intercept(id)) return body => backgroundPolicies.hook(id, body);
 }, id => !!backgroundPolicies?.has(id));
 // Full Control screens resolved targets against the directories this runner knows hold
 // credentials (#2940). Read on each request, so accounts added at runtime are covered.
@@ -3041,7 +3040,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       if (ws) startHeartbeat(ws, msg.heartbeatIntervalMs);
       if (msg.backgroundApprovalSnapshots && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundApprovalPolicies")) {
         // Dedicated durable receipts precede buffered provider permission events.
-        backgroundPolicies?.replay(message => ws!.send(JSON.stringify(message)));
+        backgroundPolicies?.replay(message => ws!.send(JSON.stringify(message)), log);
       }
       flushOutbox();
       // Whatever registration the previous socket lost, this control plane has not seen (#1841).

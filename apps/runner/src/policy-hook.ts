@@ -387,6 +387,7 @@ async function evaluatePolicyHook(
     }
     const sleep = deps.sleep ?? delay;
     let pollFailures = 0;
+    let askDeadline: number | undefined;
     const { transportRecoveredFrom: _recoveryAudit, ...pollRequest } = request;
     while (decision.decision === "ask") {
       // A v65 control plane can return `ask` but cannot durably correlate a polling invocation.
@@ -406,9 +407,11 @@ async function evaluatePolicyHook(
         // which expires or supersedes it as it does when a file-form sidecar is killed mid-poll.
         return { exitCode: 0, output: preToolOutput("deny", "Manager approval was abandoned by its hook.") };
       }
-      const askDeadline = Number.isFinite(decision.expiresAt)
-        ? Math.trunc(decision.expiresAt!)
-        : undefined;
+      // The runner can hold a control-plane ask through a partition without knowing
+      // the original deadline. Poll replies may shorten it but never erase or extend it.
+      if (Number.isFinite(decision.expiresAt)) {
+        askDeadline = Math.min(askDeadline ?? Infinity, Math.trunc(decision.expiresAt!));
+      }
       if (askDeadline != null && now() >= askDeadline) {
         return {
           exitCode: 0,

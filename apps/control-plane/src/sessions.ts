@@ -25601,7 +25601,9 @@ export class SessionsService {
     const permissionDecision = payload.kind === "permission_request" ? (() => {
       const approval = incomingRequest!;
       const escalatedBy = reviewerForAudit(payload.context?.escalatedBy);
-      const policyDecision = disconnected || approval.kind === "authentication"
+      // Awaiting requests are still undecided. Recheck deny and Human Required rules
+      // before any workflow admission or delegation can answer them.
+      const policyDecision = disconnected === "settled" || approval.kind === "authentication"
         ? { effect: "ask" as const, policy: null, matchedPolicyIds: [] }
         : evaluateApprovalPolicies(
             {
@@ -25616,7 +25618,7 @@ export class SessionsService {
       const policyOption = policyDecision.effect === "ask"
         ? undefined
         : optionForPolicy(approval, policyDecision.effect);
-      const effectiveEffect = policyDecision.effect === "allow" && !policyOption
+      const effectiveEffect = policyDecision.effect === "allow" && (!policyOption || disconnected === "awaiting")
         ? "ask" as const
         : policyDecision.effect;
       // Ownership and reminder routing must see the same policy-enriched request that is stored.

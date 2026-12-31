@@ -126,11 +126,15 @@ for (const appServer of [true, false]) {
     assert.equal(responses.length, 2);
     const restarted = new BackgroundPolicies(h.root, h.store, () => true);
     const replay: RunnerToControlPlane[] = [];
-    restarted.replay(m => replay.push(m));
+    const warnings: string[] = [];
+    writeFileSync(join(h.root, "disconnected-decisions", "0".repeat(64)), "{");
+    restarted.replay(m => replay.push(m), message => warnings.push(message));
+    assert.equal(warnings.length, 1);
+    assert.match(warnings[0]!, /Retaining unreadable/);
     assert.equal(replay.length, 2);
     assert.doesNotMatch(JSON.stringify(replay), /never-journal-this/);
     for (const m of replay) if (m.type === "disconnected_policy_decision") restarted.acknowledge(m.decision.id);
-    restarted.replay(() => assert.fail("an acknowledged decision was sent twice"));
+    restarted.replay(() => assert.fail("an acknowledged decision was sent twice"), message => warnings.push(message));
   });
 }
 

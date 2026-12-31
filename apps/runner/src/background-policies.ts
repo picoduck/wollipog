@@ -70,16 +70,29 @@ export class BackgroundPolicies {
     renameSync(tmp, file);
   }
 
-  replay(send: (message: RunnerToControlPlane) => void) {
+  replay(send: (message: RunnerToControlPlane) => void, log: (message: string) => void = console.warn) {
     if (!existsSync(this.directory)) return;
-    this.checkJournal();
-    for (const id of readdirSync(this.directory)) {
+    let ids: string[];
+    try {
+      this.checkJournal();
+      ids = readdirSync(this.directory);
+    } catch {
+      log("Cannot read the disconnected policy journal. Retaining it for recovery.");
+      return;
+    }
+    for (const id of ids) {
       if (!/^[a-f0-9]{64}$/.test(id)) continue;
-      const file = join(this.directory, id);
-      const stat = lstatSync(file);
-      if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024) throw new Error("Unsafe policy receipt");
-      const decision = JSON.parse(readFileSync(file, "utf8")) as Receipt;
-      if (decision.id !== id) throw new Error("Invalid policy receipt");
+      let decision: Receipt;
+      try {
+        const file = join(this.directory, id);
+        const stat = lstatSync(file);
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > 128 * 1024) throw new Error("Unsafe policy receipt");
+        decision = JSON.parse(readFileSync(file, "utf8")) as Receipt;
+        if (decision.id !== id) throw new Error("Invalid policy receipt");
+      } catch {
+        log("Retaining unreadable disconnected policy receipt " + id + " for recovery.");
+        continue;
+      }
       send({ type: "disconnected_policy_decision", decision,
         ...(this.waiting.has(id) ? { waiting: true } : {}) });
     }
