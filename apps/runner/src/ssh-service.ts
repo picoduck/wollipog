@@ -120,7 +120,9 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   // Check ownership under the service lock, including when a cleanup command is copied
   // from an offline control plane and run much later on a shared SSH account.
   const owner = action === "install" ? args[2] : args[0];
-  if (owner && state && state.credentialId !== owner) return fail("credential-mismatch");
+  const retiring = action === "uninstall" ? args[2] : undefined;
+  if (owner && state && state.credentialId !== owner &&
+      (!retiring || state.credentialId !== retiring)) return fail("credential-mismatch");
   if (action === "status") return state ?? absent;
   if (action === "start") {
     if (state?.running) return state;
@@ -140,8 +142,8 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
     }
     if (installed !== null && (await ctl("disable", unit)).code !== 0) return fail("disable-failed");
     if (args[1]) removeConsumerTokens(host, box, args[1]);
-    const credential = state?.credentialId ?? owner;
-    if (credential) {
+    for (const credential of [owner ?? state?.credentialId, retiring]) {
+      if (!credential) continue;
       const staged = join(host.home, ".agent-manager/credentials", credential);
       checkPath(host, staged, true, true);
       host.removeFile(staged);
@@ -225,7 +227,8 @@ export async function runSshService(host: ServiceHost, shell: string, argv: stri
   if (!action || !["install", "start", "stop", "status", "uninstall"].includes(action) ||
       !box || !/^box-[a-f0-9]{8}$/u.test(box)) return fail("invalid-arguments");
   const required = action === "install" ? 2 : 0;
-  const scopedCleanup = action === "uninstall" && args.length === 2 &&
+  const scopedCleanup = action === "uninstall" &&
+    (args.length === 2 || (args.length === 3 && /^rcred_[a-f0-9]{32}$/u.test(args[2]!))) &&
     /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu.test(args[1]!);
   if (args.length < required || (action !== "install" && args.length > 1 && !scopedCleanup) ||
       (args.length > required && !/^rcred_[a-f0-9]{32}$/u.test(args[required]!))) return fail("invalid-arguments");

@@ -89,7 +89,7 @@ echo '{"ok":true,"installed":true,"running":true,"credentialId":"${credential.cr
   const binary = join(dir, contentAddressedRunnerPath(sha256));
   mkdirSync(dirname(binary), { recursive: true });
   writeFileSync(binary, executable, { mode: 0o700 });
-  db.bindBackgroundService(id, { port: sshPort, sha256, credentialId: credential.credentialId });
+  db.bindBackgroundService(id, { lifecycle: true, port: sshPort, sha256, credentialId: credential.credentialId });
   const binding = db.getBoxConfig(id)!;
   const instance = db.instanceId();
   const legacyPort = db.raw().prepare("SELECT ssh_port FROM boxes").get()?.ssh_port;

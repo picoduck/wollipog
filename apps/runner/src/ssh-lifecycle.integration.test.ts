@@ -19,7 +19,7 @@ const cwd = fileURLToPath(new URL("../../..", import.meta.url));
 
 // Use real SSH commands, control planes, agents and runner processes. The test owns
 // the service processes instead of the user's service manager. Never call loginctl.
-test("background service replaces, rolls back, recovers a killed update and removes only its machine", {
+for (const scenario of ["replace", "v1 cleanup", "connected removal"]) test("background service lifecycle: " + scenario, {
   skip: skipLoopbackSsh, timeout: 300_000,
 }, async t => {
   let cleanup = async () => {};
@@ -37,20 +37,28 @@ test("background service replaces, rolls back, recovers a killed update and remo
   db.createBox({ boxId: id, runnerId: id, sshTarget, sshPort, runnerDataDir: managedBoxRunnerDataDir(id),
     workspaces: [{ id: "home", name: "home", path: "." }], autoReconnect: true, now: Date.now() });
   const { token, credential } = makeManagedBoxRunnerCredentialIssuer(db)(id);
-  const binary = (name: string) => {
+  const binary = (name: string, legacy = false) => {
     const bytes = `#!/bin/sh
 # ${name}
-if test "$1" = --version; then echo ssh-tunnel-v2; exit 0; fi
+if test "$1" = --version; then echo ${legacy ? "ssh-tunnel-v1" : "ssh-tunnel-v2"}; exit 0; fi
 test "$1" = --ssh-service && test "$3" = ${id} || exit 1
+if test ${legacy} = true; then
+  if test "$2" = install; then
+    test "$#" = 5 && test -f .agent-manager/credentials/"$4" || exit 1
+  else
+    test "$#" = 3 || exit 1
+  fi
+fi
 digest=$(basename "$(dirname "$0")")
 case "$2" in
   status) ;;
   install)
-    test ! -e running && test "$6" = "$(cat credential)" || exit 1
+    test ! -e running && { test ${legacy} = true || test "$6" = "$(cat credential)"; } || exit 1
     echo "$4" > credential
     echo "$digest" > installed
     ;;
   stop|uninstall|start)
+    if test "$2" = uninstall && test -e refuse; then exit 1; fi
     echo "$2" > next && mv next request
     for n in $(seq 1 1000); do test -e request || break; sleep 0.02; done
     test ! -e request || exit 1
@@ -69,7 +77,8 @@ printf '{"ok":true,"installed":true,"running":%s,"credentialId":"%s","sha256":"%
     write(remote, bytes);
     return digest;
   };
-  const initial = binary("initial");
+  const legacy = scenario !== "connected removal";
+  const initial = binary("initial", legacy);
   const healthy = binary("healthy");
   const broken = binary("start fails");
   const missing = binary("agent missing");
@@ -80,7 +89,12 @@ printf '{"ok":true,"installed":true,"running":%s,"credentialId":"%s","sha256":"%
   write("ssh", `#!/bin/sh
 exec /usr/bin/ssh ${prefix.join(" ")} "$@"
 `);
-  db.bindBackgroundService(id, { port: sshPort, sha256: initial, credentialId: credential.credentialId });
+  if (legacy) {
+    mkdirSync(path(".agent-manager/credentials"));
+    mkdirSync(path(".agent-manager/ssh-services/" + id), { recursive: true });
+    write(".agent-manager/ssh-services/" + id + "/token", token);
+  }
+  db.bindBackgroundService(id, { ...(!legacy && { lifecycle: true }), port: sshPort, sha256: initial, credentialId: credential.credentialId });
   db.close();
 
   const environment = transportRunnerEnvironment(dir);
@@ -154,6 +168,36 @@ exec /usr/bin/ssh ${prefix.join(" ")} "$@"
     return request(machine + "/update-runner", { force });
   };
   await ready(initial);
+  if (scenario === "connected removal") {
+    write("refuse", "refuse");
+    assert.equal((await request(machine, undefined, "DELETE")).status, 409);
+    assert.equal((await request(machine, { removeAnyway: true }, "DELETE")).status, 204);
+    await wait(() => child?.exitCode === 0);
+    assert.match(output, /SSH machine removed; draining runner-owned work/);
+    return;
+  }
+  if (scenario === "v1 cleanup") {
+    assert.equal((await request(machine + "/restart-runner", { force: true })).status, 200);
+    await ready(initial);
+    assert.equal(read(".agent-manager/credentials/" + credential.credentialId), token);
+    assert.equal((await update(broken, true)).status, 409);
+    await ready(initial);
+    write("credential", "rcred_" + "a".repeat(32));
+    const warning = await request(machine, undefined, "DELETE");
+    assert.equal(warning.status, 409);
+    const { cleanupCommand } = await warning.json() as { cleanupCommand: string };
+    assert.ok(cleanupCommand.includes(credential.credentialId) && !cleanupCommand.includes(token));
+    assert.ok(read("running"));
+    write("credential", credential.credentialId);
+    assert.equal((await request(machine, undefined, "DELETE")).status, 204);
+    assert.ok(!child && !read("installed") && !existsSync(path(".agent-manager/credentials/" + credential.credentialId)));
+    return;
+  }
+  const bytes = readFileSync(path(contentAddressedRunnerPath(initial)), "utf8");
+  write(contentAddressedRunnerPath(initial), "tampered");
+  assert.equal((await request(machine + "/restart-runner", { force: true })).status, 409);
+  await ready(initial);
+  write(contentAddressedRunnerPath(initial), bytes);
   // No sessions in the dashboard and a connected but unresponsive runner.
   const initialProcess = child as ChildProcess | undefined;
   assert.ok(initialProcess);

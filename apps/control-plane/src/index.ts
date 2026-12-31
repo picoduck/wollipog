@@ -1405,6 +1405,7 @@ app.register(async (instance) => {
     get bufferedAmount() { return socket.bufferedAmount; },
     get open() { return socket.readyState === socket.OPEN; },
     asyncDelivery: true,
+    onceClosed: (done: () => void) => socket.once("close", done),
     close: (code?: number, reason?: string) => socket.close(code, reason),
     // Force-drop for the liveness sweep: a half-open socket never completes a graceful close.
     terminate: () => socket.terminate(),
@@ -3972,10 +3973,7 @@ app.delete("/api/boxes/:id", async (req, reply) => {
   const projectIds = box ? db.projectIdsForRunner(box.runnerId) : [];
   const res = db.deleteBox(id);
   if (!res) return reply.code(404).send({ error: "box not found" });
-  if (cfg?.service) {
-    hub.sendToRunner(res.runnerId, { type: "register_rejected", reason: "machine removed", removedBy: db.instanceId() });
-    hub.closeRunner(res.runnerId, "machine removed");
-  }
+  if (cfg?.service) await hub.notifySshRemoval(res.runnerId, db.instanceId());
   orchestrator.remove(id);
   for (const sid of res.sessionIds) {
     hub.sessionRemoved(sid, false, undefined, removalAudiences?.get(sid));

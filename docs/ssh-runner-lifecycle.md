@@ -231,6 +231,14 @@ Removal records a receipt for the retired token hash when deleting the credentia
 runner has no access. If its tunnel returns it receives a removal rejection and drains its
 agents before exiting. Without a tunnel it may continue until you run the cleanup command.
 
+For the earlier opt-in `ssh-tunnel-v1` service, restart and rollback use its original launch
+settings. Update to apply custom workspaces and support the work probe and removal signal.
+Until then, confirm interruptions explicitly. The compatibility command checks the reported
+credential immediately before calling the older CLI, which cannot check ownership under its
+lock. Run the copied cleanup command before adding a replacement. It contains the scoped
+credential directory hash and no token. A v1 runner cannot drain on a removal rejection,
+so run the command even if the old tunnel returns.
+
 Offline sessions retain their last reported state until the runner's inventory returns. The
 runner drains admitted messages with the negotiated protocol. Newly submitted messages wait
 in the control plane's durable queue. Agent tools still require connectivity to perform remote

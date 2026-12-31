@@ -5328,6 +5328,8 @@ export interface NewSessionInput {
 
 /** Full box record the SSH orchestrator needs to (re)bootstrap a box's runner. */
 export interface BackgroundService {
+  /** Absent on the original ssh-tunnel-v1 service, whose CLI takes no owner argument. */
+  lifecycle?: boolean;
   /** Until discovery succeeds, sha256 remains the last known good build. */
   candidate?: string;
   baseline?: ReturnType<typeof import("./host-admin-route.js").runnerHarnessReadiness>;

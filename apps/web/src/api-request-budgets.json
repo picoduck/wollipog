@@ -12,6 +12,8 @@
     { "method": "POST", "route": "/api/boxes/:id/reviewed-update", "budget": "unboundedServerWait", "why": "Review and installation both resolve the exact runner release." },
     { "method": "POST", "route": "/api/runners/:id/harness-update", "budget": "unboundedServerWait", "why": "The runner verifies and rediscovers a release for up to six minutes." },
     { "method": "POST", "route": "/api/boxes/:id/update-runner", "budget": "unboundedServerWait", "why": "A runner update downloads its release with a per-stall limit but no total one." },
+    { "method": "POST", "route": "/api/boxes/:id/restart-runner", "budget": "unboundedServerWait", "why": "SSH verification, service shutdown and installation can take several minutes." },
+    { "method": "DELETE", "route": "/api/boxes/:id", "budget": "unboundedServerWait", "why": "Wait for remote SSH cleanup or the command to finish cleanup offline." },
     { "method": "POST", "route": "/api/runners/:id/skills/sync", "budget": "unboundedServerWait", "why": "Skill sync restarts its runner wait on every chunk, so it has no total bound." },
     { "method": "POST", "route": "/api/skill-machine/:id/adopt", "budget": "unboundedServerWait", "why": "Waits for a skill sync, which has no total bound." },
     { "method": "POST", "route": "/api/skill-drift/:id/import", "budget": "unboundedServerWait", "why": "Waits for a skill sync, which has no total bound." },

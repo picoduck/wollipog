@@ -39,7 +39,7 @@ import type { BoxConfig, ControlPlaneDb } from "./db.js";
 import { readCompatibleEnv, type Environment } from "./env-compat.js";
 import type { Hub } from "./hub.js";
 import { localSshSupportsStdinNull, SSH_BASE_OPTS, SSH_TEARDOWN_TIMEOUT_MS, sshLaunchDiagnostic, supervisedSshCommand } from "./ssh-runner-launch.js";
-import { backgroundTunnel, checkServiceBinary, checkServiceSupport, CredentialRejected, serviceCommand, serviceState, ServiceUnavailable } from "./background-ssh.js";
+import { backgroundTunnel, checkInstalledService, checkServiceBinary, checkServiceSupport, CredentialRejected, serviceCommand, serviceState, ServiceUnavailable } from "./background-ssh.js";
 import { privateTunnelFailure } from "./ssh-runner-launch.js";
 import { runnerHarnessReadiness } from "./host-admin-route.js";
 
@@ -1512,6 +1512,7 @@ export class BoxOrchestrator {
       if (!await this.remoteRunnerMatches(cfg, binding.sha256)) throw new Error("Cannot verify the previous SSH runner.");
       const state = await serviceState(cfg, path, "status");
       if (!state.installed || state.sha256 !== binding.sha256) throw new Error("The installed service build changed.");
+      await checkInstalledService(cfg, path);
       if (update) {
         const candidate = await this.ensureBinary(cfg, update.triple, rt, epoch, update);
         await checkServiceBinary(cfg, candidate.runnerPath);
@@ -1542,7 +1543,7 @@ export class BoxOrchestrator {
       await serviceState(cfg, path, "stop", binding.credentialId);
       if (!this.live(rt, epoch)) return "superseded";
       const fresh = db.getBoxConfig(boxId)!;
-      const target = update ? { ...fresh, service: { ...binding, sha256: update.sha256, baseline: fresh.service?.baseline } } : fresh;
+      const target = update ? { ...fresh, service: { ...binding, lifecycle: true, sha256: update.sha256, baseline: fresh.service?.baseline } } : fresh;
       const targetPath = contentAddressedRunnerPath(target.service!.sha256);
       const installed = await serviceState(target, targetPath, "install", binding.credentialId);
       if (installed.sha256 !== target.service!.sha256) throw new Error("Unexpected installed runner build.");
@@ -1559,7 +1560,7 @@ export class BoxOrchestrator {
       if (!this.live(rt, epoch)) return "superseded";
       if (interrupted && update) this.rollbackService(boxId, rt, "replacement failed");
       else {
-        this.setStatus(boxId, "failed", (error as Error).message);
+        this.setStatus(boxId, !interrupted && this.deps.hub.isRunnerOnline(runnerId) ? "online" : "failed", (error as Error).message);
         if (interrupted) this.start(this.deps.db.getBoxConfig(boxId)!);
       }
       return "stop_failed";
@@ -1669,7 +1670,7 @@ export class BoxOrchestrator {
       }
       const binding = this.deps.db.getBoxConfig(boxId)?.service;
       if (binding?.candidate !== rt.trial.digest) return;
-      this.deps.db.bindBackgroundService(boxId, { ...binding, sha256: rt.trial.digest, candidate: undefined, baseline: undefined });
+      this.deps.db.bindBackgroundService(boxId, { ...binding, lifecycle: true, sha256: rt.trial.digest, candidate: undefined, baseline: undefined });
       clearTimeout(rt.trial.timer);
       rt.trial = undefined;
       this.deps.hub.boxChanged(boxId);
@@ -1684,6 +1685,10 @@ export class BoxOrchestrator {
     const rt = this.runtimes.get(boxId);
     if (rt?.privateTunnel && rt.activeCredentialId &&
         !this.deps.db.serviceCredentialAccepted(runnerId, rt.activeCredentialId)) {
+      if (rt.trial) {
+        this.rollbackService(boxId, rt, "credential rejected");
+        return;
+      }
       void this.stopRuntime(boxId);
       this.setStatus(boxId, "failed", "Runner credential rejected. Restart the service with a new credential.");
       return;
@@ -1930,7 +1935,7 @@ export class BoxOrchestrator {
       if (!fresh) return;
       if (rt.installingService && binaryReadiness.sha256) {
         stage = "install";
-        const service = { sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
+        const service = { lifecycle: true, sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
         this.deps.db.bindBackgroundService(cfg.boxId, service);
         await this.joinService({ ...fresh, service }, rt, epoch);
         return;

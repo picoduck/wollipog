@@ -919,6 +919,32 @@ type BinaryHarness = {
   runCmd(command: string, args: string[]): Promise<void>;
 };
 
+test("revocation during the discovery trial schedules rollback before credential renewal", () => {
+  const db = adoptionDb();
+  const boxId = "box-0123abcd";
+  const binding = { sha256: "a".repeat(64), candidate: "c".repeat(64), port: 22, credentialId: "rcred_" + "b".repeat(32) };
+  db.bindBackgroundService(boxId, binding);
+  const orchestrator = adoptionOrchestrator(db);
+  const trial = { digest: binding.candidate, timer: setTimeout(() => assert.fail("trial not cleared"), 90_000) };
+  const runtime = {
+    child: null, remotePort: 47100, reconnectTimer: null, backoffMs: 2_000, removed: false,
+    epoch: 1, activeAdoptionEpoch: null, activeCredentialId: binding.credentialId, activeBinaryVerified: true,
+    activeBinarySha256: binding.candidate, privateTunnel: true, trial,
+  };
+  installRuntime(orchestrator, runtime);
+  const recovery: unknown[] = [];
+  (orchestrator as unknown as { start: (cfg: ReturnType<typeof db.getBoxConfig>) => void }).start =
+    cfg => recovery.push(cfg?.service);
+  try {
+    orchestrator.onRunnerDisconnected("box-runner");
+    assert.deepEqual(recovery, [binding]);
+    assert.equal(runtime.trial, undefined);
+  } finally {
+    clearTimeout(trial.timer);
+    db.close();
+  }
+});
+
 test("desktop restart after rejoin keeps the service build without needing any launch state", () => {
   const db = adoptionDb();
   const binding = { sha256: "a".repeat(64), port: 22, credentialId: "rcred_" + "b".repeat(32) };

@@ -110,6 +110,17 @@ test("a background upgrade reuses its private token and only its owner can inter
   assert.ok(!existsSync(unit) && !existsSync(token) && !existsSync(source));
 });
 
+test("cleanup of an interrupted renewal accepts either bound owner and removes both staged files", linux, async t => {
+  const { host, source, unit, token } = fixture(t);
+  const invoke = (...args: string[]) => runSshService(host, "/bin/bash", args);
+  const next = "rcred_" + "c".repeat(32);
+  const staged = join(dirname(source), next);
+  assert.ok((await invoke("install", box, credential, "ssh-tunnel")).ok);
+  writeFileSync(staged, "replacement", { mode: 0o600 });
+  assert.ok((await invoke("uninstall", box, next, "11111111-1111-4111-8111-111111111111", credential)).ok);
+  for (const path of [source, staged, unit, token]) assert.equal(existsSync(path), false);
+});
+
 test("a copied cleanup command cannot remove a replacement credential or its unit", linux, async t => {
   const { host, source, unit, token, calls } = fixture(t);
   const invoke = (...args: string[]) => runSshService(host, "/bin/bash", args);
