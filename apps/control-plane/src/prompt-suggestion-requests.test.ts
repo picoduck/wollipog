@@ -1172,7 +1172,8 @@ function asOlder(db: ControlPlaneDb): ControlPlaneDb {
 const OLDER = ["recordUsageEventInTransaction", "noteUnreadHistoryInTransaction", "noteUnnamedBookingInTransaction", "noteRealUsageInTransaction"];
 /** A database from before suggestions has none of the tables, and no trigger. */
 const BEFORE_SUGGESTIONS = `DROP TRIGGER usage_uncounted_suggestion_event; DROP TABLE usage_uncounted_suggestion_events; DROP TABLE usage_session_real; DROP TABLE usage_session_unread_bookings;
-  DROP TABLE usage_session_unread; DROP TABLE usage_session_suggestions; DELETE FROM control_plane_metadata WHERE key='prompt_suggestion_scan_before'`;
+  DROP TABLE usage_session_unread; DROP TABLE usage_session_suggestions; DROP TABLE usage_session_replay; DROP TABLE usage_deleted_sessions; DROP TABLE usage_count_order;
+  DELETE FROM control_plane_metadata WHERE key='prompt_suggestion_scan_before'`;
 const recover = (db: ControlPlaneDb, limit = 2_000) => { let steps = 0; for (; db.recoverPromptSuggestions(limit).pending; steps++) assert.ok(steps < 1_000); return steps; };
 
 function onDisk(work: (open: () => ControlPlaneDb, create: (db: ControlPlaneDb, id: string) => void) => void) {
@@ -2219,7 +2220,7 @@ test("a replaced history's new record with cache tokens only is charged at its e
   }
 });
 
-test("a replaced Claude history: what is new counts at once, whatever a snapshot of a part of it had or left out", () => {
+test("a replaced Claude history: what is new counts when it is booked, a running request only with its settlement", () => {
   const usage = (inputTokens: number, liveUsage: "provisional" | "settled", extra = {}) => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0, liveUsage, ...extra }) as SessionEventPayload;
   const old = usage(10, "settled", { costUsd: 0.01 }), open = usage(20, "provisional"), closed = usage(20, "settled", { costUsd: 0.02 });
   const cached = usage(0, "settled", { cachedInputTokens: 20 }), message = { kind: "agent_message", text: "x" } as SessionEventPayload;
@@ -2227,12 +2228,14 @@ test("a replaced Claude history: what is new counts at once, whatever a snapshot
   // whether it names price keys, and then: cost, live cost, whether the suggestion still waits.
   const cases: Array<[string, SessionEventPayload[], SessionEventPayload[], [number, number, number] | null, boolean, [number, number, boolean]]> = [
     ["a record with cache tokens only, no price keys in the snapshot", [old], [old, cached], [1, 1, 10], false, [0.03, 0, false]],
-    ["a new request after a snapshot of all that was counted", [old], [old, open], [1, 1, 10], true, [0.01, 0.02, false]],
-    ["a new request without any snapshot", [old], [old, open], null, true, [0.01, 0.02, false]],
+    ["a new request after a snapshot of all that was counted", [old], [old, open], [1, 1, 10], true, [0.01, 0.02, true]],
+    ["a new request without any snapshot", [old], [old, open], null, true, [0.01, 0.02, true]],
+    ["a new request with its settlement", [old], [old, open, closed], null, true, [0.03, 0, false]],
+    ["a new request after a new turn", [old], [old, closed, open], null, true, [0.03, 0.02, false]],
     ["an open request again", [old, open], [old, open], null, true, [0.01, 0.02, true]],
     ["an open request again, after a snapshot", [old, open], [old, open], [1, 1, 10], true, [0.01, 0.02, true]],
-    ["an open request again, and a new one", [old, open], [old, open, open], null, true, [0.01, 0.04, false]],
-    ["an open request again under a snapshot, and a new one", [old, open], [old, open, open], [0, 2, 10], true, [0.01, 0.02, false]],
+    ["an open request again, and a new one", [old, open], [old, open, open], null, true, [0.01, 0.04, true]],
+    ["an open request again under a snapshot, and another", [old, open, open], [old, open, open], [0, 2, 10], true, [0.01, 0.02, true]],
     ["an open request that a snapshot settled", [old, open], [old, open, closed, message], [0, 3, 30], true, [0.03, 0, false]],
   ];
   for (const [label, known, log, told, keys, [cost, live, waits]] of cases) {
@@ -2254,22 +2257,75 @@ test("a replaced Claude history: what is new counts at once, whatever a snapshot
   }
 });
 
-test("a request a snapshot of a replaced history settled is not taken for the next one", () => {
-  const usage = (liveUsage: "provisional" | "settled") => ({ kind: "token_usage", model: "rated", inputTokens: 20, outputTokens: 0, liveUsage, ...(liveUsage === "settled" ? { costUsd: 0.02 } : {}) }) as SessionEventPayload;
+test("a replaced Claude history: first new usage at the end of what is read again, and beyond it", () => {
+  const usage = (inputTokens: number, liveUsage: "provisional" | "settled", extra = {}) => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0, liveUsage, ...extra }) as SessionEventPayload;
+  const old = usage(10, "settled", { costUsd: 0.01 }), open = usage(20, "provisional"), closed = usage(20, "settled", { costUsd: 0.02 });
+  // The event after the old one, whether it is beyond the end that was known, and whether the suggestion still waits.
+  for (const [payload, beyond, waits] of [[open, false, true], [open, true, false], [closed, false, false], [closed, true, false]] as const) {
+    const { h, page, look, close } = sharedDay();
+    const label = `${(payload as { liveUsage?: string }).liveUsage}, ${beyond ? "beyond" : "at"} the end`;
+    try {
+      h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
+      const snapshot = (historyEpoch: number, seq: number, tokensIn: number, costUsd: number) => h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running",
+        config: { model: "rated" }, historyEpoch, seq, tokensIn, costUsd, ratePricedUsage: [] }, NOW);
+      snapshot(20, 0, 0, 0);
+      page("t", 1, old);
+      h.svc.onSessionEvent("s", ratedSuggestion(980, NOW), 1, NOW, "r");
+      assert.equal(h.db.reconcileRunnerHistory("t", 21, beyond ? 1 : 2)!.reset, true);
+      page("t", 1, old, NOW, 21);
+      assert.deepEqual(look(), [0.99, 0.98, null], `${label}: a settlement read again is nothing new`);
+      snapshot(21, 1, 10, 0.012);
+      assert.deepEqual(look(), [0.992, 0.98, null], `${label}: nor is a later price for it`);
+      h.svc.onPromptSuggestionReady("r", "s", "t0", false);
+      assert.deepEqual(h.asked(), ["s:t0"], `${label}: the budget has room`);
+      page("t", 2, payload, NOW, 21);
+      const live = payload === open;
+      // The whole total refuses new sessions and further suggestions at once, whatever is held.
+      h.svc.onPromptSuggestionReady("r", "s", "t1", false);
+      assert.deepEqual(h.asked(), [], label);
+      const admission = h.svc as unknown as { dailyBudgetAdmissionError(scope: unknown): string | null };
+      assert.match(admission.dailyBudgetAdmissionError({ organizationId: h.local.organizationId, owner: { kind: "user", userId: h.local.userId } })!, /^daily budget reached/, label);
+      // The live cost is in what every budget looks at from the start; what was held joins it with new usage.
+      assert.deepEqual([near9(h.db.ownerLiveCostUsd(h.local.organizationId, h.local.userId, NOW)), ...look()],
+        [live ? 0.02 : 0, live ? 0.992 : 1.012, waits ? 0.98 : 0, waits ? null : "daily_budget"], label);
+      if (!live) continue;
+      page("t", 3, closed, NOW, 21);
+      assert.deepEqual([near9(h.db.getSession("t")!.costUsd), h.db.getSession("t")!.liveUsage ?? null, ...look()], [0.032, null, 1.012, 0, "daily_budget"], `${label}: charged once`);
+    } finally { close(); }
+  }
+});
+
+test("a database from before suggestions reads a replaced history like any other", () => {
+  onDisk((open, create) => {
+    let db = open();
+    create(db, "s");
+    const turn = (inputTokens: number): SessionEventPayload => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0 });
+    reader({ db }, "s", [turn(10), turn(20)])(0, 2, 20);
+    db.raw().exec(BEFORE_SUGGESTIONS);
+    db = open();
+    recover(db);
+    assert.equal(db.reconcileRunnerHistory("s", 21, 3)!.reset, true);
+    reader({ db }, "s", [turn(10), turn(20), turn(40)])(0, 3, 21);
+    assert.deepEqual([near9(db.getSession("s")!.costUsd), db.getSession("s")!.tokensIn], [0.07, 70]);
+  });
+});
+
+test("a request shown live is not new again in a replaced history after a snapshot cleared it", () => {
+  const open = { kind: "token_usage", model: "rated", inputTokens: 20, outputTokens: 0, liveUsage: "provisional" } as SessionEventPayload;
   const { h, page, look, close } = sharedDay();
   try {
     h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
-    const snapshot = (seq: number, tokensIn: number, historyEpoch: number) => h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running", config: { model: "rated" },
-      historyEpoch, seq, tokensIn, costUsd: tokensIn / 1_000, ratePricedUsage: [] }, NOW);
-    snapshot(0, 0, 20);
-    page("t", 1, usage("provisional"));
-    assert.equal(h.db.reconcileRunnerHistory("t", 21, 3)!.reset, true);
-    snapshot(2, 20, 21);
+    const snapshot = (seq: number) => h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running", config: { model: "rated" }, historyEpoch: 20, seq, ratePricedUsage: [] }, NOW);
+    snapshot(0);
+    page("t", 1, open);
     h.svc.onSessionEvent("s", ratedSuggestion(980, NOW), 1, NOW, "r");
-    [usage("provisional"), usage("settled")].forEach((payload, index) => page("t", index + 1, payload, NOW, 21));
-    assert.equal(look()[1], 0.98, "all of it was counted before the suggestion");
-    page("t", 3, usage("provisional"), NOW, 21);
-    assert.deepEqual([near9(h.db.getSession("t")!.costUsd), look()[1]], [0.02, 0], "the next one is new");
+    snapshot(2);
+    assert.equal(h.db.reconcileRunnerHistory("t", 21, 2)!.reset, true);
+    page("t", 1, open, NOW, 21);
+    page("t", 2, { kind: "agent_message", text: "x" }, NOW, 21);
+    assert.deepEqual([near9(h.db.getSession("t")!.liveUsage!.costUsd), look()[1]], [0.02, 0.98]);
+    page("t", 3, { ...open, liveUsage: "settled", costUsd: 0.02 } as SessionEventPayload, NOW, 21);
+    assert.deepEqual([near9(h.db.getSession("t")!.costUsd), ...look()], [0.02, 1, 0, "daily_budget"]);
   } finally { close(); }
 });
 
