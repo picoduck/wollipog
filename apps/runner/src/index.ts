@@ -988,10 +988,7 @@ const subscriptionUsage = new SubscriptionUsageManager({
   antigravityPlanTier: () => antigravitySetup.planTier(),
   antigravityLaunchTarget: () => antigravitySetup.launchableTarget(),
   acquireAntigravityLaunch: () => antigravitySetup.acquireLaunchTarget(),
-  onAntigravityTargetChanged: () => {
-    void antigravitySetup.check().catch((error) =>
-      log(`Google Antigravity setup re-check after executable change failed: ${errText(error)}`));
-  },
+  onAntigravityTargetChanged: () => recheckChangedAntigravity(),
   onAntigravityUnauthenticated: () => updateAgentAuthStatus(ANTIGRAVITY_AGENT_ID, { status: "unauthenticated" }),
   onTargetChanged: () => {
     void runDiscovery(false, false).catch((error) =>
@@ -1169,11 +1166,17 @@ let antigravityLaunchableKey: string | null = null;
 /** When a session last reported the shared Antigravity sign-in gone. */
 let antigravitySignedOutAt: number | undefined;
 const configuredAgentIds = new Set(config.agents.map((agent) => agent.id));
+function recheckChangedAntigravity(): void {
+  void antigravitySetup.check().catch((error) =>
+    log(`Google Antigravity setup re-check after executable change failed: ${errText(error)}`));
+}
 /** Suggested follow-ups for Antigravity sessions (#5541), while the setup's row offers them. */
 const antigravitySuggestions = new AntigravitySuggestions({
   dataDir: config.dataDir,
   available: () => antigravityAgentRow?.capabilities?.supportsPromptSuggestions === true,
   acquireLaunchTarget: () => antigravitySetup.acquireLaunchTarget(),
+  acquireCleanupTarget: () => antigravitySetup.acquireCleanupTarget(),
+  onTargetChanged: recheckChangedAntigravity,
   log,
 });
 function publishAntigravityAgent(setup: AntigravitySetupView, modelEfforts: AntigravityModelEfforts): void {

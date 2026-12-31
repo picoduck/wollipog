@@ -17,8 +17,6 @@ import type {
 
 export class AcpDriver implements Driver {
   readonly requiresCurrentDelegatedPermission: boolean;
-  /** ACP's `usage_update` tells the context's size and cost, never a turn's tokens. */
-  readonly turnsReportNoUsage = true;
   private readonly promptSuggestions?: PromptSuggestionSource;
   private readonly client: AcpClient;
   private sessionId: string | null = null;

@@ -13,6 +13,7 @@ import { antigravityCredentialContext } from "./antigravity-setup.js";
 import { AntigravitySuggestions } from "./antigravity-suggestion.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { DriverCallbacks, DriverOptions } from "./drivers/driver.js";
+import { waitForPendingKills } from "./spawn.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 
@@ -36,9 +37,9 @@ function harness() {
   const log = (message: string) => { logs.push(message); };
   const mode = { value: "" };
   const env = (modes = "") => ({ FAKE_AGY_STATE: state, FAKE_AGY_MODE: modes });
+  const target = () => ({ command: agy, version: "1.6.7", release: () => {}, context: { ...antigravityCredentialContext({}), env: env(mode.value) } });
   const suggestions = new AntigravitySuggestions({ dataDir, available: () => true, log, retryDelaysMs: [20],
-    acquireLaunchTarget: () => ({ command: agy, version: "1.6.7", release: () => {},
-      context: { ...antigravityCredentialContext({}), env: env(mode.value) } }) });
+    acquireLaunchTarget: target, acquireCleanupTarget: target, onTargetChanged: () => {} });
   const context = { ...antigravityCredentialContext({}), env: env() };
   const launch = antigravitySessionLaunch({ status: "ready", checkedAt: 1, executable: { path: agy } } as never, context, { mode: "provider" });
   const store = new SessionStore(join(dataDir, "sessions"));
@@ -47,11 +48,13 @@ function harness() {
     command: agy, args: [...launch.args], env: env(), context: { kind: "native" }, agentSessionId: null, status: "idle", title: "suggest", config: {},
     tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null, seq: 0, createdAt: 1, updatedAt: 1, promptSuggestions: true,
   } as unknown as SessionMeta);
-  const manager = new SessionManager((message) => sent.push(message), log, store, "runner", undefined,
-    ((_kind: unknown, options: DriverOptions, callbacks: DriverCallbacks) => new AcpDriver(options, callbacks)) as never,
+  const manage = () => new SessionManager((message) => sent.push(message), log, store, "runner", undefined,
+    ((_kind: unknown, options: DriverOptions, callbacks: DriverCallbacks) =>
+      new AcpDriver({ ...options, isolation: undefined }, callbacks)) as never,
     undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
     () => ({ scrubInheritedEnv: launch.scrubInheritedEnv, acpCompatibility: launch.acpCompatibility, promptSuggestions: suggestions }),
     undefined, undefined, undefined, () => PROTOCOL_VERSION);
+  const manager = manage();
   const until = async (predicate: () => boolean, message: string) => {
     for (let i = 0; i < 1_000 && !predicate(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
     assert.ok(predicate(), `${message}\n${logs.join("\n")}`);
@@ -60,7 +63,7 @@ function harness() {
     existsSync(join(state, file)) ? readFileSync(join(state, file), "utf8").trim().split("\n").map((line) => JSON.parse(line)) : [];
   const ready = () => sent.filter((message) => message.type === "prompt_suggestion_ready");
   return {
-    root, dataDir, state, store, manager, suggestions, sent, logs, mode, until, ready,
+    root, dataDir, state, store, manager, manage, suggestions, sent, logs, mode, until, ready,
     ask: (text: string) => manager.promptFromControlPlane({ type: "prompt_session", sessionId: ID, text, personMessage: true }),
     allow: () => manager.requestPromptSuggestion(ID, ready().at(-1)!.turnId),
     offers: () => sent.flatMap((message) => message.type === "session_prompt_suggestion" && message.suggestion ? [message.suggestion] : []),
@@ -133,6 +136,49 @@ scenario("a new message starts while a suggestion is still being made, and that 
   await h.suggestions.settled();
   assert.deepEqual(h.offers(), []);
   assert.deepEqual(readdirSync(join(h.state, "sessions")), [h.store.readMeta(ID)!.agentSessionId]);
+});
+
+for (const backend of ["container", "cloud"]) {
+  scenario(`a session on a ${backend} target never asks the host's agy`, async (h) => {
+    (h.manager as unknown as { resolveLaunchIsolation: unknown }).resolveLaunchIsolation = async () => ({ backend, env: {} });
+    h.ask("Explain the parser");
+    await h.until(() => h.prompts().length === 1 && h.store.readMeta(ID)!.status === "idle", "its turn finishes on the target");
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    assert.deepEqual([h.ready(), existsSync(join(h.state, "suggestion-calls.jsonl"))], [[], false]);
+  });
+}
+
+scenario("a runner that stops during a request still counts it, once", async (h) => {
+  h.ask("Explain the parser");
+  await h.until(() => h.ready().length === 1, "the turn finishes");
+  h.mode.value = "suggest_wait";
+  h.allow();
+  await h.until(() => h.requested().length === 1, "the request is running");
+  // The runner's own order.
+  h.suggestions.shutdown();
+  h.manager.shutdownAll();
+  assert.equal(await waitForPendingKills(10_000), true);
+  const [usage, ...more] = h.suggestionUsage();
+  assert.deepEqual([usage!.promptSuggestions!.map(({ id: _id, at: _at, ...used }) => used), more], [[USED], []]);
+  assert.equal(h.store.readMeta(ID)!.promptSuggestionUsage, undefined);
+  assert.deepEqual(h.offers(), []);
+});
+
+scenario("usage a crash kept from being reported is reported by the next runner, under its own id", async (h) => {
+  const pending = { ...USED, id: "usage-1", at: 5 };
+  // Once as recorded, and once as if the crash came after the report but before the record was cleared.
+  for (const reported of [1, 2]) {
+    h.store.patchMeta(ID, { promptSuggestionUsage: [pending] });
+    const next = h.manage();
+    next.reconcileStore();
+    assert.equal(h.store.readMeta(ID)!.promptSuggestionUsage, undefined, "so the next turn can be offered again");
+    const usage = h.suggestionUsage();
+    assert.equal(usage.length, reported);
+    for (const { parentToolUseId, promptSuggestions } of usage) {
+      assert.deepEqual([parentToolUseId, promptSuggestions], [PROMPT_SUGGESTION_USAGE_PARENT, [pending]], "the id by which it counts once");
+    }
+    next.shutdownAll();
+  }
 });
 
 for (const mode of ["suggest_no_model", "suggest_permission", "suggest_tool", "suggest_error"]) {

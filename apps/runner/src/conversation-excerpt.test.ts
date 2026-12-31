@@ -58,14 +58,14 @@ test("only the person's messages and the agent's own replies count as the conver
   assert.deepEqual(conversationMessages(events), [user("Fix it"), agent("Looking now."), agent("Done.")]);
 });
 
-test("the recent conversation is read from the end of a long history", (t) => {
+test("the recent conversation is read from the end of a long history", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "conversation-excerpt-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const store = new SessionStore(root);
   store.create({ sessionId: "s", driver: "acp", command: "agy", args: [], env: {}, context: { kind: "native" }, cwd: root, title: "t",
     status: "idle", seq: 0, createdAt: 1, updatedAt: 1, config: {}, tokensIn: 0, tokensOut: 0, costUsd: 0 } as unknown as SessionMeta);
   const append = (payload: unknown) => assert.ok(store.appendEvent("s", payload as SessionEventPayload));
-  assert.deepEqual(recentConversation(store, "s"), []);
+  assert.deepEqual(await recentConversation(store, "s"), []);
   for (let turn = 0; turn < 12; turn++) {
     append({ kind: "user_message", text: `ask ${turn}` });
     append({ kind: "agent_message", text: `look ${turn}`, final: true });
@@ -73,7 +73,7 @@ test("the recent conversation is read from the end of a long history", (t) => {
     append({ kind: "agent_message", text: `done ${turn}`, final: true });
   }
   let read = 0;
-  const messages = recentConversation({
+  const messages = await recentConversation({
     usageHistoryTail: (id) => store.usageHistoryTail(id),
     readEventPage: (id, request) => {
       const page = store.readEventPage(id, request);
@@ -85,4 +85,27 @@ test("the recent conversation is read from the end of a long history", (t) => {
     "everything the agent said in a turn is one reply");
   assert.ok(messages.length > EXCERPT_MAX_MESSAGES && read < 500, `${messages.length} messages from ${read} events`);
   assert.doesNotMatch(JSON.stringify(messages), /SECRET/);
+});
+
+test("the last reply is found behind any number of tool events, and a cancelled request stops looking", async () => {
+  const events = [{ kind: "user_message", text: "Fix it" }, { kind: "agent_message", text: "Fixed. LAST REPLY END" },
+    ...Array.from({ length: 9_000 }, () => ({ kind: "tool_call_update", toolCallId: "t", content: "SECRET" }))]
+    .map((payload, index) => ({ seq: index + 1, ts: 1, payload })) as never[];
+  let reads = 0;
+  const store = {
+    usageHistoryTail: () => ({ seq: events.length }),
+    readEventPage: (_id: string, { afterSeq, limit }: { afterSeq: number; limit: number }) => {
+      reads++;
+      const nextAfterSeq = Math.min(afterSeq + limit, events.length);
+      return { ok: true, events: events.slice(afterSeq, nextAfterSeq), page: { nextAfterSeq, hasMore: nextAfterSeq < events.length } } as never;
+    },
+  };
+  assert.deepEqual(decode(encodedExcerpt(await recentConversation(store, "s"))),
+    [{ from: "person", text: "Fix it" }, { from: "agent", text: "Fixed. LAST REPLY END" }]);
+  reads = 0;
+  const abort = new AbortController();
+  const looking = recentConversation(store, "s", abort.signal);
+  abort.abort();
+  assert.deepEqual(await looking, []);
+  assert.equal(reads, 1);
 });

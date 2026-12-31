@@ -363,9 +363,6 @@ export interface Driver {
   /** Whether this process can answer `requestPromptSuggestion` now. False for good once the provider
    * has shown it can't. A provider that suggests by itself (Claude Code) has neither method. */
   canRequestPromptSuggestion?(): boolean;
-  /** Set when this provider's turns never report usage. A suggestion's usage is then reported by itself,
-   * since no turn's record would ever carry it. */
-  readonly turnsReportNoUsage?: true;
   /** Ask the provider, beside the conversation, for the person's likely next message after the turn that
    * just finished. It must leave the conversation, its context use and its turns unchanged. A rejection
    * means no suggestion; the runner never asks twice for a turn. */

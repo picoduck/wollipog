@@ -34,28 +34,33 @@ export const EXCERPT_MAX_MESSAGES = 9;
 export const EXCERPT_MAX_CHARS = 12_000;
 const LAST_REPLY_MAX_CHARS = 8_000;
 const OTHER_MESSAGE_MAX_CHARS = 3_000;
-/** How far back to look. A longer turn than this still ends in its reply. */
+/** How far back to look for all of them. The agent's last reply is looked for all the way. */
 const SCAN_PAGES = 20;
 const SCAN_PAGE_EVENTS = 200;
+
+const MESSAGE_KINDS = new Set(["user_message", "agent_message", "agent_response_completed"]);
 
 interface ConversationHistory {
   usageHistoryTail(id: string): { seq: number };
   readEventPage(id: string, request: { afterSeq: number; limit: number }): HistoryPageResult;
 }
 
-/** The end of a session's conversation, read backwards so a long history costs no more than a short one. */
-export function recentConversation(store: ConversationHistory, sessionId: string): ConversationMessage[] {
+/** The end of a session's conversation, read backwards so a long history costs no more than a short one.
+ * Other sessions get their turn between two reads. */
+export async function recentConversation(store: ConversationHistory, sessionId: string, signal?: AbortSignal): Promise<ConversationMessage[]> {
   let end = store.usageHistoryTail(sessionId).seq;
   let events: StoredEvent[] = [];
   let messages: ConversationMessage[] = [];
-  for (let scanned = 0; end > 0 && scanned < SCAN_PAGES; scanned++) {
+  for (let scanned = 0; end > 0 && (scanned < SCAN_PAGES || !messages.some(({ role }) => role === "assistant")); scanned++) {
+    if (scanned) await new Promise((resolve) => { setImmediate(resolve); });
+    if (signal?.aborted) return [];
     const start = Math.max(0, end - SCAN_PAGE_EVENTS);
     const window: StoredEvent[] = [];
     // A page is also bounded in bytes, so one window can take several.
     for (let afterSeq = start; afterSeq < end;) {
       const page = store.readEventPage(sessionId, { afterSeq, limit: end - afterSeq });
       if (!page.ok) throw new Error(`conversation history could not be read: ${page.code}`);
-      window.push(...page.events.filter(({ seq }) => seq <= end));
+      window.push(...page.events.filter(({ seq, payload }) => seq <= end && MESSAGE_KINDS.has(payload.kind)));
       if (!page.page.hasMore || page.page.nextAfterSeq <= afterSeq) break;
       afterSeq = page.page.nextAfterSeq;
     }

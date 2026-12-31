@@ -14,6 +14,7 @@ import {
   parseAntigravityVersion,
   type AntigravitySetupSupervisorOptions,
 } from "./antigravity-setup.js";
+import { executableTargetIdentity } from "./discovery/resolve.js";
 import { spawnAgent, waitForPendingKills, type AgentProcess } from "./spawn.js";
 
 // Every test runs Google's CLI as a credential-free fixture (fixtures/antigravity/fake-agy.mjs).
@@ -215,6 +216,25 @@ test("an unsupported platform reports guidance without running anything", async 
   assert.equal(view.status, "unsupported");
   assert.equal(view.failure, "unsupported_platform");
   assert.equal(resolved, false);
+});
+
+test("a signed-out executable may still delete a conversation, but nothing may launch a session (#5541)", async () => {
+  const { setup } = supervisor();
+  assert.equal(setup.acquireCleanupTarget(), null, "nothing is checked yet");
+  assert.equal((await setup.check()).status, "sign_in_required");
+  assert.equal(setup.acquireLaunchTarget(), null);
+  const signedOut = setup.acquireCleanupTarget()!;
+  assert.deepEqual([signedOut.command, signedOut.version, signedOut.targetIdentity], [agy, setup.current().executable!.version, executableTargetIdentity(agy)]);
+  signedOut.release();
+  writeFileSync(join(state, "signed-in"), "fixture");
+  assert.equal((await setup.check()).status, "ready");
+  const [cleanup, launch] = [setup.acquireCleanupTarget()!, setup.acquireLaunchTarget()!];
+  assert.deepEqual([cleanup.command, cleanup.targetIdentity], [launch.command, launch.targetIdentity], "what a session would launch");
+  cleanup.release();
+  launch.release();
+  mode("version_fail");
+  await setup.check();
+  assert.equal(setup.acquireCleanupTarget(), null, "an executable whose version can't be read runs nothing");
 });
 
 test("a working runtime without a sign-in reports sign_in_required", async () => {

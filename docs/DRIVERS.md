@@ -340,8 +340,8 @@ methods:
   `{text, usage?}`. Return `text: null` for an answer that tried to use a tool. Stop at once when `signal`
   aborts, and never make the next turn wait. Report `usage` even when the answer is not used.
 
-A driver whose turns never emit `token_usage` also sets `turnsReportNoUsage`. No turn's record would ever
-carry a suggestion's usage there, so the runner reports it at once in a record of its own.
+ACP turns never emit `token_usage`, so no turn's record would ever carry a suggestion's usage there. For
+those sessions the runner reports it at once, or at its next start, in a record of its own.
 
 Set `supportsPromptSuggestions` in the installation's capabilities, and add the agent to
 `apps/web/src/prompt-suggestion-agents.ts`. A provider that reports background work some time after a
@@ -396,7 +396,9 @@ nothing from the prompt cache. So `apps/runner/src/antigravity-suggestion.ts` ma
 conversation of its own, from agy 1.6.7:
 
 - It launches the executable and credential context a session would, as `agy acp --agent
-  wollipog-suggestion`, in an empty folder under the runner's data directory. The agent's definition in that
+  wollipog-suggestion`, in an empty folder under the runner's data directory. A file that changed since its
+  version was checked isn't launched, and the setup checks it again. Sessions on a container or cloud target
+  have another executable and account, so they get no suggestions. The agent's definition in that
   folder has no tools, no MCP servers and none of agy's default components. agy runs its default agent, with
   tools, when it doesn't know an agent's name. So any tool call, permission request or other request from
   agy is refused, cancels the prompt and makes the answer `text: null`.
@@ -412,8 +414,9 @@ conversation of its own, from agy 1.6.7:
   has ended, `agy conversations clean --yes <id>` deletes that conversation alone. The record goes only when
   agy says that it deleted one conversation or doesn't know that id. Until then the deletion is repeated
   after 30 seconds, 5 minutes, 30 minutes and then every hour, also after a runner restart. While 20 wait,
-  no new requests are made. agy can't delete anything under runner-owned bwrap or Seatbelt isolation, where
-  its state is read-only, so there are no suggestions there.
+  no new requests are made. Deleting needs no sign-in, so it also works while the account is signed out.
+  agy can't delete anything under runner-owned bwrap or Seatbelt isolation, where its state is read-only, so
+  there are no suggestions there.
 
 Measured with agy 1.6.7 and a signed-in account on Linux, 2026-12-31, with a harmless conversation: six
 requests took 2.8 to 4.1 seconds from process start to answer, most of it spent opening the conversation.
@@ -427,8 +430,9 @@ process, and left the other conversations. Looking up an id among many thousands
 
 Known gaps: agy keeps a transcript of the request in `brain/<id>/` in its own state directory (about 16 KB,
 with the excerpt), as it does for every conversation, and `conversations clean` doesn't remove it. A runner
-killed between `session/new` and its answer leaves one empty conversation whose id nobody knows. Nothing
-is guessed at or deleted by age, size or title.
+killed between `session/new` and its answer leaves one empty conversation whose id nobody knows. One that
+is stopped cancels the request and waits up to 3 seconds for its id and usage. Nothing is guessed at or
+deleted by age, size or title.
 
 ## 2. ClaudeCodeDriver — native `claude` (subscription)
 

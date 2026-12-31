@@ -17,6 +17,7 @@ import { AGENT_CONTROL_RELAY_KEY_ENV } from "./agent-control-relay.js";
 import type { AntigravityCredentialContext } from "./antigravity-setup.js";
 import { excerptPrompt, type ConversationMessage } from "./conversation-excerpt.js";
 import { versionAtLeast } from "./discovery/codex-app-server.js";
+import { launchTargetStillMatches } from "./discovery/resolve.js";
 import type { PromptSuggestionAnswer, PromptSuggestionRequest, PromptSuggestionUsage } from "./drivers/driver.js";
 import { JsonRpcPeer } from "./jsonrpc.js";
 import { killTreeAndWait, spawnAgent, trackPendingKill, type AgentProcess } from "./spawn.js";
@@ -65,6 +66,8 @@ const PROMPT_MS = 45_000;
 /** agy answers a cancel within milliseconds, with what the request used. */
 const CANCEL_MS = 2_000;
 const EXIT_MS = 2_000;
+/** How long a runner that is ending waits for a cancelled request's usage, or a deletion under way. */
+const SHUTDOWN_MS = 3_000;
 const CLEAN_MS = 60_000;
 const ANSWER_MAX_CHARS = 4_096;
 const OUTPUT_MAX_CHARS = 16_384;
@@ -76,6 +79,8 @@ const MAX_PENDING = 20;
 export interface AntigravitySuggestionTarget {
   command: string;
   version?: string;
+  /** The file whose version was checked. */
+  targetIdentity?: string;
   context: AntigravityCredentialContext;
   release: () => void;
 }
@@ -87,11 +92,16 @@ export interface AntigravitySuggestionOptions {
   available: () => boolean;
   /** What a session would launch now, or null when nothing may run. */
   acquireLaunchTarget: () => AntigravitySuggestionTarget | null;
+  /** What may delete a conversation, which needs no sign-in. */
+  acquireCleanupTarget: () => AntigravitySuggestionTarget | null;
+  /** The executable is no longer the file that was checked. */
+  onTargetChanged: () => void;
   log: (message: string) => void;
   spawn?: typeof spawnAgent;
   kill?: typeof killTreeAndWait;
   retryDelaysMs?: readonly number[];
   cancelMs?: number;
+  syncDirectory?: (path: string) => Promise<void>;
 }
 
 export interface AntigravitySuggestionRequest extends PromptSuggestionRequest {
@@ -111,7 +121,7 @@ export class AntigravitySuggestions {
   private retries = 0;
   /** agy refused the model although the setup offered it. Not tried again before the runner restarts. */
   private modelRefused = false;
-  private stopped = false;
+  private readonly stopping = new AbortController();
 
   constructor(private readonly options: AntigravitySuggestionOptions) {
     this.root = join(options.dataDir, "antigravity-suggestions");
@@ -146,17 +156,26 @@ export class AntigravitySuggestions {
     while (this.work.size) await Promise.all(this.work);
   }
 
-  /** Conversations left to delete stay written down for the next start. */
+  private get stopped(): boolean {
+    return this.stopping.signal.aborted;
+  }
+
+  /** Cancels a running request and waits briefly for what it used. Conversations left to delete stay
+   * written down for the next start. */
   shutdown(): void {
-    this.stopped = true;
+    if (this.stopped) return;
+    this.stopping.abort();
     if (this.retryTimer) clearTimeout(this.retryTimer);
     this.retryTimer = null;
-    for (const child of this.children) trackPendingKill(this.kill(child));
+    if (!this.work.size) return;
+    trackPendingKill(Promise.race([this.settled(), delay(SHUTDOWN_MS)])
+      .then(() => Promise.all([...this.children].map((child) => this.kill(child))))
+      .then((killed) => killed.every(Boolean)));
   }
 
   private async run(request: AntigravitySuggestionRequest, answer: (answer: PromptSuggestionAnswer) => void,
     fail: (error: unknown) => void): Promise<void> {
-    const { signal } = request;
+    const signal = AbortSignal.any([request.signal, this.stopping.signal]);
     if (signal.aborted || !this.available()) return;
     const target = this.options.acquireLaunchTarget();
     if (!target) return;
@@ -166,7 +185,7 @@ export class AntigravitySuggestions {
     try {
       if (!target.version || !versionAtLeast(target.version, MIN_VERIFIED_ANTIGRAVITY_SUGGESTION_VERSION)) return;
       folder = await this.makeFolder();
-      if (signal.aborted || this.stopped) return;
+      if (signal.aborted || !this.unchanged(target)) return;
       child = this.launch(target, ["acp", "--agent", AGENT], folder);
       const exited = whenClosed(child);
       child.stderr.resume(); // It names the account.
@@ -174,7 +193,7 @@ export class AntigravitySuggestions {
       child.once("error", () => peer.dispose("Antigravity could not be started"));
       child.once("close", () => peer.dispose("Antigravity exited"));
       try {
-        answer(await this.converse(peer, folder, request, (created) => { id = created; }));
+        answer(await this.converse(peer, folder, { ...request, signal }, (created) => { id = created; }));
       } catch (error) {
         fail(error);
       } finally {
@@ -203,7 +222,7 @@ export class AntigravitySuggestions {
     const { signal } = request;
     negotiateAcpInitialize(await peer.request("initialize", { ...acpInitializeRequest(),
       clientCapabilities: { fs: { readTextFile: false, writeTextFile: false }, terminal: false } }, { deadlineAt: Date.now() + HANDSHAKE_MS }));
-    if (signal.aborted || this.stopped) return { text: null };
+    if (signal.aborted) return { text: null };
     // From here agy may have saved a conversation, so its id is waited for even when `signal` aborts.
     const created = await peer.request<{ sessionId?: unknown }>("session/new", { cwd: folder, mcpServers: [] },
       { deadlineAt: Date.now() + SESSION_MS });
@@ -213,7 +232,7 @@ export class AntigravitySuggestions {
     this.pending.add(id);
     opened(id);
     await this.writeRecord(id);
-    if (signal.aborted || this.stopped) return { text: null };
+    if (signal.aborted) return { text: null };
     if (!await this.selectModel(peer, id)) {
       this.modelRefused = true;
       return { text: null };
@@ -285,6 +304,13 @@ export class AntigravitySuggestions {
     return folder;
   }
 
+  /** An update can replace the file at the same path, and another version may give the agent tools. */
+  private unchanged({ command, targetIdentity }: AntigravitySuggestionTarget): boolean {
+    if (!targetIdentity || launchTargetStillMatches({ command, args: [] }, { kind: "native" }, targetIdentity)) return true;
+    this.options.onTargetChanged();
+    return false;
+  }
+
   private launch(target: AntigravitySuggestionTarget, args: string[], cwd: string): AgentProcess {
     const child = (this.options.spawn ?? spawnAgent)({
       command: target.command, args, cwd, env: { ...target.context.env },
@@ -305,18 +331,20 @@ export class AntigravitySuggestions {
     await mkdir(this.recordsDir, { recursive: true, mode: 0o700 });
     const record = await open(join(this.recordsDir, id), "w", 0o600);
     try { await record.sync(); } finally { await record.close(); }
-    if (process.platform === "win32") return; // It has no directory to sync.
-    const directory = await open(this.recordsDir, "r");
-    try { await directory.sync(); } finally { await directory.close(); }
+    // Each folder's own entry too: the first request may have made them.
+    for (const directory of [this.recordsDir, this.root, this.options.dataDir]) {
+      await (this.options.syncDirectory ?? syncDirectory)(directory);
+    }
   }
 
   /** Delete one conversation by its id, and forget the id only once agy says that it is gone. */
   private async clean(id: string): Promise<boolean> {
-    const target = this.options.acquireLaunchTarget();
+    const target = this.options.acquireCleanupTarget();
     if (!target) return false;
     let child: AgentProcess | undefined;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
+      if (!this.unchanged(target)) return false;
       child = this.launch(target, ["conversations", "clean", "--yes", id], this.root);
       let output = "";
       const capture = (chunk: Buffer) => { output = `${output}${chunk.toString("utf8")}`.slice(-OUTPUT_MAX_CHARS); };
@@ -371,6 +399,12 @@ function whenClosed(child: AgentProcess): Promise<number> {
     child.once("error", () => resolve(-1));
     child.once("close", (code) => resolve(code ?? -1));
   });
+}
+
+async function syncDirectory(path: string): Promise<void> {
+  if (process.platform === "win32") return; // It can't sync one.
+  const directory = await open(path, "r");
+  try { await directory.sync(); } finally { await directory.close(); }
 }
 
 function delay(ms: number): Promise<void> {

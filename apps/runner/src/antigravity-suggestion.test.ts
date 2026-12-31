@@ -7,6 +7,8 @@ import { randomUUID } from "node:crypto";
 import { test } from "node:test";
 import { antigravityCredentialContext } from "./antigravity-setup.js";
 import { antigravitySuggestionsSupported, AntigravitySuggestions, type AntigravitySuggestionOptions } from "./antigravity-suggestion.js";
+import { executableTargetIdentity } from "./discovery/resolve.js";
+import { waitForPendingKills } from "./spawn.js";
 import { parsePromptSuggestionAnswer, PROMPT_SUGGESTION_PROMPT } from "./prompt-suggestion-request.js";
 
 // `agy` is the credential-free fixture fixtures/antigravity/fake-agy-suggestion.mjs, which models what
@@ -34,17 +36,20 @@ function fixture(modes: string) {
   const mode = { value: modes };
   const logs: string[] = [];
   const held = { now: 0 };
-  const target = { version: "1.6.7" as string | undefined, runnable: true };
+  const target = { version: "1.6.7" as string | undefined, runnable: true, signedIn: true, identity: undefined as string | undefined, changes: 0 };
   const started: AntigravitySuggestions[] = [];
+  const acquire = () => {
+    held.now++;
+    return { command: agy, ...(target.version ? { version: target.version } : {}), ...(target.identity ? { targetIdentity: target.identity } : {}),
+      release: () => { held.now--; },
+      context: { ...antigravityCredentialContext({}), env: { FAKE_AGY_STATE: state, FAKE_AGY_MODE: mode.value } } };
+  };
   const start = (extra: Partial<AntigravitySuggestionOptions> = {}) => {
     const suggestions = new AntigravitySuggestions({
       dataDir, available: () => true, log: (message) => logs.push(message), retryDelaysMs: [20, 40], cancelMs: 200,
-      acquireLaunchTarget: () => {
-        if (!target.runnable) return null;
-        held.now++;
-        return { command: agy, ...(target.version ? { version: target.version } : {}), release: () => { held.now--; },
-          context: { ...antigravityCredentialContext({}), env: { FAKE_AGY_STATE: state, FAKE_AGY_MODE: mode.value } } };
-      },
+      acquireLaunchTarget: () => target.runnable && target.signedIn ? acquire() : null,
+      acquireCleanupTarget: () => target.runnable ? acquire() : null,
+      onTargetChanged: () => { target.changes++; },
       ...extra,
     });
     started.push(suggestions);
@@ -67,7 +72,7 @@ function fixture(modes: string) {
   };
   const records = () => readdirSync(join(own, "cleanup"));
   return {
-    state, own, logs, held, mode, target, start, calls, until, made, records,
+    state, dataDir, agy, own, logs, held, mode, target, start, calls, until, made, records,
     /** Everything a request may leave behind is gone. */
     clean: () => {
       assert.deepEqual(made(), [], "its conversation is deleted");
@@ -230,6 +235,57 @@ check("nothing is sent unless the id could be written down first", "", async (f)
   assert.deepEqual(f.calls("session/prompt"), []);
 });
 
+check("nothing is sent until every folder that leads to the id is on disk too", "", async (f) => {
+  const synced: string[] = [];
+  const failing = f.start({ syncDirectory: async (path) => { synced.push(path); if (path === f.dataDir) throw new Error("disk"); } });
+  await assert.rejects(ask(failing), /disk/);
+  await failing.settled();
+  assert.deepEqual(synced, [join(f.own, "cleanup"), f.own, f.dataDir]);
+  assert.deepEqual(f.calls("session/prompt"), []);
+  f.clean();
+});
+
+check("an executable that changed since its check is not launched, for a request or a deletion", "", async (f) => {
+  f.target.identity = executableTargetIdentity(f.agy)!;
+  const suggestions = f.start();
+  assert.equal((await ask(suggestions)).text, ANSWER);
+  await suggestions.settled();
+  f.clean();
+  const calls = f.calls().length;
+  writeFileSync(f.agy, `${readFileSync(f.agy, "utf8")}# replaced\n`);
+  assert.deepEqual(await ask(suggestions), { text: null });
+  await suggestions.settled();
+  assert.deepEqual([f.calls().length, f.target.changes], [calls, 1], "it is checked again instead");
+  const id = randomUUID();
+  writeFileSync(join(f.state, "sessions", id), "");
+  writeFileSync(join(f.own, "cleanup", id), "");
+  const next = f.start();
+  await f.until(() => f.target.changes > 1, "the deletion waits for that check");
+  assert.deepEqual([f.calls().length, f.records()], [calls, [id]]);
+  f.target.identity = executableTargetIdentity(f.agy)!;
+  await f.until(() => !f.records().length, "and then happens");
+  await next.settled();
+  f.clean();
+});
+
+check("a conversation is deleted while the account is signed out", "clean_fail", async (f) => {
+  const first = f.start();
+  assert.equal((await ask(first)).text, ANSWER);
+  await f.until(() => f.calls("clean").length > 0, "the deletion fails");
+  first.shutdown();
+  await first.settled();
+  const [id] = f.records();
+  f.target.signedIn = false;
+  f.mode.value = "";
+  const second = f.start();
+  await f.until(() => !f.records().length, "the next runner deletes it");
+  await second.settled();
+  assert.equal(f.calls("clean").at(-1)!.args!.at(-1), id);
+  assert.deepEqual(await ask(second), { text: null });
+  assert.equal(f.calls("session/prompt").length, 1, "but nothing new is asked");
+  f.clean();
+});
+
 for (const mode of ["clean_fail", "clean_in_use"]) {
   check(`a deletion that did not happen is repeated for that conversation only (${mode})`, mode, async (f) => {
     const suggestions = f.start();
@@ -270,17 +326,40 @@ check("a deletion cut short by a runner restart is finished by the next runner",
 
 check("a runner that ends during a request leaves its id for the next one", "suggest_wait", async (f) => {
   const first = f.start();
-  const answer = ask(first).catch(() => {});
+  const answer = ask(first);
   await f.until(() => f.calls("session/prompt").length === 1, "the request is running");
   const [id] = f.records();
   assert.deepEqual(f.made(), [id], "written down before the excerpt is sent");
   first.shutdown();
-  await answer; await first.settled();
+  assert.equal(await waitForPendingKills(10_000), true);
+  assert.deepEqual(await answer, { text: null, usage: USAGE }, "the runner's own wait is long enough for its usage");
+  await first.settled();
+  assert.equal(f.calls("session/cancel").length, 1);
   assert.deepEqual([f.made(), f.calls("clean")], [[id], []]);
   const second = f.start();
   await f.until(() => !f.records().length, "the next runner deletes it");
   await second.settled();
   f.clean();
+});
+
+check("a runner that ends while the conversation opens still learns its id, and never waits long", "suggest_slow_session", async (f) => {
+  const first = f.start();
+  const answer = ask(first);
+  await f.until(() => f.calls("session/new").length === 1, "the conversation is opening");
+  first.shutdown();
+  assert.equal(await waitForPendingKills(10_000), true);
+  assert.deepEqual(await answer, { text: null });
+  assert.deepEqual([f.records(), f.calls("session/prompt")], [f.made(), []]);
+  assert.equal(f.records().length, 1);
+
+  f.mode.value = "clean_hang";
+  const second = f.start();
+  await f.until(() => f.calls("clean").length === 1, "a deletion hangs");
+  const started = Date.now();
+  second.shutdown();
+  assert.equal(await waitForPendingKills(10_000), true);
+  assert.ok(Date.now() - started < 6_000);
+  assert.equal(f.records().length, 1);
 });
 
 check("a conversation that is already gone needs no more deleting", "", async (f) => {

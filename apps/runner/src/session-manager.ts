@@ -1140,6 +1140,12 @@ export function effectiveAcpCompatibility(
   } };
 }
 
+/** Whether no later turn will carry a suggestion's usage: the session has ended, or it speaks ACP, whose
+ * `usage_update` tells the context's size and cost but never a turn's tokens (#5541). */
+function suggestionUsageGoesAlone(meta: Pick<SessionMeta, "status" | "driver">): boolean {
+  return isTerminal(meta.status) || meta.driver === "acp";
+}
+
 /** Bound on the conversation carried into a fresh Antigravity conversation (`conversationHandoff`):
  * the newest turns that fit, so the seed stays a modest share of one prompt. */
 const CONVERSATION_HANDOFF_MAX_CHARS = 24_000;
@@ -8625,8 +8631,6 @@ export class SessionManager {
         this.store.patchMeta(m.sessionId, { status: "input_required" });
       } else if (terminal) {
         if (reconciled.pendingApproval) this.store.patchMeta(m.sessionId, { pendingApproval: null });
-        // The runner stopped between ending this session and reporting its last suggestions (#5539).
-        this.reportSuggestionUsage(m.sessionId);
       } else if (pendingRequests(reconciled.pendingApproval).some((request) => request.ownerToolUseId)) {
         // The parent conversation's resume coordinate cannot resume an exact child callback.
         // Preserve child questions for inspection/dismissal, but never offer parent continuation.
@@ -8705,6 +8709,8 @@ export class SessionManager {
           this.log(`failed worktree recovery reconciliation failed for ${boundedSessionIdForLog(m.sessionId)}: ${errText(error)}`);
         });
       }
+      // The runner stopped between recording a suggestion's usage and reporting it (#5539).
+      if (suggestionUsageGoesAlone(reconciled)) this.reportSuggestionUsage(m.sessionId);
       const finalMeta = this.store.readMetaIfCached?.(m.sessionId) ?? reconciled;
       reconciledSessions.push(finalMeta);
       this.scheduleHistoricalClaudeJobReconciliation(finalMeta, "startup");
@@ -12489,7 +12495,8 @@ export class SessionManager {
               ...(interrupted ? { claudeRepublicationInterrupted: true } : {}) };
           })(),
           acpSessionContext,
-          ...(launchPreparation?.promptSuggestions && !meta.review
+          // A container or cloud target has its own executable and account, and this source asks the host's.
+          ...(launchPreparation?.promptSuggestions && !meta.review && isolation?.backend !== "container" && isolation?.backend !== "cloud"
             ? { promptSuggestions: this.excerptSuggestions(sessionId, launchPreparation.promptSuggestions) } : {}),
           acpAgentControlServerName,
           ...(canUseWorktreeAuto && meta.agentId === ANTIGRAVITY_AGENT_ID && meta.context.kind === "native" &&
@@ -15343,20 +15350,20 @@ export class SessionManager {
   private excerptSuggestions(sessionId: string, source: NonNullable<SessionLaunchPreparation["promptSuggestions"]>): PromptSuggestionSource {
     return {
       available: () => source.available(),
-      request: async (request) => source.request({ ...request, messages: recentConversation(this.store, sessionId) }),
+      request: async (request) => source.request({ ...request, messages: await recentConversation(this.store, sessionId, request.signal) }),
     };
   }
 
   /** Counts a request's usage without letting it stop a session: the control plane re-checks every budget
    * when a turn ends or an idle session reports, so it waits for a turn's own next usage, whose record
-   * carries it (`emitEvent`), or for the session's end. Where turns report none, it goes by itself now, in
-   * the record that gates nothing. */
+   * carries it (`emitEvent`), or for the session's end. Where neither is to come, it goes by itself now,
+   * in the record that gates nothing. */
   private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
     this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, id: randomUUID(), at: Date.now() }] });
     this.store.flush(sessionId);
-    if (isTerminal(meta.status) || this.active.get(sessionId)?.client.turnsReportNoUsage) this.reportSuggestionUsage(sessionId);
+    if (suggestionUsageGoesAlone(meta)) this.reportSuggestionUsage(sessionId);
   }
 
   private reportSuggestionUsage(sessionId: string): void {

@@ -568,6 +568,8 @@ export class AntigravitySetupSupervisor {
   private installing: Promise<void> | null = null;
   /** What session launches may run (#4779): see `antigravity-launch-ledger.ts`. */
   private readonly launches = new AntigravityLaunchLedger();
+  /** The executable whose version the last check read, whether or not the sign-in works. */
+  private versionChecked: { command: string; version: string; targetIdentity: string; managed: boolean } | null = null;
   /** Executables launches resolved and still need kept (until their agent answers), with counts. */
   private readonly launchesInUse = new Map<string, number>();
   private installAbort: AbortController | null = null;
@@ -688,7 +690,19 @@ export class AntigravitySetupSupervisor {
     context: AntigravityCredentialContext;
     release: () => void;
   } | null {
-    const target = this.launchableTarget();
+    return this.holdTarget(this.launchableTarget());
+  }
+
+  /** What may run a command that needs no sign-in, held like `acquireLaunchTarget` (#5541): what a
+   * session would launch, or else the executable whose version the last check read. */
+  acquireCleanupTarget(): ReturnType<AntigravitySetupSupervisor["acquireLaunchTarget"]> {
+    return this.holdTarget(this.launchableTarget() ??
+      (this.versionChecked && { ...this.versionChecked, context: this.credentialContext(this.versionChecked.managed) }));
+  }
+
+  private holdTarget(target: {
+    command: string; version?: string; targetIdentity?: string; managed: boolean; context: AntigravityCredentialContext;
+  } | null): ReturnType<AntigravitySetupSupervisor["acquireLaunchTarget"]> {
     if (!target) return null;
     const { command, version, targetIdentity, managed } = target;
     this.launchesInUse.set(command, (this.launchesInUse.get(command) ?? 0) + 1);
@@ -1097,6 +1111,7 @@ export class AntigravitySetupSupervisor {
     // File-level identity captured before the version check and re-checked after it, so an in-place
     // replacement of a PATH executable is detected before any usage probe runs.
     let targetIdentity: string | null = null;
+    this.versionChecked = null;
     if (managed) {
       const path = this.store.executablePath();
       try { managedGeneration = realpathSync(path); } catch { managedGeneration = undefined; }
@@ -1134,19 +1149,22 @@ export class AntigravitySetupSupervisor {
       executable = { path: pathCopy, ...(versioned.version ? { version: versioned.version } : {}), source: "path" };
       targetIdentity = beforeIdentity;
     }
+    const checkedCommand = executable.source === "managed" ? managedGeneration ?? executable.path : executable.path;
+    if (executable.version && targetIdentity) {
+      this.versionChecked = { command: checkedCommand, version: executable.version, targetIdentity, managed: executable.source === "managed" };
+    }
     const access = await this.checkAccess(executable.path, executable.source === "managed");
     await awaitLatest(access.status === "verification_failed" && access.failure === "timed_out");
     if (access.status === "ready") {
       const isManaged = executable.source === "managed";
-      const launchCommand = isManaged ? managedGeneration ?? executable.path : executable.path;
-      const finalIdentity = targetIdentity ? executableTargetIdentity(launchCommand) : null;
+      const finalIdentity = targetIdentity ? executableTargetIdentity(checkedCommand) : null;
       if (targetIdentity && finalIdentity !== targetIdentity) {
         return this.settleCheck({ ...base, status: "verification_failed", failure: "version_check_failed",
           executable, checkedAt: this.now() });
       }
       return this.settleCheck({ ...base, status: "ready", executable, models: access.models, checkedAt: this.now() },
         {
-          command: launchCommand,
+          command: checkedCommand,
           managed: isManaged,
           ...(executable.version ? { version: executable.version } : {}),
           ...(targetIdentity ? { targetIdentity } : {}),
