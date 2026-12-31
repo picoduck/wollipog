@@ -363,6 +363,9 @@ export interface Driver {
   /** Whether this process can answer `requestPromptSuggestion` now. False for good once the provider
    * has shown it can't. A provider that suggests by itself (Claude Code) has neither method. */
   canRequestPromptSuggestion?(): boolean;
+  /** The model the next request would use, from a driver whose provider may not cache a repeated prefix.
+   * Two requests in a row without cached input for that model are the last ones it gets (#5540). */
+  promptSuggestionModel?(): string | null;
   /** Ask the provider, beside the conversation, for the person's likely next message after the turn that
    * just finished. It must leave the conversation, its context use and its turns unchanged. A rejection
    * means no suggestion; the runner never asks twice for a turn. */

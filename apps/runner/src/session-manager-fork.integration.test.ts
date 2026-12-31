@@ -282,6 +282,7 @@ for (const sourceDriver of ["codex-app-server", "claude-code"] as const) {
       forkPoints: { "1": { tree, baseCommit, agentTurnId: "private-turn-id", eventSeq: 3 } },
       claudeUsageCheckpoint: { sessionId: "source-conversation", totalCostUsd: 0.5, models: {}, accountingScope: "process" },
       claudeUsageCheckpointSeq: 99,
+      uncachedPromptSuggestions: { model: "test-model", count: 2 },
     };
     store.create(source);
     store.appendEvent(source.sessionId, { kind: "user_message", text: "Keep the checkpoint", final: true });
@@ -337,6 +338,7 @@ for (const sourceDriver of ["codex-app-server", "claude-code"] as const) {
       assert.equal(child.tokensIn, 0); assert.equal(child.costUsd, 0);
       assert.deepEqual([child.claudeUsageCheckpoint, child.claudeUsageCheckpointSeq], [undefined, undefined],
         "the fork renumbers its history, so a source accounting cursor would hide its first live requests");
+      assert.equal(child.uncachedPromptSuggestions, undefined, "it has made no suggestion request of its own");
       assert.equal(readFileSync(join(child.worktreePath!, "file.txt"), "utf8"), "checkpoint");
       assert.equal(git(child.worktreePath!, ["rev-parse", "HEAD"]), baseCommit);
       assert.equal(readFileSync(join(worktree.path, "file.txt"), "utf8"), "later source state");
@@ -424,6 +426,7 @@ test("provider fork preserves exact post-turn files, commit base, and target cwd
       tokensOut: 2,
       costUsd: 0,
       ratePricedUsage: [{ inputTokens: 1, netInputTokens: 1, outputTokens: 2, cachedInputTokens: 0, cacheCreationInputTokens: 0, reasoningOutputTokens: 0 }],
+      uncachedPromptSuggestions: { model: "openai/large", count: 2 },
       preview: null,
       pendingApproval: null,
       worktreeHooks: {
@@ -580,6 +583,8 @@ test("provider fork preserves exact post-turn files, commit base, and target cwd
     assert.ok(guard[0]!.includes(target.worktreePath!), "the Orchestrator guard protects the fork");
     assert.equal(target.agentSessionId, "thread-forked");
     assert.equal(target.costReconciliationRevision, undefined, "a fork has its own accounting ledger");
+    assert.deepEqual([target.uncachedPromptSuggestions, store.readMeta("s_source")!.uncachedPromptSuggestions?.count], [undefined, 2],
+      "a fork has made no suggestion request of its own, and its source keeps its cutoff");
     assert.equal(target.costReconciliationDeltaUsd, undefined);
     assert.deepEqual(target.ratePricedUsage, [], "a fork counts its own rate-priced usage from zero, never its source's");
     manager.syncPricedSessionCost("s_target", 0.01);

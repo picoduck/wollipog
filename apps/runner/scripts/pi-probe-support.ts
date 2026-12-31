@@ -78,13 +78,16 @@ export function observerLoaded(sandbox: PiSandbox): boolean {
   try { return readFileSync(sandbox.netLog, "utf8").includes('"observer_loaded"'); } catch { return false; }
 }
 
-export interface ScriptedTurn { text?: string; reasoning?: string; toolCalls?: { name: string; arguments: Json }[]; holdMs?: number }
-export interface ScriptedProvider { port: number; requests: Json[]; close(): Promise<void> }
+export interface ScriptedTurn { text?: string; reasoning?: string; toolCalls?: { name: string; arguments: Json }[]; holdMs?: number; cachedTokens?: number }
+/** `dropped` counts the requests Pi closed before they were answered. */
+export interface ScriptedProvider { port: number; requests: Json[]; dropped: number; close(): Promise<void> }
 
 /** OpenAI-compatible chat-completions stream served on 127.0.0.1 only. */
 export async function startScriptedProvider(reply: (body: Json, index: number) => ScriptedTurn): Promise<ScriptedProvider> {
   const requests: Json[] = [];
+  let dropped = 0;
   const server = createServer((request: IncomingMessage, response) => {
+    response.on("close", () => { if (!response.writableEnded) dropped++; });
     let body = "";
     request.setEncoding("utf8");
     request.on("data", chunk => { body += chunk; });
@@ -105,7 +108,8 @@ export async function startScriptedProvider(reply: (body: Json, index: number) =
           function: { name: call.name, arguments: JSON.stringify(call.arguments) } })) }, null));
         response.write(chunk({}, turn.toolCalls?.length ? "tool_calls" : "stop"));
         response.write(`data: ${JSON.stringify({ id: "usage", object: "chat.completion.chunk", created: 0, model: PI_PROBE_MODEL.id, choices: [],
-          usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16 } })}\n\n`);
+          usage: { prompt_tokens: 12, completion_tokens: 4, total_tokens: 16,
+            ...(turn.cachedTokens ? { prompt_tokens_details: { cached_tokens: turn.cachedTokens } } : {}) } })}\n\n`);
         response.end("data: [DONE]\n\n");
       };
       if (turn.holdMs) setTimeout(finish, turn.holdMs).unref(); else finish();
@@ -117,6 +121,7 @@ export async function startScriptedProvider(reply: (body: Json, index: number) =
   return {
     port: (server.address() as net.AddressInfo).port,
     requests,
+    get dropped() { return dropped; },
     close: () => new Promise<void>(resolve => { server.closeAllConnections(); server.close(() => resolve()); }),
   };
 }

@@ -1,7 +1,7 @@
 import { OWNER_CONFIRMATION_NOTICE_PREFIX, type PromptSessionMessage, type WollipogPromptOrigin } from "@wollipog/protocol";
 import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON, isAgentQuestionPreference } from "@wollipog/protocol";
 import { normalizePromptSuggestion, type PromptSuggestion, type PromptSuggestionReadyMessage } from "@wollipog/protocol";
-import { parsePromptSuggestionAnswer, PROMPT_SUGGESTION_PROMPT, PROMPT_SUGGESTION_TIMEOUT_MS } from "./prompt-suggestion-request.js";
+import { MAX_UNCACHED_PROMPT_SUGGESTIONS, parsePromptSuggestionAnswer, PROMPT_SUGGESTION_PROMPT, PROMPT_SUGGESTION_TIMEOUT_MS } from "./prompt-suggestion-request.js";
 import type { RpcError } from "./jsonrpc.js";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { isProviderCapacityFailure, PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
@@ -9745,6 +9745,7 @@ export class SessionManager {
       tokensOut: retainAccounting ? (prior?.tokensOut ?? 0) : 0,
       ratePricedUsage: retainAccounting ? prior?.ratePricedUsage : [],
       ...(retainAccounting && prior?.promptSuggestionUsage ? { promptSuggestionUsage: prior.promptSuggestionUsage } : {}),
+      ...(prior?.uncachedPromptSuggestions ? { uncachedPromptSuggestions: prior.uncachedPromptSuggestions } : {}),
       acknowledgedCostUsd: retainAccounting ? prior?.acknowledgedCostUsd : undefined,
       acknowledgedSuggestionCost: retainAccounting ? prior?.acknowledgedSuggestionCost : undefined,
       contextTokensUsed: priorResumeId ? prior?.contextTokensUsed : undefined,
@@ -15272,6 +15273,9 @@ export class SessionManager {
     const meta = this.store.readMeta(sessionId)!;
     // The control plane can't check a budget against usage it has not been told about.
     if (!entry.suggestionRequest && meta.promptSuggestionUsage?.length) return undefined;
+    // This model pays for the whole conversation each time.
+    if (!entry.suggestionRequest && meta.uncachedPromptSuggestions && meta.uncachedPromptSuggestions.count >= MAX_UNCACHED_PROMPT_SUGGESTIONS &&
+        meta.uncachedPromptSuggestions.model === entry.client.promptSuggestionModel?.()) return undefined;
     if (entry.turnStartedByPerson) return turnId;
     // Work whose provider is gone never starts a turn by itself.
     const ownWork = !meta.orphanedWork && meta.backgroundWorkState !== "orphaned" &&
@@ -15329,10 +15333,11 @@ export class SessionManager {
     entry.suggestionAskedTurnId = turnId;
     const { client } = entry;
     const { signal } = request.abort;
+    const model = client.promptSuggestionModel?.();
     const limit = setTimeout(() => request.abort.abort(), PROMPT_SUGGESTION_TIMEOUT_MS);
     limit.unref();
     void Promise.resolve().then(() => client.requestPromptSuggestion!({ prompt: PROMPT_SUGGESTION_PROMPT, signal })).then((answer) => {
-      if (answer.usage) this.recordSuggestionUsage(sessionId, answer.usage);
+      if (answer.usage) this.recordSuggestionUsage(sessionId, answer.usage, model);
       const text = signal.aborted ? null : parsePromptSuggestionAnswer(answer.text);
       if (text) this.onPromptSuggestion(sessionId, client, text, turnId);
     }, (error) => {
@@ -15358,10 +15363,16 @@ export class SessionManager {
    * when a turn ends or an idle session reports, so it waits for a turn's own next usage, whose record
    * carries it (`emitEvent`), or for the session's end. Where neither is to come, it goes by itself now,
    * in the record that gates nothing. */
-  private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage): void {
+  private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage, model?: string | null): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
-    this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, id: randomUUID(), at: Date.now() }] });
+    const prior = meta.uncachedPromptSuggestions;
+    this.store.patchMeta(sessionId, {
+      promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, id: randomUUID(), at: Date.now() }],
+      // A request stopped before its provider counted any input says nothing about the cache.
+      ...(model && (usage.inputTokens || usage.cachedInputTokens || usage.cacheCreationInputTokens)
+        ? { uncachedPromptSuggestions: usage.cachedInputTokens ? undefined : { model, count: prior?.model === model ? prior.count + 1 : 1 } } : {}),
+    });
     this.store.flush(sessionId);
     if (suggestionUsageGoesAlone(meta)) this.reportSuggestionUsage(sessionId);
   }
@@ -21073,6 +21084,7 @@ export class SessionManager {
         costUsd: 0,
         ratePricedUsage: [],
         promptSuggestionUsage: undefined,
+        uncachedPromptSuggestions: undefined,
         acknowledgedCostUsd: undefined,
         acknowledgedSuggestionCost: undefined,
         costReconciliationRevision: undefined,

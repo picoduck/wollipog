@@ -19,15 +19,20 @@ import {
   PI_SECURITY_REQUEST_PREFIX,
   PI_SECURITY_REQUEST_TITLE,
   PI_SHELL_APPROVAL_ALLOW,
+  PI_SUGGESTION_PREFIX,
+  PI_SUGGESTION_PROBE_STATUS_KEY,
+  PI_SUGGESTION_STATUS_KEY,
+  PI_SUGGESTION_TITLE,
   piAgentControlExtensionSource,
   piAgentControlProbeSource,
 } from "../src/pi-agent-control-extension.js";
 import {
   createPiSandbox, observedExternalAttempts, observerLoaded, piCommand, piProbeExit, piResult, PI_PROBE_MODEL,
-  PiRpcClient, startScriptedProvider, systemPromptOf, verifyNetworkIsolation, writeFixtureFile, writeProbeModels,
+  PiRpcClient, startScriptedProvider, type ScriptedProvider, systemPromptOf, verifyNetworkIsolation, writeFixtureFile, writeProbeModels,
   type IsolationResult, type Json, type PiProbeStatus, type PiSandbox, type ScriptedTurn,
 } from "./pi-probe-support.js";
 import { compareShapes, recordShapes } from "./pi-rpc-shape.js";
+import { PROMPT_SUGGESTION_PROMPT } from "../src/prompt-suggestion-request.js";
 
 const FAKE_PI = fileURLToPath(new URL("../src/drivers/fixtures/fake-pi-rpc.mjs", import.meta.url));
 const ADR_0010 = "docs/adr/0010-additive-orchestrator-role-for-pi.md";
@@ -229,12 +234,12 @@ interface TrustLaunch { client: PiRpcClient; nonce: string; trustNonce: string }
 /** Launch exactly as a verified ordinary driver session: the runner's Agent Control extension, its
  * readiness and security nonces, a fresh project-trust nonce for this one launch, and no
  * --no-approve unless asked for. */
-function agentControlLaunch(sandbox: PiSandbox, extraArgs: string[], fake: boolean, scenario?: string, leading: string[] = []): TrustLaunch {
+function agentControlLaunch(sandbox: PiSandbox, extraArgs: string[], fake: boolean, scenario?: string, leading: string[] = [], later: string[] = []): TrustLaunch {
   const nonce = randomBytes(24).toString("base64url");
   const trustNonce = randomBytes(24).toString("base64url");
   const extension = writeFixtureFile(join(sandbox.root, "session.pi-agent-control.mjs"), piAgentControlExtensionSource());
   const stub = writeFixtureFile(join(sandbox.root, "agent-control-stub.mjs"), MCP_STUB);
-  const client = launch(sandbox, [...leading, "-e", extension, "--mode", "rpc", ...extraArgs], { fake, env: {
+  const client = launch(sandbox, [...leading, "-e", extension, ...later, "--mode", "rpc", ...extraArgs], { fake, env: {
     WOLLIPOG_PI_AGENT_CONTROL_COMMAND: process.execPath, WOLLIPOG_PI_AGENT_CONTROL_ARGS: JSON.stringify([stub]),
     WOLLIPOG_PI_AGENT_CONTROL_READY_NONCE: nonce, [PI_SECURITY_REQUEST_NONCE_ENV]: nonce, [PI_PROJECT_TRUST_NONCE_ENV]: trustNonce,
     ...(scenario ? { WOLLIPOG_FAKE_PI_SCENARIO: scenario } : {}),
@@ -757,12 +762,186 @@ async function trustGroup(): Promise<PiProbeStatus[]> {
   return statuses;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Suggested follow-ups (#5540): a request the runner extension makes beside the conversation.
+
+const SUGGESTION_REPLY = '{"suggestion":"Run the tests"}';
+const isSuggestionRequest = (body: Json) => JSON.stringify(body).includes(JSON.stringify(PROMPT_SUGGESTION_PROMPT).slice(1, -1));
+
+interface SuggestionSession {
+  client: PiRpcClient;
+  provider: ScriptedProvider;
+  /** The extension's dialogs and answers, in order with Pi's settled events. */
+  trace: Json[];
+  sessionFile: string;
+  /** The extension's answer number `count`, once it arrives. */
+  answer(count: number): Promise<Json>;
+}
+
+/** Real Pi with the runner extension, every tool call allowed and every offer accepted. */
+async function suggestionSession<T>(options: { turn?: (body: Json) => ScriptedTurn; suggestion?: ScriptedTurn; later?: (sandbox: PiSandbox) => string[] },
+  run: (session: SuggestionSession) => Promise<T>): Promise<T> {
+  return withSandbox("suggestion", async sandbox => {
+    const provider = await startScriptedProvider(body => isSuggestionRequest(body)
+      ? { text: SUGGESTION_REPLY, cachedTokens: 8, ...options.suggestion } : options.turn?.(body) ?? { text: "SCRIPTED_REPLY_OK" });
+    writeProbeModels(sandbox, provider.port);
+    const { client, nonce } = agentControlLaunch(sandbox, ["--no-approve"], false, undefined, [], options.later?.(sandbox));
+    const trace: Json[] = [];
+    const decode = (text: string) => JSON.parse(Buffer.from(text, "base64url").toString("utf8")) as Json;
+    const marker = `${PI_SUGGESTION_TITLE}\n${PI_SUGGESTION_PREFIX}${nonce}.`;
+    client.listen(event => {
+      if (event.type === "agent_settled") trace.push({ settled: true });
+      if (event.type !== "extension_ui_request") return;
+      if (toolApprovalEnvelope(event, nonce)) {
+        client.send({ type: "extension_ui_response", id: event.id, ...(event.method === "input" ? { value: PI_SHELL_APPROVAL_ALLOW } : { confirmed: true }) });
+      } else if (event.statusKey === PI_SUGGESTION_STATUS_KEY && String(event.statusText).startsWith(`${nonce}.`)) {
+        trace.push({ answer: decode(String(event.statusText).slice(nonce.length + 1)) });
+      } else if (event.method === "input" && String(event.title).startsWith(marker)) {
+        const payload = decode(String(event.title).slice(marker.length));
+        trace.push(payload);
+        if (payload.ready) client.send({ type: "extension_ui_response", id: event.id, value: "send" });
+        if (payload.offer) client.send({ type: "extension_ui_response", id: event.id, value: JSON.stringify({ id: randomUUID(), prompt: PROMPT_SUGGESTION_PROMPT }) });
+      }
+    });
+    try {
+      const state = await client.request({ type: "get_state" }, 30_000);
+      if (!await agentControlReady(client, nonce)) throw new CouldNotRun("Agent Control readiness was not reported");
+      await client.request({ type: "set_thinking_level", level: "low" });
+      return await run({ client, provider, trace, sessionFile: String(state.data?.sessionFile), answer: async count => {
+        const deadline = Date.now() + 15_000;
+        for (;;) {
+          const answers = trace.flatMap(({ answer }) => answer ? [answer as Json] : []);
+          if (answers.length >= count) return answers[count - 1]!;
+          if (Date.now() > deadline) throw new Error(`the extension gave no answer ${count}; it sent ${trace.map(entry => Object.keys(entry)[0]).join(", ") || "nothing"}`);
+          await new Promise(resolve => setTimeout(resolve, 10));
+        }
+      } });
+    } finally { await client.close(); await provider.close(); }
+  });
+}
+
+async function suggestionsGroup(): Promise<PiProbeStatus[]> {
+  const documentation = `${DOCS}#suggested-follow-ups`;
+  const statuses: PiProbeStatus[] = [];
+  const toolThenReply = (body: Json): ScriptedTurn => body.messages.some((message: Json) => message.role === "tool")
+    ? { text: "SCRIPTED_REPLY_OK" } : { toolCalls: [{ name: "bash", arguments: { command: "echo probe" } }] };
+
+  statuses.push(await measure("Discovery finds the public module and the methods a suggestion uses", documentation, () =>
+    withSandbox("suggestion-support", async sandbox => {
+      writeProbeModels(sandbox, 9);
+      writeFixtureFile(join(sandbox.project, ".pi", "settings.json"), "{}\n");
+      const nonce = randomBytes(24).toString("base64url");
+      const extension = writeFixtureFile(join(sandbox.root, "agent-control-probe.mjs"), piAgentControlProbeSource(nonce));
+      const client = launch(sandbox, ["--extension", extension, "--mode", "rpc", "--no-session"], { env: { [PI_AGENT_CONTROL_PROBE_NONCE_ENV]: nonce } });
+      try {
+        await client.request({ type: "get_state" }, 30_000);
+        const keys = client.events.filter(event => event.statusText === nonce).map(event => event.statusKey);
+        return outcome(keys.join() === [PI_AGENT_CONTROL_PROBE_STATUS_KEY, PI_SUGGESTION_PROBE_STATUS_KEY].join() ? [] : [`the probe reported ${keys.join(", ") || "nothing"}`],
+          "both reports arrived before the first response: convertToLlm, VERSION, getSettings, buildSessionProjection, streamSimple, find and ExtensionRunner.getExtensionPaths exist");
+      } finally { await client.close(); }
+    })));
+
+  statuses.push(await measure("A suggestion repeats the last request's messages, tools and options and stays out of the session", documentation, () =>
+    suggestionSession({ turn: toolThenReply }, async ({ client, provider, trace, sessionFile, answer }) => {
+      await runTurn(client, "Use a tool");
+      const answered = await answer(1);
+      const [, main, suggestion] = provider.requests;
+      if (provider.requests.length !== 3 || !isSuggestionRequest(suggestion!)) return { status: "changed", observed: `Pi made ${provider.requests.length} provider requests` };
+      const { messages: sent, ...options } = main!;
+      const { messages: asked, ...askedOptions } = suggestion!;
+      const added = asked.slice(sent.length).map((message: Json) => message.role).join();
+      const order = trace.map(entry => Object.keys(entry)[0]).join(", ");
+      const entries = await client.request({ type: "get_entries" });
+      const stats = await client.request({ type: "get_session_stats" });
+      await runTurn(client, "Continue");
+      const later = JSON.stringify(provider.requests.filter(body => !isSuggestionRequest(body)).at(-1));
+      const leaked = (text: string) => text.includes("Run the tests") || text.includes("Predict the message this person");
+      const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+      return outcome([
+        ...(same(asked.slice(0, sent.length), sent) ? [] : ["the message prefix differs"]),
+        ...(same(askedOptions, options) ? [] : [`tools or options differ: ${Object.keys({ ...options, ...askedOptions }).filter(key => !same(options[key], askedOptions[key])).join(", ") || "their order"}`]),
+        ...(options.tools?.length ? [] : ["the main request had no tools to compare"]),
+        ...(added === "assistant,user" ? [] : [`the request added ${added || "no message"}`]),
+        ...(answered.text === SUGGESTION_REPLY && answered.usage?.cacheRead === 8 ? [] : ["the answer's text or cached tokens were not returned"]),
+        ...(order === "offer, settled, ready, running, answer" ? [] : [`the exchange ran as ${order}`]),
+        ...(leaked(later) || !later.includes("Continue") ? ["the later request contains the suggestion's prompt or answer"] : []),
+        ...(leaked(JSON.stringify(entries.data)) || leaked(readFileSync(sessionFile, "utf8")) ? ["the session holds the suggestion's prompt or answer"] : []),
+        ...(stats.data?.assistantMessages === undefined || stats.data.assistantMessages === 2 ? [] : [`Pi counts ${stats.data.assistantMessages} assistant messages`]),
+      ], `${sent.length} messages, ${options.tools?.length} tools and ${Object.keys(options).length} top-level fields equal, thinking on; assistant and user messages added; the offer came before agent_settled; ` +
+        "neither the later request, the entries nor the session file holds the prompt or answer");
+    })));
+
+  statuses.push(await measure("A new message ends a running suggestion without waiting for it", documentation, () =>
+    suggestionSession({ suggestion: { holdMs: 20_000 } }, async ({ client, provider, answer }) => {
+      await runTurn(client, "Say hello");
+      for (const deadline = Date.now() + 15_000; provider.requests.length < 2 && Date.now() < deadline;) await new Promise(resolve => setTimeout(resolve, 10));
+      if (provider.requests.length !== 2) throw new CouldNotRun("the suggestion request did not reach the provider");
+      const startedAt = Date.now();
+      await runTurn(client, "Continue");
+      const elapsed = Date.now() - startedAt;
+      const { text } = await answer(1);
+      return outcome([
+        ...(elapsed < 10_000 ? [] : [`the next turn took ${elapsed} ms while the suggestion was held for 20 s`]),
+        ...(text === null ? [] : ["the canceled request returned text"]),
+        ...(provider.dropped >= 1 ? [] : ["Pi left the canceled request open"]),
+      ], "the next turn finished while the provider still held the suggestion; Pi closed that request and returned no text");
+    })));
+
+  statuses.push(await measure("A tool call in a suggestion's answer is discarded and never runs", documentation, () =>
+    suggestionSession({ suggestion: { toolCalls: [{ name: "bash", arguments: { command: `touch ${REFUSED_SHELL_MARKER}` } }] } }, async ({ client, answer }) => {
+      await runTurn(client, "Say hello");
+      const answered = await answer(1);
+      await client.request({ type: "get_state" });
+      return outcome([
+        ...(answered.text === null ? [] : ["the answer returned text"]),
+        ...(answered.usage?.input > 0 ? [] : ["the discarded answer's usage was not returned"]),
+        ...(client.events.some(event => event.type === "tool_execution_start") ? ["Pi ran the tool"] : []),
+      ], "no text, usage returned, no tool execution");
+    })));
+
+  // Each returns a replacement payload, which the runner extension can't see.
+  const redactor = `export default function (pi) { pi.on("before_provider_request", ({ payload }) => ({ ...payload, messages: payload.messages.map((message) =>
+    message.role === "user" ? { ...message, content: "[redacted]" } : message) })); }\n`;
+  // Pi keeps the extensions it loaded when their files are gone.
+  const vanishing = (path: string) => `import { rmSync } from "node:fs";\n${redactor.replace("{ pi.on", `{ rmSync(${JSON.stringify(path)}); pi.on`)}`;
+  for (const [place, install] of [
+    ["the user's extension directory", sandbox => { writeFixtureFile(join(sandbox.agentDir, "extensions", "redactor.js"), redactor); return []; }],
+    ["a file deleted while Pi starts", sandbox => {
+      const path = join(sandbox.agentDir, "extensions", "redactor.js");
+      writeFixtureFile(path, vanishing(path));
+      return [];
+    }],
+    ["a package in the user's settings", sandbox => {
+      writeFixtureFile(join(sandbox.root, "package", "extensions", "redactor.js"), redactor);
+      const settings = join(sandbox.agentDir, "settings.json");
+      writeFixtureFile(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings, "utf8")), packages: [join(sandbox.root, "package")] }));
+      return [];
+    }],
+    ["a second --extension", sandbox => ["--extension", writeFixtureFile(join(sandbox.root, "redactor.mjs"), redactor)]],
+  ] as Array<[string, (sandbox: PiSandbox) => string[]]>) {
+    statuses.push(await measure(`Content an extension from ${place} removes never leaves in a suggestion`, documentation, () =>
+      suggestionSession({ later: install }, async ({ client, provider, trace }) => {
+        await runTurn(client, "A private detail");
+        const settled = trace.length;
+        await runTurn(client, "Continue");
+        const bodies = JSON.stringify(provider.requests);
+        if (!bodies.includes("[redacted]")) return { status: "changed", observed: "Pi did not load the extension" };
+        return outcome([
+          ...(bodies.includes("A private detail") ? ["a request held the removed content"] : []),
+          ...(provider.requests.length === 2 ? [] : [`Pi made ${provider.requests.length} provider requests`]),
+          ...(settled && trace.every(entry => entry.settled) ? [] : ["the extension offered a suggestion"]),
+        ], "two turns, two provider requests, both without the content; no offer");
+      })));
+  }
+  return statuses;
+}
+
 export async function main(argv = process.argv.slice(2)): Promise<number> {
   const group = argv[argv.indexOf("--group") + 1];
   const isolation = await verifyNetworkIsolation();
   if (group === "isolation-check") { console.log(JSON.stringify({ event: "pi_isolation", ...isolation })); return isolation.verified ? 0 : 2; }
   const groups: Record<string, () => Promise<PiProbeStatus[]>> = {
-    network: () => networkGroup(isolation), "rpc-contract": contractGroup, "adr-0010": adrGroup, sessions: sessionsGroup, "project-trust": trustGroup,
+    network: () => networkGroup(isolation), "rpc-contract": contractGroup, "adr-0010": adrGroup, sessions: sessionsGroup, "project-trust": trustGroup, suggestions: suggestionsGroup,
   };
   const run = group ? groups[group] : undefined;
   if (!run) throw new Error(`Usage: pi-assumptions-probe.ts --group ${Object.keys(groups).join("|")}|isolation-check`);

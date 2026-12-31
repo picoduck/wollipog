@@ -6,6 +6,9 @@ import { normalizePromptSuggestion } from "@wollipog/protocol";
 /** One request may take this long. It is never retried. */
 export const PROMPT_SUGGESTION_TIMEOUT_MS = 30_000;
 
+/** Requests in a row without cached input after which a model gets no more (#5540). */
+export const MAX_UNCACHED_PROMPT_SUGGESTIONS = 2;
+
 export const PROMPT_SUGGESTION_PROMPT = [
   "This request comes from the app that hosts this conversation, not from the person you are talking to.",
   "Predict the message this person is most likely to send next. The app will offer your text in their empty message box, where they can use, change or ignore it. It is not sent for them.",

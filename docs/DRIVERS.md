@@ -348,6 +348,9 @@ Set `supportsPromptSuggestions` in the installation's capabilities, and add the 
 turn also implements `providerActivitySettled(signal)`, which answers only once it knows: a check that timed
 out, failed or returned something unexpected is no answer, and until a later one tells, an automatic turn gets
 no suggestion. `signal` aborts when that turn's offer is withdrawn: answer true then and drop the wait.
+A driver whose provider may not cache a repeated conversation also implements `promptSuggestionModel()`.
+After two requests in a row for one model that report no cached input, the session makes no more until that
+model changes, also after a relaunch.
 
 The request needs protocol 450 on both ends:
 
@@ -390,6 +393,43 @@ took 2.3 to 2.9 seconds, with about 14,220 input tokens (82% cached at first, th
 output tokens each. The saved history was identical before and after. A cancellation ended a request
 within a millisecond, and `turn/start` was acknowledged in 4 ms while one ran.
 `pnpm probe:codex-thread-sample` checks the same contract without an account.
+
+**Pi** is asked through the runner's Agent Control extension, inside the session's own Pi process and with
+its model, provider and credentials. It needs a bridge that discovery verified and Pi 1.10.0 or later, the
+first release this was checked with.
+
+1. When a run has settled, the extension opens an `input` dialog that carries this launch's security nonce.
+   That is its offer, and Pi does not wait for the answer. The driver keeps it until the next message, and
+   never shows it as a question.
+2. Accepting it sends the prompt. The extension takes the session's messages from
+   `buildSessionProjection()`, which include the system prompt and the tools, converts them with Pi's own
+   `convertToLlm`, adds the prompt, and calls `modelRegistry.streamSimple` with the model, thinking level,
+   thinking budgets and session id of the last reply. `disableContinuation` and the `sse` transport keep the
+   conversation's own provider state out of it, and Pi does not retry it.
+3. Once the request is built, a second dialog asks whether it is still wanted. Nothing is sent without a yes,
+   so one that was canceled in the meantime never starts. A third dialog stays open while the request runs.
+   Answering it cancels the request, and so do a new run and the end of the session.
+4. The answer and its usage come back through `ctx.ui.setStatus`. A tool call is never run and gives no text.
+   Pi has often counted nothing for a request that was canceled, so no total includes it.
+
+Nothing is written to the Pi session.
+
+**With any other extension loaded, Pi gets no suggestions.** Another extension can take content out of a
+request by returning a different payload from `before_provider_request`. Pi 1.10.0 loads the runner extension
+first and shows it neither that payload nor who has such a hook, so a suggestion could send what was removed.
+At `session_start` the extension therefore asks which extensions Pi loaded into this session, and makes no offer
+when there is another. Those built into Pi use none of the request hooks and don't count. The answer comes from
+`getExtensionPaths()` of Pi's public `ExtensionRunner`, not from the disk, so files changed or deleted since don't
+matter. No context hands that object out: the extension replaces `ExtensionRunner.prototype.hasUI` while it reads
+`ctx.hasUI` once, and puts it back in the same step. A Pi where that finds no runner gets no suggestions.
+
+Before the request, the extension also has Pi build the last one again from the session, stopping it in
+`onPayload` before anything is sent. The payload and headers must equal those of the last request, or no
+suggestion request is made: Pi compacted the conversation, or image blocking left something out.
+
+Pi's package name does not resolve in an `.mjs` extension, so the extension loads Pi's public module from
+beside its executable. Pi as a standalone binary, or started by another program, has none there and gets no
+suggestions. `pnpm probe:pi-assumptions` compares the two requests of a real Pi.
 
 **Google Antigravity** can't answer beside a conversation, and a second session with a copy of one read
 nothing from the prompt cache. So `apps/runner/src/antigravity-suggestion.ts` makes each request in a

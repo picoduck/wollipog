@@ -190,6 +190,14 @@ export function renderControlPlaneUnit(layout: ServiceLayout, options: ControlPl
   return lines.join("\n");
 }
 
+export const runnerShutdown = [
+  "KillMode=control-group",
+  "KillSignal=SIGTERM",
+  "SendSIGKILL=yes",
+  `TimeoutStopSec=${STOP_TIMEOUT_SECONDS}s`,
+  "NoNewPrivileges=yes",
+] as const;
+
 /**
  * Runner unit. It connects outbound to the colocated control plane over loopback, so no inbound
  * port is exposed. The token is read from a 0600 file by path; it never appears in the unit.
@@ -221,11 +229,7 @@ export function renderRunnerUnit(layout: ServiceLayout, options: { executable: s
     `ExecStart=${execQuote(options.executable)} --config ${execQuote(layout.runnerConfigFile)}`,
     "Restart=on-failure",
     "RestartSec=5s",
-    "KillMode=control-group",
-    "KillSignal=SIGTERM",
-    "SendSIGKILL=yes",
-    `TimeoutStopSec=${STOP_TIMEOUT_SECONDS}s`,
-    "NoNewPrivileges=yes",
+    ...runnerShutdown,
     "",
     "[Install]",
     `WantedBy=${layout.mode === "system" ? "multi-user.target" : "default.target"}`,

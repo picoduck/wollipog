@@ -184,6 +184,42 @@ and does not become an SSH-managed box automatically. `wollipog service install`
 managed Linux systemd runner, colocated with the control plane over loopback, with the containment
 settings below applied.
 
+### Dormant Linux SSH service commands
+
+The Linux runner binary has a machine-only entry point for a future SSH launcher. The
+dashboard still uses the supervised command. Never send these arguments to an unverified
+older build, which may treat unknown options as a normal daemon invocation.
+
+```text
+<deployed-runner> --ssh-service status box-12345678
+<deployed-runner> --ssh-service install box-12345678 rcred_<32 lowercase hex digits> <loopback-port>
+<deployed-runner> --ssh-service start box-12345678
+<deployed-runner> --ssh-service stop box-12345678
+<deployed-runner> --ssh-service uninstall box-12345678
+```
+
+Use the verified, content-addressed deployment path. Keep that build available for restarts.
+Install enables the unit for future boots. Start it separately. Install copies only this
+deployment's credential from `~/.agent-manager/credentials` into a private machine directory
+under `~/.agent-manager/ssh-services`. It records the local port for the SSH tunnel, never
+a project or shell environment snapshot. Stop before refreshing a running build, port or
+credential. Uninstall leaves lingering and the separate runner data directory intact.
+
+Each command writes one JSON object. Check `ok` and the exit code. On success, `installed`
+and `running` describe systemd state, independent of control-plane connectivity. Installed
+units also report PID, version, deployment SHA-256 when available, transition state and the
+last systemd stop reason when known. Retry `service-busy` after the concurrent operation.
+If installation reports `user-manager-unavailable`, `cgroup-delegation-unavailable` or
+`linger-refused`, keep the supervised path and surface the reason. Never infer absence
+from a failed status call. On `unsafe-path`, keep the supervised path and report the
+home-relative directory in `path`. Check ownership, symlinks and permissions there,
+including the files inside. A group-writable `~/.agent-manager` or `~/.config` from an
+older installation with umask 002 is refused even when the group appears private.
+The service commands never change permissions on those existing directories.
+
+An explicit start clears systemd's start limit for this stopped unit. Fix the cause
+of a crash loop first. Avoid repeatedly issuing start when a service fails at boot.
+
 ### Required descendant containment for standalone services
 
 A standalone service must give the runner time to complete its own `SIGTERM`/`SIGINT` shutdown and
