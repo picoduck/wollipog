@@ -2366,6 +2366,34 @@ test("a replaced history cleared while it is read again uses up nothing twice", 
   }
 });
 
+test("what is known of a replaced history is not taken for the next one that an older version accepted", () => {
+  const usage = (inputTokens: number, liveUsage: "provisional" | "settled") => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0, liveUsage, ...(liveUsage === "settled" ? { costUsd: inputTokens / 1_000 } : {}) }) as SessionEventPayload;
+  // How far the first replaced history was read, and then the next event of the second one: new either way.
+  for (const read of [1, 2]) for (const payload of [usage(20, "provisional"), usage(20, "settled")]) {
+    const { h, page, look, close } = sharedDay();
+    try {
+      h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
+      const snapshot = (historyEpoch: number, seq: number, tokensIn: number) => h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running", config: { model: "rated" },
+        historyEpoch, seq, tokensIn, costUsd: tokensIn / 1_000, ratePricedUsage: [] }, NOW);
+      const log = [usage(10, "settled"), usage(20, "settled")];
+      snapshot(20, 0, 0);
+      log.forEach((one, index) => page("t", index + 1, one));
+      assert.equal(h.db.reconcileRunnerHistory("t", 21, 20)!.reset, true);
+      log.slice(0, read).forEach((one, index) => page("t", index + 1, one, NOW, 21));
+      const older = Object.assign(h.db, { replayUsageInTransaction() {} });
+      snapshot(22, 2, 30);
+      Reflect.deleteProperty(older, "replayUsageInTransaction");
+      log.forEach((one, index) => page("t", index + 1, one, NOW, 22));
+      h.svc.onSessionEvent("s", ratedSuggestion(960, NOW), 1, NOW, "r");
+      assert.deepEqual(look(), [0.99, 0.96, null]);
+      page("t", 3, payload, NOW, 22);
+      const live = (payload as { liveUsage?: string }).liveUsage === "provisional";
+      assert.deepEqual([near9(h.db.ownerLiveCostUsd(h.local.organizationId, h.local.userId, NOW)), ...look()],
+        live ? [0.02, 0.99, 0, "daily_budget"] : [0, 1.01, 0, "daily_budget"], `${read} read, ${live ? "running" : "settled"}`);
+    } finally { close(); }
+  }
+});
+
 test("a request shown live is not new again in a replaced history after a snapshot cleared it", () => {
   const open = { kind: "token_usage", model: "rated", inputTokens: 20, outputTokens: 0, liveUsage: "provisional" } as SessionEventPayload;
   const { h, page, look, close } = sharedDay();

@@ -3031,9 +3031,11 @@ CREATE INDEX IF NOT EXISTS idx_usage_session_suggestions_spent ON usage_session_
 -- Up to where that log went when it came, its turns are that usage until it is used up, and new from there. Cache
 -- tokens are those of records priced by rate, NULL if not all are known. Input tokens are NULL once something new
 -- was read: all of it is new from there, but a running request may still have been shown before. An event read once
--- more, as after a clear, uses up nothing: used_seq is the last one that did.
+-- more, as after a clear, uses up nothing: used_seq is the last one that did. It is about that one history only: an
+-- older version leaves it here when it goes on to the next.
 CREATE TABLE IF NOT EXISTS usage_session_replay (
   session_id    TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+  history_epoch INTEGER NOT NULL,
   through_seq   INTEGER NOT NULL,
   used_seq      INTEGER NOT NULL,
   input_tokens  INTEGER,
@@ -18519,18 +18521,18 @@ export class ControlPlaneDb {
 
   /** A replaced history is read before a snapshot of all of it (#5539). An event can tell of it before its tail is
    * known, so it goes at least to `receivedSeq`. */
-  private replayUsageInTransaction(sessionId: string, receivedSeq = 0): void {
+  private replayUsageInTransaction(sessionId: string, historyEpoch: number, receivedSeq = 0): void {
     const suggestions = this.sessionSuggestionUsage(sessionId);
     this.stmt(`INSERT OR REPLACE INTO usage_session_replay
-      SELECT u.session_id, MAX(?, s.runner_history_tail_seq), 0, MAX(0, u.input_tokens-?), MAX(0, u.output_tokens-?),
+      SELECT u.session_id, ?, MAX(?, s.runner_history_tail_seq), 0, MAX(0, u.input_tokens-?), MAX(0, u.output_tokens-?),
         CASE u.rate_priced_status WHEN 0 THEN (SELECT COALESCE(SUM(cached_input_tokens+cache_creation_tokens), 0) FROM usage_session_rate_priced WHERE session_id=u.session_id) END
       FROM usage_session_state u JOIN sessions s ON s.id=u.session_id WHERE u.session_id=?`)
-      .run(receivedSeq, suggestions.tokensIn, suggestions.tokensOut, sessionId);
+      .run(historyEpoch, receivedSeq, suggestions.tokensIn, suggestions.tokensOut, sessionId);
   }
 
   /** A page or event tells of a replaced history before any snapshot does. */
   private replaceUsageHistoryInTransaction(sessionId: string, historyEpoch: number, now: number, receivedSeq = 0): void {
-    this.replayUsageInTransaction(sessionId, receivedSeq);
+    this.replayUsageInTransaction(sessionId, historyEpoch, receivedSeq);
     this.stmt("UPDATE usage_session_state SET runner_history_epoch=?, covered_through_seq=0, updated_at=? WHERE session_id=?").run(historyEpoch, now, sessionId);
     // The replaced history may have closed a live Claude window that is not charged again (#3086),
     // and a stale estimate would keep tripping cost guardrails (#3112).
@@ -18600,7 +18602,8 @@ export class ControlPlaneDb {
       }
       const replay = payload.kind === "token_usage"
         ? this.stmt(`SELECT input_tokens AS input, output_tokens AS output, cache_tokens AS cache
-            FROM usage_session_replay WHERE session_id=? AND through_seq>=? AND used_seq<?`).get(sessionId, source.runnerSeq, source.runnerSeq) as ReplayedUsage | undefined
+            FROM usage_session_replay WHERE session_id=? AND history_epoch=? AND through_seq>=? AND used_seq<?`)
+            .get(sessionId, state.runner_history_epoch, source.runnerSeq, source.runnerSeq) as ReplayedUsage | undefined
         : undefined;
       if (replay) replayed = this.replayedUsageInTransaction(sessionId, payload as TokenUsagePayload, source.runnerSeq, replay);
       if (source.runnerSeq <= state.covered_through_seq) return false;
@@ -18970,7 +18973,7 @@ export class ControlPlaneDb {
     if (row && row.runner_history_epoch !== null && row.runner_history_epoch !== snapshot.historyEpoch) {
       // A snapshot of a part of a replaced history leaves the rest to be read again (#5539).
       if (snapshot.historyEpoch === undefined) this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
-      else this.replayUsageInTransaction(sessionId);
+      else this.replayUsageInTransaction(sessionId, snapshot.historyEpoch);
     }
     if (nextCovered > (row?.covered_through_seq ?? 0) || row?.runner_history_epoch !== (snapshot.historyEpoch ?? null)) {
       // Events this snapshot covers will never be ingested, possibly including the record that
