@@ -1,4 +1,6 @@
-import type { RunnerToControlPlane } from "@wollipog/protocol";
+import { randomUUID } from "node:crypto";
+import type { ControlPlaneToRunner, RunnerToControlPlane } from "@wollipog/protocol";
+import type { SessionMeta, SessionStore } from "./session-store.js";
 
 /** Recovery authority for a new background SSH connection. A frame is never its own
  * recovery record. Keep this exhaustive even for messages sent outside sendUp. */
@@ -127,4 +129,49 @@ export function catchUpOrder(a: { status: string; updatedAt: number }, b: { stat
   const rank = (status: string) => status === "idle" ? 1 :
     status === "stopped" || status === "completed" || status === "failed" ? 2 : 0;
   return rank(a.status) - rank(b.status) || b.updatedAt - a.updatedAt;
+}
+
+/** These two notifications have no other durable delivery source. Both fields
+ * use critical (synchronous) metadata writes and follow session retention. */
+export function saveReconnectNotice(store: SessionStore, message: RunnerToControlPlane): RunnerToControlPlane {
+  if (message.type === "governance_tripped") {
+    if (store.readMeta(message.sessionId)?.pendingGovernanceTrip?.tripId !== message.tripId) {
+      store.patchMeta(message.sessionId, { pendingGovernanceTrip: message });
+    }
+  } else if (message.type === "session_worktree_retirement_refused" && !message.refusalId) {
+    const meta = store.readMeta(message.sessionId);
+    if (meta) {
+      const refusal = { ...message, refusalId: randomUUID() };
+      const prior = (meta.pendingRetirementRefusals ?? []).filter(item =>
+        item.path !== refusal.path && meta.worktrees?.some(w => w.path === item.path));
+      store.patchMeta(message.sessionId, { pendingRetirementRefusals: [...prior, refusal] });
+      return refusal;
+    }
+  }
+  return message;
+}
+
+export function replayReconnectNotices(sessions: readonly SessionMeta[], send: (msg: RunnerToControlPlane) => void) {
+  for (const meta of sessions) {
+    for (const refusal of meta.pendingRetirementRefusals ?? []) {
+      if (refusal.sessionId === meta.sessionId) send(refusal);
+    }
+    if (meta.pendingGovernanceTrip?.sessionId === meta.sessionId) send(meta.pendingGovernanceTrip);
+  }
+}
+
+export function settleReconnectNotice(store: SessionStore,
+  message: Extract<ControlPlaneToRunner, { type: "rearm_governance" | "worktree_refusal_ack" }>) {
+  const meta = store.readMeta(message.sessionId);
+  if (message.type === "rearm_governance") {
+    // A soft hold update carries no threshold and cannot release a hard crossing.
+    const trip = meta?.pendingGovernanceTrip;
+    if (trip && (trip.kind === "cost_budget" ? message.config.costBudgetUsd : message.config.maxToolCalls) !== undefined) {
+      store.patchMeta(message.sessionId, { pendingGovernanceTrip: undefined });
+    }
+  } else if (meta?.pendingRetirementRefusals?.some(item => item.refusalId === message.refusalId)) {
+    store.patchMeta(message.sessionId, {
+      pendingRetirementRefusals: meta.pendingRetirementRefusals.filter(item => item.refusalId !== message.refusalId),
+    });
+  }
 }

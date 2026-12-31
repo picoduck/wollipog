@@ -100,6 +100,59 @@ test("a submitted answer survives an in-flight question snapshot without re-expo
   assert.equal(messages.filter(m => m.type === "answer_question").length, 1);
 });
 
+test("an offline automation does not start a turn or alert on the unchanged idle inventory", t => {
+  const { db, hub, svc, pushes } = fixture();
+  t.after(() => db.close());
+  const socket = { send() {} };
+  const idle = { ...base, status: "idle" as const };
+  hub.attachRunner("r", socket, PROTOCOL_VERSION);
+  svc.hydrateRunnerSessions("r", [idle]);
+  hub.detachRunner("r", socket);
+  let staged = 0;
+  const result = svc.prompt(base.id, "scheduled", [], undefined, undefined, {
+    stage(plan) { staged += plan.commands.length; },
+    activate() {},
+  });
+  assert.ok(result.ok, result.error);
+  assert.equal(staged, 1);
+  assert.equal(db.getSession(base.id)?.status, "idle");
+  hub.attachRunner("r", socket, PROTOCOL_VERSION);
+  svc.hydrateRunnerSessions("r", [idle]);
+  svc.applySessionRuntimeUpdates("r", [idle]);
+  assert.deepEqual(pushes, []);
+});
+
+test("a person and another session can each send one prompt across two reconnects", async t => {
+  const { db, hub, svc } = fixture();
+  t.after(() => db.close());
+  const sent: ControlPlaneToRunner[] = [];
+  const socket = { send(data: string) { sent.push(JSON.parse(data)); } };
+  hub.attachRunner("r", socket, PROTOCOL_VERSION);
+  svc.hydrateRunnerSessions("r", [base]);
+  hub.detachRunner("r", socket);
+  const user = svc.promptFromUser(db.localIdentityContext().userId, base.id, "first");
+  const peer = await svc.promptOrSteer(base.id, "second");
+  assert.ok(user.ok, user.error);
+  assert.ok(peer.ok, peer.error);
+  const commands = () => sent.filter(m => m.type === "durable_session_command");
+  assert.equal(commands().length, 0);
+  const now = Date.now();
+  hub.attachRunner("r", socket, PROTOCOL_VERSION);
+  assert.equal(svc.retryDuePrompts(now, "r"), 2);
+  for (let index = 0; index < 2; index++) {
+    const message = commands()[index]!;
+    assert.ok(message && message.command.type === "prompt_session");
+    assert.equal(message.command.text, index === 0 ? "first" : "second");
+    assert.ok(svc.onDurablePromptReceipt("r", { type: "durable_session_command_update",
+      commandId: message.commandId, sessionId: base.id, state: "completed", revision: 3 }));
+  }
+  hub.detachRunner("r", socket);
+  hub.attachRunner("r", socket, PROTOCOL_VERSION);
+  svc.retryDuePrompts(now + 60_000, "r");
+  assert.equal(commands().length, 2);
+  assert.equal(new Set(commands().map(m => m.commandId)).size, 2);
+});
+
 test("pre-catch-up runner keeps the ordinary permission wire", t => {
   const { hub, svc, db } = fixture(450);
   t.after(() => db.close());

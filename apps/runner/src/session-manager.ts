@@ -21106,6 +21106,8 @@ export class SessionManager {
         stoppedBackgroundTaskIds: undefined,
         preview: null,
         pendingApproval: null,
+        pendingGovernanceTrip: undefined,
+        pendingRetirementRefusals: undefined,
         runnerRestartRecoveryRequestId: undefined,
         providerCredentialScopeId: undefined,
         providerCredentialIdentityId: undefined,

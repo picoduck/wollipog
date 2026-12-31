@@ -36,7 +36,7 @@ import { CampaignLaunchInspections } from "./campaign-launch-inspection.js";
 import WebSocket from "ws";
 import { ProcessingWindow } from "./processing-window.js";
 import { SessionPreferenceSyncQueue, flushPreferenceSyncBarrier } from "./preference-sync-queue.js";
-import { catchUpOrder } from "./reconnect-messages.js";
+import { catchUpOrder, replayReconnectNotices, saveReconnectNotice, settleReconnectNotice } from "./reconnect-messages.js";
 import { pendingRequests } from "@wollipog/protocol";
 import { durableUpdateMessage, sessionCommandUpdateMessage, projectReconnectOutboxMessage, republishReconnectState } from "./reconnect-republish.js";
 import {
@@ -2026,20 +2026,13 @@ function projectMessageForCurrentProtocol(msg: RunnerToControlPlane): RunnerToCo
 }
 
 function sendUp(msg: RunnerToControlPlane): void {
-  if (tunnel && msg.type === "governance_tripped" &&
-      store.readMeta(msg.sessionId)?.pendingGovernanceTrip?.tripId !== msg.tripId) {
-    store.patchMeta(msg.sessionId, { pendingGovernanceTrip: msg });
-    store.flush(msg.sessionId);
-  }
-  if (tunnel && msg.type === "session_worktree_retirement_refused" && !msg.refusalId) {
-    const refusal = { ...msg, refusalId: randomUUID() };
-    const meta = store.readMeta(msg.sessionId);
-    if (meta) {
-      const prior = (meta.pendingRetirementRefusals ?? []).filter(item =>
-        item.path !== refusal.path && meta.worktrees?.some(w => w.path === item.path));
-      store.patchMeta(msg.sessionId, { pendingRetirementRefusals: [...prior, refusal] });
-      store.flush(msg.sessionId);
-      if (backgroundSessionCatchUp) msg = refusal;
+  if (tunnel && (msg.type === "governance_tripped" || msg.type === "session_worktree_retirement_refused")) {
+    try {
+      const saved = saveReconnectNotice(store, msg);
+      if (backgroundSessionCatchUp) msg = saved;
+    } catch (error) {
+      // A disk error must never prevent a runner-side threshold cancellation.
+      log(`could not persist ${msg.type} for reconnect: ${errText(error)}`);
     }
   }
   // Registration precedes agent discovery, so the review-session capability it advertised can say
@@ -3042,10 +3035,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         // Everything in this FIFO predates the negotiated inventory. Replaying even a suffix
         // can erase an already visible approval, replay old usage or revive a completed turn.
         outbox.drain();
-        for (const meta of registeredSessions) {
-          for (const refusal of meta.pendingRetirementRefusals ?? []) sendUp(refusal);
-          if (meta.pendingGovernanceTrip) sendUp(meta.pendingGovernanceTrip);
-        }
+        replayReconnectNotices(registeredSessions, sendUp);
         sendUp({ type: "provider_logins_updated", runnerId: config.runnerId, logins: metadata.providerLogins ?? [] });
       } else flushOutbox();
       // Whatever registration the previous socket lost, this control plane has not seen (#1841).
@@ -3612,9 +3602,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       break;
     case "rearm_governance":
       sessions.rearmGovernance(msg.sessionId, msg.config, msg.holdFor, msg.campaignBudgetDispatch);
-      if (tunnel && store.readMeta(msg.sessionId)?.pendingGovernanceTrip) {
-        store.patchMeta(msg.sessionId, { pendingGovernanceTrip: undefined });
-      }
+      if (tunnel) settleReconnectNotice(store, msg);
       break;
     case "media_review_dispatch":
       runCommandTask("media_review_dispatch", mediaReviewers.dispatch(msg.dispatch));
@@ -3664,14 +3652,9 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     case "provider_baseline_authorization_result":
       sessions.resolveProviderBaselineAuthorization(msg.requestId, msg.allowed);
       break;
-    case "worktree_refusal_ack": {
-      if (!backgroundSessionCatchUp) break;
-      const pending = store.readMeta(msg.sessionId)?.pendingRetirementRefusals;
-      if (pending?.some(item => item.refusalId === msg.refusalId)) {
-        store.patchMeta(msg.sessionId, { pendingRetirementRefusals: pending.filter(item => item.refusalId !== msg.refusalId) });
-      }
+    case "worktree_refusal_ack":
+      if (backgroundSessionCatchUp) settleReconnectNotice(store, msg);
       break;
-    }
     case "resolve_permission":
       if (msg.occurrenceId && !pendingRequests(store.readMeta(msg.sessionId)?.pendingApproval)
         .some(item => item.requestId === msg.requestId && item.occurrenceId === msg.occurrenceId)) break;

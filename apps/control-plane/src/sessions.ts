@@ -7416,7 +7416,10 @@ export class SessionsService {
     // A prompt admitted behind authoritative input is runner-queued work, not a new turn. Keep the
     // input card intact; the runner advances status only after the input resolves and this dequeues.
     // Otherwise preserve runner-authoritative admission state while its provider slot is queued.
-    if ((!backgroundPrompt || this.hub.isRunnerOnline(session.runnerId)) && !pausedCampaign && !pendingInputBarrier && (!durablePrompt || (session.status !== "queued" && session.status !== "starting"))) {
+    // An offline outbox entry has not started a turn. A returning idle inventory
+    // must not announce that a scheduled or interactive message has finished.
+    const stagedOffline = (backgroundPrompt || backgroundDelivery) && !this.hub.isRunnerOnline(session.runnerId);
+    if (!stagedOffline && !pausedCampaign && !pendingInputBarrier && (!durablePrompt || (session.status !== "queued" && session.status !== "starting"))) {
       // The socket send below can still reject synchronously. Defer campaign-attestation
       // invalidation until its success boundary so an undelivered prompt is a true no-op.
       // A caller that knows the provider is idle and follows the durable receipts admits the

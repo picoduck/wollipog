@@ -282,6 +282,10 @@ for (const sourceDriver of ["codex-app-server", "claude-code"] as const) {
       forkPoints: { "1": { tree, baseCommit, agentTurnId: "private-turn-id", eventSeq: 3 } },
       claudeUsageCheckpoint: { sessionId: "source-conversation", totalCostUsd: 0.5, models: {}, accountingScope: "process" },
       claudeUsageCheckpointSeq: 99,
+      pendingGovernanceTrip: { type: "governance_tripped", sessionId: "s_handoff_source",
+        tripId: "trip", kind: "cost_budget", threshold: 1, observed: 9 },
+      pendingRetirementRefusals: [{ type: "session_worktree_retirement_refused", sessionId: "s_handoff_source",
+        refusalId: "refusal", worktreeId: "legacy", path: worktree.path, reason: "uncommitted changes" }],
       uncachedPromptSuggestions: { model: "test-model", count: 2 },
     };
     store.create(source);
@@ -330,6 +334,8 @@ for (const sourceDriver of ["codex-app-server", "claude-code"] as const) {
       assert.equal(result.ok, true, result.error);
       assert.equal(launches, 0); assert.equal(prompts, 0);
       const child = store.readMeta("s_handoff_child")!;
+      assert.equal(child.pendingGovernanceTrip, undefined);
+      assert.equal(child.pendingRetirementRefusals, undefined);
       assert.equal(child.worktrees?.[0]?.setup?.status, "completed");
       assert.equal(readFileSync(join(child.worktreePath!, ".fork-setup"), "utf8"), "from-checkpoint");
       assert.equal(setupTrustRequests, 1);
