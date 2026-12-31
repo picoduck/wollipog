@@ -3,6 +3,10 @@ import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { transportRunnerEnvironment } from "../../runner/src/fixtures/transport-runner-environment.js";
+import { makeManagedBoxRunnerCredentialIssuer } from "./runner-credentials.js";
 import { setImmediate as turn } from "node:timers/promises";
 import {
   PROTOCOL_VERSION, type ControlPlaneToRunner, type RunnerToControlPlane, type SessionEventPayload, type SessionSnapshot,
@@ -70,6 +74,129 @@ test("answer the first visible registration approval before agents_updated, incl
   assert.equal(sent().length, 2);
   assert.equal(db.getSession(base.id)?.pendingApproval?.occurrenceId, "request_2");
   assert.equal(pushes.length, 2);
+});
+
+test("policy receipts and hook barriers take precedence over generic permission recovery", async t => {
+  const { db, hub, svc, pushes } = fixture();
+  t.after(() => db.close());
+  const sent: ControlPlaneToRunner[] = [];
+  hub.attachRunner("r", { send(data: string) { sent.push(JSON.parse(data)); } }, PROTOCOL_VERSION);
+  const sessions = ["hook", "deny", "human", "allow", "early"].map(id => ({ ...base, id }));
+  svc.hydrateRunnerSessions("r", sessions);
+  const inventory = sessions.map(s => ({ ...s, status: "input_required" as const, pendingApproval: {
+    ...ask, occurrenceId: "request_" + s.id, context: { toolName: s.id },
+  } }));
+  for (const effect of ["ask", "allow", "deny"] as const) {
+    assert.ok(svc.upsertGovernancePolicy({ policyId: effect, name: effect, priority: 10,
+      enabled: true, effect, scope: { toolName: effect === "ask" ? "human" : effect },
+      ...(effect === "ask" ? { conditions: { humanRequired: true } } : {}) }).ok);
+  }
+  const early = inventory[4]!;
+  svc.applySessionRuntimeUpdate("r", early);
+  svc.applySessionRuntimeUpdate("r", inventory[0]!);
+  assert.ok(svc.approve("hook", ask.requestId, "allow").ok);
+  // Lose the previous answer, then receive an unrelated HTTP answer on the new socket.
+  sent.length = 0;
+  pushes.length = 0;
+  const priorAnswers = svc.pendingBackgroundAnswers("r");
+  assert.ok(svc.approve("early", ask.requestId, "allow").ok);
+  const receipt = { id: "b".repeat(64), sessionId: "hook", kind: "policy_hook" as const,
+    outcome: "asked" as const, toolName: "Read", policyId: "original", requestId: "hook_" + "a".repeat(32),
+    fingerprint: "c".repeat(64), timestamp: Date.now() };
+  for (let i = 0; i < 2; i++) {
+    assert.ok(svc.replayDisconnectedDecision("r", receipt, true));
+    if (i === 0) {
+      assert.ok(await svc.hydrateRunnerSessionsCooperatively("r", inventory, { isCurrent: () => true, priorAnswers }));
+      svc.applySessionRuntimeUpdates("r", inventory);
+    } else {
+      // The provider has now acted on the replies. Only the two unanswered
+      // permissions and the control-plane hook card remain across another rejoin.
+      const current = inventory.map(s => ["human", "allow"].includes(s.id) ? s : { ...base, id: s.id });
+      svc.hydrateRunnerSessions("r", current);
+      svc.applySessionRuntimeUpdates("r", current);
+    }
+    assert.equal(db.getSession("hook")?.pendingApproval?.requestId, receipt.requestId);
+    assert.equal(db.getSession("deny")?.pendingApproval, null);
+    assert.equal(db.getSession("human")?.pendingApproval?.humanRequired, true);
+    assert.equal(db.getSession("human")?.pendingApproval?.governancePolicyId, "ask");
+    assert.equal(db.getSession("allow")?.pendingApproval?.occurrenceId, "request_allow");
+    assert.equal(db.getSession("early")?.pendingApproval, null);
+    assert.equal(pushes.length, 3);
+    assert.equal(svc.governanceAudit("hook").filter(row => row.auditId.startsWith("disconnected_")).length, 1);
+    assert.deepEqual(sent.filter(m => m.type === "resolve_permission").map(m => [m.occurrenceId, m.optionId]),
+      [["request_early", "allow"], ["request_hook", null], ["request_deny", null]]);
+  }
+});
+
+test("the registration socket applies hook receipts before restoring permissions, only on opted-in v453 peers",
+  { timeout: 30_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), "policy-fence-"));
+  const database = join(dir, "plane.db");
+  let cp: Awaited<ReturnType<typeof startControlPlaneProcess>> | undefined;
+  const sockets: WebSocket[] = [];
+  t.after(async () => {
+    for (const socket of sockets) socket.close();
+    await cp?.stop();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  const db = ControlPlaneDb.open(database);
+  const peers = ["background", "older", "ordinary"].map(runnerId => {
+    const runner = { runnerId, hostname: "test", os: "linux" as const, version: "test", workspaces: [], agents: [] };
+    const protocolVersion = runnerId === "older" ? 452 : PROTOCOL_VERSION;
+    const { token, credential } = makeManagedBoxRunnerCredentialIssuer(db)(runnerId);
+    db.createBox({ boxId: runnerId, runnerId, sshTarget: "fixture.invalid", sshPort: 22,
+      runnerDataDir: "fixture", workspaces: [], autoReconnect: false, now: Date.now() });
+    if (runnerId !== "ordinary") db.bindBackgroundService(runnerId, {
+      port: 22, sha256: "a".repeat(64), credentialId: credential.credentialId,
+    });
+    db.registerRunner(runner, Date.now(), protocolVersion);
+    // The runner can start another queued turn while the control plane still remembers idle.
+    db.createSessionFromSnapshot({ ...base, status: "idle", id: runnerId }, runnerId, Date.now());
+    return { runner, protocolVersion, token };
+  });
+  db.close();
+  cp = await startControlPlaneProcess({ cwd: fileURLToPath(new URL("../../..", import.meta.url)),
+    env: { ...transportRunnerEnvironment(dir), CONTROL_PLANE_DB: database } });
+  for (const peer of peers) {
+    const id = peer.runner.runnerId;
+    const socket = new WebSocket("ws://127.0.0.1:" + cp.port + "/runner");
+    sockets.push(socket);
+    const received: ControlPlaneToRunner[] = [];
+    socket.addEventListener("message", e => received.push(JSON.parse(String(e.data))));
+    await new Promise<void>((resolve, reject) => {
+      socket.addEventListener("open", () => resolve(), { once: true });
+      socket.addEventListener("error", () => reject(new Error("runner connection failed")), { once: true });
+    });
+    const send = (message: RunnerToControlPlane) => socket.send(JSON.stringify(message));
+    const wait = async (type: ControlPlaneToRunner["type"]) => {
+      for (let i = 0; i < 300; i++) {
+        const message = received.find(m => m.type === type);
+        if (message) return message;
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      assert.fail(id + " missing " + type + " in " + received.map(m => m.type).join(","));
+    };
+    send({ type: "register", ...peer,
+      sessionSnapshots: [{ ...base, id, status: "input_required", pendingApproval: ask }] });
+    const reply = await wait("registered");
+    assert.ok(reply.type === "registered");
+    assert.equal(!!reply.backgroundSessionCatchUp, id === "background");
+    assert.equal(!!reply.backgroundApprovalSnapshots, id !== "ordinary");
+    if (id === "background") {
+      send({ type: "disconnected_policy_decision", waiting: true, decision: {
+        id: "a".repeat(64), sessionId: id, requestId: "hook_" + "a".repeat(32), kind: "policy_hook",
+        policyId: "read", outcome: "asked", timestamp: Date.now(), fingerprint: "b".repeat(64),
+      } });
+      await wait("disconnected_policy_ack");
+      assert.ok(!received.some(m => m.type === "resolve_permission"));
+      send({ type: "background_policy_replay_complete" });
+      send({ type: "background_policy_replay_complete" });
+    }
+    send({ type: "runner_processing_barrier", barrierId: 1 });
+    await wait("runner_processing_ack");
+    const answers = received.filter(m => m.type === "resolve_permission");
+    assert.deepEqual(answers.map(m => [m.occurrenceId, m.optionId]), id === "background" ? [[ask.occurrenceId, null]] : []);
+  }
 });
 
 test("delete and stop issued before link loss win over the returning live inventory", t => {

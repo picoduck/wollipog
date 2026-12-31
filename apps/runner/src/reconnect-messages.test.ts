@@ -20,6 +20,8 @@ test("every runner message has an explicit outage classification, including impo
     assert.ok(type.isStringLiteral());
     return type.value;
   }).sort());
+  assert.equal(reconnectMessages.disconnected_policy_decision, "saved");
+  assert.equal(reconnectMessages.background_policy_replay_complete, "current");
   assert.equal(reconnectMessages.session_event, "saved");
   assert.equal(reconnectMessages.session_runtime_updated, "current");
   assert.equal(reconnectMessages.session_history_page_result, "discard");

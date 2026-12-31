@@ -1,3 +1,4 @@
+import { policyHookFingerprint, policyHookRequestId } from "@wollipog/protocol/approval-policy";
 import { isManagedModelChoice, resolveManagedModelChoice } from "@wollipog/protocol";
 import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, signedLinkHasRawCharacter, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, ANTIGRAVITY_FULL_PERMISSIONS_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
@@ -2511,24 +2512,6 @@ function approvalScope(session: SessionView, request: Pick<PendingApproval, "con
   };
 }
 
-function policyHookFingerprint(request: PolicyHookEvaluationRequest): string {
-  return createHash("sha256").update(JSON.stringify({
-    hookEventName: request.hookEventName,
-    providerSessionId: request.providerSessionId,
-    permissionMode: request.permissionMode ?? null,
-    toolUseId: request.toolUseId ?? null,
-    context: request.context ?? null,
-  })).digest("hex");
-}
-
-function policyHookRequestId(sessionId: string, request: PolicyHookEvaluationRequest): string {
-  return `hook_${createHash("sha256").update(JSON.stringify([
-    sessionId,
-    request.providerSessionId,
-    request.toolUseId,
-  ])).digest("base64url").slice(0, 32)}`;
-}
-
 function optionForPolicy(approval: PendingApproval, effect: "allow" | "deny") {
   const kind = effect === "allow" ? "allow_once" : "reject_once";
   return approval.options.find((option) => option.kind === kind);
@@ -2816,6 +2799,56 @@ export class SessionsService {
 
   governancePolicies(): GovernancePolicy[] {
     return [sessionSpawnSafetyPolicy(), ...this.db.listGovernancePolicies()];
+  }
+
+  replayDisconnectedDecision(
+    runnerId: string, receipt: import("@wollipog/protocol").DisconnectedPolicyDecision, waiting: boolean,
+    joiningStatus?: SessionStatus,
+  ): boolean {
+    if (!receipt || typeof receipt.id !== "string" || !/^[a-f0-9]{64}$/.test(receipt.id) ||
+        typeof receipt.sessionId !== "string" || typeof receipt.requestId !== "string" ||
+        !receipt.requestId || receipt.requestId.length > 1024 ||
+        !["permission", "policy_hook"].includes(receipt.kind) ||
+        typeof receipt.policyId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(receipt.policyId) ||
+        !["allowed", "denied", "asked", "timed_out"].includes(receipt.outcome) ||
+        !Number.isSafeInteger(receipt.timestamp) ||
+        (receipt.expiresAt !== undefined && !Number.isSafeInteger(receipt.expiresAt)) ||
+        (receipt.toolName !== undefined && (typeof receipt.toolName !== "string" || receipt.toolName.length > 4096))) return false;
+    const { sessionId, requestId, policyId, toolName } = receipt;
+    const session = this.db.getSession(sessionId);
+    if (!session) return this.db.isTombstoned(sessionId);
+    if (session.runnerId !== runnerId) return false;
+    const now = Date.now();
+    const hookAsk = receipt.kind === "policy_hook" && receipt.outcome === "asked";
+    const context = toolName ? { toolName } : undefined;
+    // v453 processes receipts before inventory. A queued turn may already be
+    // waiting on a hook while the last control-plane view still says idle.
+    const current = joiningStatus ?? session.status;
+    if (hookAsk && waiting && !isTerminal(session.status) && !isTerminal(current) && current !== "idle" &&
+        (receipt.expiresAt === undefined || receipt.expiresAt > now)) {
+      if (session.driver !== "claude-code" || !/^hook_[A-Za-z0-9_-]{32}$/.test(requestId) ||
+          typeof receipt.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(receipt.fingerprint)) return false;
+      const approval: PendingApproval = {
+        requestId, occurrenceId: "policy_hook_" + requestId, kind: "policy_hook", governancePolicyId: policyId,
+        title: (toolName ?? "Tool") + " requires approval.", context, expiresAt: receipt.expiresAt,
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      };
+      const begun = this.db.beginPolicyHookApproval({ sessionId, requestId, requestFingerprint: receipt.fingerprint,
+        governancePolicyId: policyId, approval, now, expiresAt: receipt.expiresAt });
+      if (begun.kind === "conflict") return false;
+      if (begun.kind === "created" && begun.approval.status === "pending") {
+        this.notifyTransition(session, sessionId);
+        this.hub.sessionChangedById(sessionId);
+      }
+    }
+    const outcome = hookAsk && receipt.expiresAt !== undefined && receipt.expiresAt <= now ? "timed_out" : receipt.outcome;
+    const audit = this.governanceAuditRecord(session, { requestId, kind: receipt.kind, context },
+      outcome === "asked" || (outcome === "denied" && receipt.kind === "policy_hook") ? "policy_decision" : "resolution",
+      outcome, { kind: "policy", id: policyId }, receipt.timestamp, { governancePolicyId: policyId });
+    this.db.appendGovernanceAudit(audit, "disconnected_" + createHash("sha256")
+      .update(JSON.stringify([sessionId, receipt.id])).digest("hex"));
+    return true;
   }
 
   /** Authenticated, content-minimized transport endpoint used by the runner's Claude hook. */
@@ -3440,6 +3473,11 @@ export class SessionsService {
       now - SPAWN_APPROVAL_ABANDONMENT_MS,
     )) {
       const before = this.db.getSession(abandoned.sessionId);
+      // A background hook still polls the runner during a partition. Explicit expiry above
+      // remains binding. Spawn requests have their own liveness contract.
+      if (before && abandoned.requestId.startsWith("hook_") && this.db.isBackgroundRunner?.(before.runnerId) &&
+          runnerSupportsProtocol(this.db.getRunner(before.runnerId)?.protocolVersion, "backgroundApprovalPolicies") &&
+          !this.hub.isRunnerOnline(before.runnerId)) continue;
       rememberCampaign(before);
       const resolved = this.db.resolvePolicyHookApproval(
         abandoned.sessionId,
@@ -3720,12 +3758,16 @@ export class SessionsService {
   ): ServiceResult<GovernancePolicy> {
     const invalid = validateGovernancePolicy(input);
     if (invalid) return fail(invalid, 400);
-    return ok(this.db.upsertGovernancePolicy(input, Date.now()));
+    const policy = this.db.upsertGovernancePolicy(input, Date.now());
+    this.hub.refreshBackgroundPolicies?.();
+    return ok(policy);
   }
 
   deleteGovernancePolicy(policyId: string): ServiceResult<{ deleted: true }> {
     if (policyId.startsWith("builtin:")) return fail("built-in policies cannot be deleted", 409);
-    return this.db.deleteGovernancePolicy(policyId) ? ok({ deleted: true }) : fail("policy not found", 404);
+    if (!this.db.deleteGovernancePolicy(policyId)) return fail("policy not found", 404);
+    this.hub.refreshBackgroundPolicies?.();
+    return ok({ deleted: true });
   }
 
   private recordGovernanceAudit(
@@ -25567,34 +25609,12 @@ export class SessionsService {
       ...(payload.async ? { async: true } : {}),
       ...(payload.async && payload.occurrenceId ? { recoveryId: payload.occurrenceId } : {}),
     } : null;
-    const permissionDecision = payload.kind === "permission_request" ? (() => {
-      const approval = incomingRequest!;
-      const escalatedBy = reviewerForAudit(payload.context?.escalatedBy);
-      const policyDecision = approval.kind === "authentication"
-        ? { effect: "ask" as const, policy: null, matchedPolicyIds: [] }
-        : evaluateApprovalPolicies(
-            {
-              scope: approvalScope(session(), approval),
-              status: session().status,
-              costUsd: session().costUsd,
-              toolCallCount: this.db.countToolCalls(sessionId),
-              escalated: Boolean(escalatedBy),
-            },
-            this.governancePolicies(),
-          );
-      const policyOption = policyDecision.effect === "ask"
-        ? undefined
-        : optionForPolicy(approval, policyDecision.effect);
-      const effectiveEffect = policyDecision.effect === "allow" && !policyOption
-        ? "ask" as const
-        : policyDecision.effect;
-      // Ownership and reminder routing must see the same policy-enriched request that is stored.
-      if (effectiveEffect === "ask" && policyDecision.policy) {
-        approval.governancePolicyId = policyDecision.policy.policyId;
-        if (policyDecision.policy.builtin || policyDecision.policy.conditions?.humanRequired) approval.humanRequired = true;
-      }
-      return { escalatedBy, policyDecision, policyOption, effectiveEffect };
-    })() : null;
+    const disconnected = payload.kind === "permission_request" && payload.purpose !== "authentication" &&
+      payload.disconnectedPolicy && this.db.isBackgroundRunner?.(head.runnerId) &&
+      runnerSupportsProtocol(this.db.getRunner(head.runnerId)?.protocolVersion, "backgroundApprovalPolicies")
+      ? payload.disconnectedPolicy : undefined;
+    const permissionDecision = payload.kind === "permission_request"
+      ? this.evaluatePermission(session(), incomingRequest!, disconnected) : null;
     const suppressRequestReminder = Boolean(
       incomingRequest && this.orchestratorOwnsGenericRequest(session(), incomingRequest),
     );
@@ -25766,203 +25786,21 @@ export class SessionsService {
 
     if (payload.kind === "permission_request") {
       const approval = incomingRequest!;
-      const { escalatedBy, policyDecision, policyOption, effectiveEffect } = permissionDecision!;
-      if (escalatedBy) {
-        this.recordGovernanceAudit(
-          session(),
-          approval,
-          "review",
-          "escalated",
-          escalatedBy,
-          now,
-        );
-      }
-      this.recordGovernanceAudit(
-        session(),
-        approval,
-        "request",
-        "pending",
-        { kind: "agent", id: session().agentId ?? session().driver },
-        now,
-      );
-
-      const occupiedHook = this.db.getSession(sessionId)?.pendingApproval;
-      if (occupiedHook?.kind === "policy_hook") {
-        const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
-        this.hub.sendToRunner(head.runnerId, {
-          type: "resolve_permission",
-          sessionId,
-          requestId: approval.requestId,
-          optionId,
-        });
-        this.recordGovernanceAudit(
-          session(),
-          approval,
-          "resolution",
-          "denied",
-          { kind: "system", id: "policy-hook-turn-barrier" },
-          now,
-          { optionId },
-        );
-        this.hub.sessionChangedById(sessionId);
-        return;
-      }
-
-      if (policyDecision.policy) {
-        this.recordGovernanceAudit(
-          session(),
-          approval,
-          "policy_decision",
-          effectiveEffect === "ask" ? "asked" : effectiveEffect === "allow" ? "allowed" : "denied",
-          { kind: "policy", id: policyDecision.policy.policyId },
-          now,
-          { governancePolicyId: policyDecision.policy.policyId },
-        );
-      }
-
-      // #4120: an armed merge that gained a hold since arming (a prerequisite PR not yet observed
-      // MERGED afresh) is refused here, at the last point the control plane sees the command, before
-      // automatic admission, a policy or a person could allow it: nobody may answer it with an allow.
-      // The approval stays armed; the requester is parked on the prerequisite and woken once it merges.
-      const heldArmed = this.heldArmedMerge(session(), approval);
-      if (heldArmed) {
-        const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
-        this.hub.sendToRunner(head.runnerId, { type: "resolve_permission", sessionId, requestId: approval.requestId, optionId });
-        this.recordGovernanceAudit(session(), approval, "resolution", "denied", { kind: "system", id: "campaign-merge-hold" }, now, {
-          optionId,
-          ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
-        });
-        this.mergeHeld(session(), heldArmed.decision.occurrenceId, heldArmed.held);
-        this.hub.sessionChangedById(sessionId);
-        return;
-      }
-      // #4319: an armed merge whose repository was left out after arming, the same way, before anyone can allow it.
-      if (this.excludedArmedMerge(session(), approval)) {
-        const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
-        this.hub.sendToRunner(head.runnerId, { type: "resolve_permission", sessionId, requestId: approval.requestId, optionId });
-        this.recordGovernanceAudit(session(), approval, "resolution", "denied", { kind: "system", id: "campaign-excluded-repository" }, now, {
-          optionId,
-          ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
-        });
-        this.hub.sessionChangedById(sessionId);
-        return;
-      }
-      const actionAdmission = effectiveEffect === "deny" || approval.humanRequired
-        ? null
-        : this.workflowDecisionActionForPermission(session(), approval);
-      if (actionAdmission) {
-        const actor: GovernanceActor = { kind: "system", id: "workflow-decision-action-admission" };
-        const sent = this.hub.sendToRunner(head.runnerId, {
-          type: "resolve_permission",
-          sessionId,
-          requestId: approval.requestId,
-          optionId: actionAdmission.optionId,
-        });
-        if (sent) {
-          const consumed = this.db.consumeWorkflowDecisionAction(
-            actionAdmission.decision.occurrenceId,
-            actionAdmission.commandDigest,
-            now,
-          );
-          if (!consumed) {
-            throw new Error("delivered workflow decision action admission could not be consumed");
-          }
-          const current = this.db.getSession(sessionId)?.pendingApproval;
-          const remaining = pendingRequests(current).some((request) =>
-            request.ownerToolUseId || request.kind === "workflow_decision")
-            ? removePendingRequest(current, approval.requestId) : null;
-          this.db.setPendingApproval(sessionId, remaining);
-          this.db.updateSessionStatus(sessionId, hasBlockingPendingRequest(remaining) ? "input_required" : "running", now);
-          this.recordWorkflowDecisionAudit(consumed, "consumed", actor, now);
-          this.retireResumeConsumedByRequester(consumed, now);
-          this.recordGovernanceAudit(session(), approval, "resolution", "allowed", actor, now, {
-            optionId: actionAdmission.optionId,
-            ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
-            workflowDecision: {
-              occurrenceId: consumed.occurrenceId,
-              parentSessionId: consumed.controllingSessionId,
-              childSessionId: consumed.sessionId,
-              category: consumed.category,
-              policyRevision: consumed.policyRevision,
-              resourceDigest: consumed.resourceDigest,
-            },
-          });
-          this.gateOnPolicy(sessionId, now);
-          this.hub.sessionChangedById(sessionId);
-          this.hub.sessionChangedById(consumed.controllingSessionId);
-          return;
-        }
-        this.recordGovernanceAudit(session(), approval, "resolution", "delivery_failed", actor, now, {
-          optionId: actionAdmission.optionId,
-          ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
-          workflowDecision: {
-            occurrenceId: actionAdmission.decision.occurrenceId,
-            parentSessionId: actionAdmission.decision.controllingSessionId,
-            childSessionId: actionAdmission.decision.sessionId,
-            category: actionAdmission.decision.category,
-            policyRevision: actionAdmission.decision.policyRevision,
-            resourceDigest: actionAdmission.decision.resourceDigest,
-          },
-        });
-        // A failed one-shot delivery is itself the admission outcome for this event. Do not fall
-        // through to an ordinary allow policy and send the same request a second time: retain both
-        // the armed decision and the human-visible card so a fresh runner request can retry it.
-        this.db.setPendingApproval(
-          sessionId,
-          addPendingRequestPreservingRunnerGuardrails(this.db.getSession(sessionId)?.pendingApproval, approval),
-        );
-        this.db.updateSessionStatus(sessionId, "input_required", now);
-        this.notifyTransition(session(), sessionId);
-        this.publishCampaignAttentionTransition(campaignBefore);
-        return;
-      }
-
-      if (effectiveEffect !== "ask") {
-        const actor: GovernanceActor = { kind: "policy", id: policyDecision.policy!.policyId };
-        const optionId = policyOption?.optionId ?? null;
-        const sent = this.hub.sendToRunner(head.runnerId, {
-          type: "resolve_permission",
-          sessionId,
-          requestId: approval.requestId,
-          optionId,
-          // The Decision Record names the policy that settled this occurrence (#2628).
-          resolvedBy: { kind: "policy", policyId: policyDecision.policy!.policyId },
-        });
-        if (sent) {
-          const current = this.db.getSession(sessionId)?.pendingApproval;
-          const remaining = pendingRequests(current).some((request) =>
-            request.ownerToolUseId || request.kind === "workflow_decision")
-            ? removePendingRequest(current, approval.requestId) : null;
-          this.db.setPendingApproval(sessionId, remaining);
-          // A deny (including null-option cancellation) returns control to the still-active agent
-          // turn just like a selected reject_once, so both auto effects remain running here.
-          this.db.updateSessionStatus(sessionId, hasBlockingPendingRequest(remaining) ? "input_required" : "running", now);
-          this.recordGovernanceAudit(
-            session(),
-            approval,
-            "resolution",
-            effectiveEffect === "allow" ? "allowed" : "denied",
-            actor,
-            now,
-            { optionId, governancePolicyId: policyDecision.policy!.policyId },
-          );
-          // The runner ask may have displaced an already-tripped cost/tool card. Re-derive it now,
-          // exactly like the manual resolution path, so auto-policy delivery cannot open a window.
-          this.gateOnPolicy(sessionId, now);
-          this.hub.sessionChangedById(sessionId);
-          return;
-        }
-        this.recordGovernanceAudit(session(), approval, "resolution", "delivery_failed", actor, now, {
-          optionId,
-          governancePolicyId: policyDecision.policy!.policyId,
-        });
-      }
+      // Already resolved by this provider occurrence. Never answer a reused request id.
+      if (disconnected === "settled") return;
+      const resolution = this.resolvePermissionPolicy(session(), approval, permissionDecision!, now);
+      if (resolution === "resolved") return;
 
       this.db.setPendingApproval(
         sessionId,
         addPendingRequestPreservingRunnerGuardrails(this.db.getSession(sessionId)?.pendingApproval, approval),
       );
       this.db.updateSessionStatus(sessionId, "input_required", now);
+      if (resolution === "admission_failed") {
+        this.notifyTransition(session(), sessionId);
+        this.publishCampaignAttentionTransition(campaignBefore);
+        return;
+      }
       // Push BEFORE any runner-side trailing status event (which would then be a non-transition).
       if (this.executeStandingRootRequest(sessionId, approval)) return;
       this.notifyTransition(session(), sessionId);
@@ -26171,6 +26009,238 @@ export class SessionsService {
 
     this.hub.sessionChangedById(sessionId);
     this.publishCampaignAttentionTransition(campaignBefore);
+  }
+
+  private evaluatePermission(session: SessionView, approval: PendingApproval, disconnected?: "settled" | "awaiting") {
+    const sessionId = session.id;
+    const escalatedBy = reviewerForAudit(approval.context?.escalatedBy);
+    // Awaiting requests are still undecided. Recheck deny and Human Required rules
+    // before any workflow admission or delegation can answer them.
+    const policyDecision = disconnected === "settled" || approval.kind === "authentication"
+      ? { effect: "ask" as const, policy: null, matchedPolicyIds: [] }
+      : evaluateApprovalPolicies(
+          {
+            scope: approvalScope(session, approval),
+            status: session.status,
+            costUsd: session.costUsd,
+            toolCallCount: this.db.countToolCalls(sessionId),
+            escalated: Boolean(escalatedBy),
+          },
+          this.governancePolicies(),
+        );
+    const policyOption = policyDecision.effect === "ask"
+      ? undefined
+      : optionForPolicy(approval, policyDecision.effect);
+    const effectiveEffect = policyDecision.effect === "allow" && (!policyOption || disconnected === "awaiting")
+      ? "ask" as const
+      : policyDecision.effect;
+    // Ownership and reminder routing must see the same policy-enriched request that is stored.
+    // A fresh allow cannot settle an offline waiter. Stamping it as an ask would
+    // incorrectly make the request human-only under both campaign control modes.
+    const deferredAllow = disconnected === "awaiting" && policyDecision.effect === "allow";
+    if (effectiveEffect === "ask" && policyDecision.policy && !deferredAllow) {
+      approval.governancePolicyId = policyDecision.policy.policyId;
+      if (policyDecision.policy.builtin || policyDecision.policy.conditions?.humanRequired) approval.humanRequired = true;
+    }
+    return { escalatedBy, policyDecision, policyOption, effectiveEffect };
+  }
+
+  /** Run the same admission, hook barrier and policy checks for a live request and
+   * an unanswered occurrence recovered from inventory. The caller owns card projection. */
+  private resolvePermissionPolicy(
+    session: SessionView, approval: PendingApproval,
+    permissionDecision: ReturnType<SessionsService["evaluatePermission"]>, now: number,
+  ): "resolved" | "admission_failed" | "pending" {
+    const sessionId = session.id;
+    const send = (message: ResolvePermissionMessage, retry = true) => this.backgroundCatchUp(session.runnerId)
+      ? this.backgroundAnswers.send(session, approval, message, retry)
+      : this.hub.sendToRunner(session.runnerId, message);
+    const { escalatedBy, policyDecision, policyOption, effectiveEffect } = permissionDecision;
+    if (escalatedBy) {
+      this.recordGovernanceAudit(
+        session,
+        approval,
+        "review",
+        "escalated",
+        escalatedBy,
+        now,
+      );
+    }
+    this.recordGovernanceAudit(
+      session,
+      approval,
+      "request",
+      "pending",
+      { kind: "agent", id: session.agentId ?? session.driver },
+      now,
+    );
+
+    const occupiedHook = this.db.getSession(sessionId)?.pendingApproval;
+    if (occupiedHook?.kind === "policy_hook") {
+      const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
+      send({
+        type: "resolve_permission",
+        sessionId,
+        requestId: approval.requestId,
+        optionId,
+      });
+      this.recordGovernanceAudit(
+        session,
+        approval,
+        "resolution",
+        "denied",
+        { kind: "system", id: "policy-hook-turn-barrier" },
+        now,
+        { optionId },
+      );
+      this.hub.sessionChangedById(sessionId);
+      return "resolved";
+    }
+
+    if (policyDecision.policy) {
+      this.recordGovernanceAudit(
+        session,
+        approval,
+        "policy_decision",
+        effectiveEffect === "ask" ? "asked" : effectiveEffect === "allow" ? "allowed" : "denied",
+        { kind: "policy", id: policyDecision.policy.policyId },
+        now,
+        { governancePolicyId: policyDecision.policy.policyId },
+      );
+    }
+
+    // #4120: an armed merge that gained a hold since arming (a prerequisite PR not yet observed
+    // MERGED afresh) is refused here, at the last point the control plane sees the command, before
+    // automatic admission, a policy or a person could allow it: nobody may answer it with an allow.
+    // The approval stays armed; the requester is parked on the prerequisite and woken once it merges.
+    const heldArmed = this.heldArmedMerge(session, approval);
+    if (heldArmed) {
+      const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
+      send({ type: "resolve_permission", sessionId, requestId: approval.requestId, optionId });
+      this.recordGovernanceAudit(session, approval, "resolution", "denied", { kind: "system", id: "campaign-merge-hold" }, now, {
+        optionId,
+        ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
+      });
+      this.mergeHeld(session, heldArmed.decision.occurrenceId, heldArmed.held);
+      this.hub.sessionChangedById(sessionId);
+      return "resolved";
+    }
+    // #4319: an armed merge whose repository was left out after arming, the same way, before anyone can allow it.
+    if (this.excludedArmedMerge(session, approval)) {
+      const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
+      send({ type: "resolve_permission", sessionId, requestId: approval.requestId, optionId });
+      this.recordGovernanceAudit(session, approval, "resolution", "denied", { kind: "system", id: "campaign-excluded-repository" }, now, {
+        optionId,
+        ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
+      });
+      this.hub.sessionChangedById(sessionId);
+      return "resolved";
+    }
+    const actionAdmission = effectiveEffect === "deny" || approval.humanRequired
+      ? null
+      : this.workflowDecisionActionForPermission(session, approval);
+    if (actionAdmission) {
+      const actor: GovernanceActor = { kind: "system", id: "workflow-decision-action-admission" };
+      const sent = send({
+        type: "resolve_permission",
+        sessionId,
+        requestId: approval.requestId,
+        optionId: actionAdmission.optionId,
+      }, false);
+      if (sent) {
+        const consumed = this.db.consumeWorkflowDecisionAction(
+          actionAdmission.decision.occurrenceId,
+          actionAdmission.commandDigest,
+          now,
+        );
+        if (!consumed) {
+          throw new Error("delivered workflow decision action admission could not be consumed");
+        }
+        const current = this.db.getSession(sessionId)?.pendingApproval;
+        const remaining = pendingRequests(current).some((request) =>
+          request.ownerToolUseId || request.kind === "workflow_decision")
+          ? removePendingRequest(current, approval.requestId) : null;
+        this.db.setPendingApproval(sessionId, remaining);
+        this.db.updateSessionStatus(sessionId, hasBlockingPendingRequest(remaining) ? "input_required" : "running", now);
+        this.recordWorkflowDecisionAudit(consumed, "consumed", actor, now);
+        this.retireResumeConsumedByRequester(consumed, now);
+        this.recordGovernanceAudit(session, approval, "resolution", "allowed", actor, now, {
+          optionId: actionAdmission.optionId,
+          ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
+          workflowDecision: {
+            occurrenceId: consumed.occurrenceId,
+            parentSessionId: consumed.controllingSessionId,
+            childSessionId: consumed.sessionId,
+            category: consumed.category,
+            policyRevision: consumed.policyRevision,
+            resourceDigest: consumed.resourceDigest,
+          },
+        });
+        this.gateOnPolicy(sessionId, now);
+        this.hub.sessionChangedById(sessionId);
+        this.hub.sessionChangedById(consumed.controllingSessionId);
+        return "resolved";
+      }
+      this.recordGovernanceAudit(session, approval, "resolution", "delivery_failed", actor, now, {
+        optionId: actionAdmission.optionId,
+        ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
+        workflowDecision: {
+          occurrenceId: actionAdmission.decision.occurrenceId,
+          parentSessionId: actionAdmission.decision.controllingSessionId,
+          childSessionId: actionAdmission.decision.sessionId,
+          category: actionAdmission.decision.category,
+          policyRevision: actionAdmission.decision.policyRevision,
+          resourceDigest: actionAdmission.decision.resourceDigest,
+        },
+      });
+      // A failed one-shot delivery is itself the admission outcome for this event. Do not fall
+      // through to an ordinary allow policy and send the same request a second time: retain both
+      // the armed decision and the human-visible card so a fresh runner request can retry it.
+      return "admission_failed";
+    }
+
+    if (effectiveEffect !== "ask") {
+      const actor: GovernanceActor = { kind: "policy", id: policyDecision.policy!.policyId };
+      const optionId = policyOption?.optionId ?? null;
+      const sent = send({
+        type: "resolve_permission",
+        sessionId,
+        requestId: approval.requestId,
+        optionId,
+        // The Decision Record names the policy that settled this occurrence (#2628).
+        resolvedBy: { kind: "policy", policyId: policyDecision.policy!.policyId },
+      });
+      if (sent) {
+        const current = this.db.getSession(sessionId)?.pendingApproval;
+        const remaining = pendingRequests(current).some((request) =>
+          request.ownerToolUseId || request.kind === "workflow_decision")
+          ? removePendingRequest(current, approval.requestId) : null;
+        this.db.setPendingApproval(sessionId, remaining);
+        // A deny (including null-option cancellation) returns control to the still-active agent
+        // turn just like a selected reject_once, so both auto effects remain running here.
+        this.db.updateSessionStatus(sessionId, hasBlockingPendingRequest(remaining) ? "input_required" : "running", now);
+        this.recordGovernanceAudit(
+          session,
+          approval,
+          "resolution",
+          effectiveEffect === "allow" ? "allowed" : "denied",
+          actor,
+          now,
+          { optionId, governancePolicyId: policyDecision.policy!.policyId },
+        );
+        // The runner ask may have displaced an already-tripped cost/tool card. Re-derive it now,
+        // exactly like the manual resolution path, so auto-policy delivery cannot open a window.
+        this.gateOnPolicy(sessionId, now);
+        this.hub.sessionChangedById(sessionId);
+        return "resolved";
+      }
+      this.recordGovernanceAudit(session, approval, "resolution", "delivery_failed", actor, now, {
+        optionId,
+        governancePolicyId: policyDecision.policy!.policyId,
+      });
+    }
+
+    return "pending";
   }
 
   /** A runner went offline — interrupt its still-active sessions. */
@@ -26408,12 +26478,36 @@ export class SessionsService {
       : this.hub.sendToRunner(session.runnerId, message);
   }
 
+  /** Only current, unanswered occurrences can need policy processing. History
+   * can contain settled requests with the same provider id and is never actionable. */
+  private recoverBackgroundPermissions(session: SessionView, snapshot: SessionSnapshot, now: number): SessionSnapshot {
+    if (!snapshot.pendingApproval || session.archived || isTerminal(snapshot.status) || isTerminal(session.status)) return snapshot;
+    const prior = pendingRequests(session.pendingApproval);
+    const [first, ...rest] = pendingRequests(snapshot.pendingApproval).map(request => {
+      if (!request.occurrenceId || request.recoveryReason || (request.kind && request.kind !== "permission")) return request;
+      const existing = prior.find(p => p.requestId === request.requestId && p.occurrenceId === request.occurrenceId);
+      if (existing) {
+        if (existing.governancePolicyId) request.governancePolicyId = existing.governancePolicyId;
+        return request;
+      }
+      const decision = this.evaluatePermission(session, request, "awaiting");
+      this.resolvePermissionPolicy(session, request, decision, now);
+      return request;
+    });
+    return this.backgroundAnswers.project(session.runnerId, { ...snapshot,
+      pendingApproval: first ? { ...first, ...(rest.length ? { additionalRequests: rest } : {}) } : null });
+  }
+
+  pendingBackgroundAnswers(runnerId: string): ReadonlySet<string> {
+    return this.backgroundAnswers.pending(runnerId);
+  }
+
   /** Socket registration uses this bounded drain; a superseded connection cannot finish an
    * inventory or write its remaining snapshots. No transaction is held across an event-loop yield. */
   async hydrateRunnerSessionsCooperatively(
     runnerId: string,
     snapshots: SessionSnapshot[],
-    options: { isCurrent: () => boolean; yieldToLoop?: () => Promise<void> },
+    options: { isCurrent: () => boolean; yieldToLoop?: () => Promise<void>; priorAnswers?: ReadonlySet<string> },
   ): Promise<boolean> {
     const started = performance.now();
     let batches = 0;
@@ -26426,7 +26520,7 @@ export class SessionsService {
       durationMs: Math.round(performance.now() - started),
     }));
     const steps = this.runnerSessionHydrationSteps(runnerId, snapshots, (count) => { affectedCampaigns = count; }, reconciliationId,
-      (event) => diagnostic(event));
+      (event) => diagnostic(event), options.priorAnswers);
     diagnostic("runner_reconciliation_started");
     const deferProjectRefreshes = typeof this.hub.beginDeferredProjectRefreshes === "function" &&
       typeof this.hub.endDeferredProjectRefreshes === "function";
@@ -26458,12 +26552,12 @@ export class SessionsService {
 
   private *runnerSessionHydrationSteps(
     runnerId: string, snapshots: SessionSnapshot[], onCampaignCount?: (count: number) => void,
-    reconciliationId = randomUUID(), onProgress?: (event: string) => void,
+    reconciliationId = randomUUID(), onProgress?: (event: string) => void, priorAnswers?: ReadonlySet<string>,
   ): Generator<void, void> {
     const now = Date.now();
     const catchUp = this.backgroundCatchUp(runnerId);
     if (catchUp) {
-      this.backgroundAnswers.rejoin(runnerId, snapshots);
+      this.backgroundAnswers.rejoin(runnerId, snapshots, priorAnswers);
       const rank = (s: SessionSnapshot) => isTerminal(s.status) ? 2 : s.status === "idle" ? 1 : 0;
       snapshots = [...snapshots].sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt);
     }
@@ -26688,7 +26782,8 @@ export class SessionsService {
           } else if (snap.status !== "idle") {
             this.db.clearPolicyResumeStatus(snap.id);
           }
-          const history = this.db.updateSessionFromSnapshot(snap.id, snap, now);
+          const current = catchUp ? this.recoverBackgroundPermissions(existing, snap, now) : snap;
+          const history = this.db.updateSessionFromSnapshot(snap.id, current, now);
           if (history?.reset) {
             const reset = this.db.getSession(snap.id)!;
             this.hub.sessionEventsReset(snap.id, this.db.listEvents(snap.id), reset.eventEpoch ?? 0);
@@ -26866,8 +26961,10 @@ export class SessionsService {
     } else {
       this.db.clearPolicyResumeStatus(snapshot.id);
     }
-    const history = this.db.updateSessionFromSnapshot(snapshot.id, runtimeSnapshot, now);
-    this.finishSessionRuntimeUpdate({ existing, runtimeSnapshot, unacknowledgedRevision, campaignBefore }, history, now, batch);
+    const current = runtimeSnapshot.pendingApproval && this.backgroundCatchUp(runnerId)
+      ? this.recoverBackgroundPermissions(existing, runtimeSnapshot, now) : runtimeSnapshot;
+    const history = this.db.updateSessionFromSnapshot(snapshot.id, current, now);
+    this.finishSessionRuntimeUpdate({ existing, runtimeSnapshot: current, unacknowledgedRevision, campaignBefore }, history, now, batch);
   }
 
   /** Apply consecutive live snapshots from one runner in arrival order (#2601). Each run of up to

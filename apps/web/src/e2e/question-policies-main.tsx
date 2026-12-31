@@ -92,7 +92,8 @@ const hookDecisions = decisionHistory([{
   stage: "resolution", outcome: "allowed", actor: { kind: "human", id: "alice" },
   scope: { organizationId: "org", sessionId: "example", runnerId: "runner" }, timestamp: now - 120_000,
 }, {
-  auditId: "hook-audit", requestId: "policy-hook-transport:1", approvalKind: "policy_hook",
+  auditId: params.has("disconnected") ? "disconnected_" + "a".repeat(64) : "hook-audit",
+  requestId: "policy-hook-transport:1", approvalKind: "policy_hook",
   stage: "policy_decision", outcome: "denied", actor: { kind: "policy", id: "deny-shell" },
   governancePolicyId: "deny-shell",
   scope: { organizationId: "org", sessionId: "example", runnerId: "runner" }, timestamp: now - 60_000,
@@ -111,7 +112,10 @@ const soloViewer = viewerIdentity({
 
 function GovernanceFixture() {
   const [olderLoaded, setOlderLoaded] = useState(false);
-  const visibleDecisions = olderLoaded ? hookDecisions : hookDecisions.slice(1);
+  const visibleDecisions = params.has("stress")
+    ? Array.from({ length: 8 }, (_, i) => ({ ...hookDecisions[1]!, auditId: hookDecisions[1]!.auditId + i,
+      toolName: "Run the Release Verification Suite in the Temporary Workspace " + (i + 1) }))
+    : olderLoaded ? hookDecisions : hookDecisions.slice(1);
   return <>
     <EventTimeline ariaLabel="Native Governance Event" items={[{
       kind: "tool_call", id: 10, toolCallId: "tool-1", title: "Run Shell Command", toolKind: "execute",

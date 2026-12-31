@@ -123,6 +123,7 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
     return "end_turn";
   }
 `).replace('"Done. I wrote MOCK_NOTES.md in the workspace."', '"Done with " + promptText')
+    .replace("if (/approve|permission|deploy/i.test(promptText))", 'if (promptText.startsWith("stop") || /approve|permission|deploy/i.test(promptText))')
     .replace('  plan[2].status = "completed";', `
   fs.appendFileSync("${dir}/finished", promptText + "\\n");
   plan[2].status = "completed";`));
@@ -184,6 +185,11 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   const pid = runner.pid;
   const waiting = await create("ask permission");
   await until("permission", async () => (await api(waiting)).session.status === "input_required");
+  const policy = cp.origin + "/api/governance/policies/offline-test";
+  const headers = { authorization: "Bearer " + owner, "content-type": "application/json" };
+  assert.ok((await fetch(policy, { method: "PUT", headers, body: JSON.stringify({
+    policyId: "offline-test", name: "Offline Test", priority: 1, enabled: true, scope: { agentId: "mock" }, effect: "allow",
+  }) })).ok);
   for (const mode of ["stop", "kill", "tunnel"]) {
     writeFileSync(gate, "");
     await api(session + "/prompt", { text: mode });
@@ -227,6 +233,14 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
       });
       await until("cold turn finished", async () => (await api(cold!)).session.status === "idle");
     }
+    if (mode === "stop") {
+      const removed = await fetch(cp.origin + "/api/governance/policies/offline-test", { method: "DELETE", headers });
+      assert.ok(removed.ok);
+    }
+    await until("one disconnected decision", async () => {
+      const audit = await api(session + "/governance-audit") as unknown as { entries: { auditId: string; outcome: string }[] };
+      return audit.entries.filter(entry => entry.auditId.startsWith("disconnected_") && entry.outcome === "allowed").length === 1;
+    });
     if (mode === "tunnel") await until("offline delivery", () => read(turns).includes("offline-message"));
     await until("idle again", idle);
     assert.equal(runner.pid, pid);

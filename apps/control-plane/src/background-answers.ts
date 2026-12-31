@@ -22,15 +22,15 @@ function subject(request: PendingApproval): string {
 export class BackgroundAnswers {
   constructor(private readonly db: ControlPlaneDb, private readonly hub: Hub) {}
 
-  send(session: SessionView, pending: PendingApproval, answer: Answer): boolean {
+  send(session: SessionView, pending: PendingApproval, answer: Answer, retry = true): boolean {
     const occurrence = pending.occurrenceId;
     if (!occurrence || pending.recoveryReason || !this.hub.isRunnerOnline(session.runnerId)) {
       return this.hub.sendToRunner(session.runnerId, answer);
     }
     const message = { ...answer, occurrenceId: occurrence };
-    // Never persist secret input. A null payload still masks older in-flight snapshots
+    // Never persist secret input or retry a consumed one-shot admission. A null payload still masks older in-flight snapshots
     // until the next connection can establish whether the runner received the answer.
-    const payload = pending.questions?.some(q => q.secret) ? null : JSON.stringify(message);
+    const payload = !retry || pending.questions?.some(q => q.secret) ? null : JSON.stringify(message);
     const inserted = this.db.raw().prepare(
       "INSERT OR IGNORE INTO background_answers(session_id, runner_id, occurrence_id, request_id, subject, payload) VALUES (?,?,?,?,?,?)",
     ).run(session.id, session.runnerId, occurrence, pending.requestId, subject(pending), payload);
@@ -44,9 +44,16 @@ export class BackgroundAnswers {
     this.db.raw().prepare("DELETE FROM background_answers WHERE session_id=? AND occurrence_id=?").run(id, occurrence);
   }
 
-  /** At most once per registration, before an HTTP answer can target this connection.
+  /** An HTTP answer sent during policy replay already targets the new socket. */
+  pending(runnerId: string): ReadonlySet<string> {
+    const rows = this.db.raw().prepare("SELECT session_id, occurrence_id FROM background_answers WHERE runner_id=?")
+      .all(runnerId) as Array<{ session_id: string; occurrence_id: string }>;
+    return new Set(rows.map(row => JSON.stringify([row.session_id, row.occurrence_id])));
+  }
+
+  /** At most once per registration, for answers sent on earlier connections.
    * Never carry an answer across a restart recovery, stop, deletion or ownership change. */
-  rejoin(runnerId: string, snapshots: readonly SessionSnapshot[]): void {
+  rejoin(runnerId: string, snapshots: readonly SessionSnapshot[], priorAnswers?: ReadonlySet<string>): void {
     const due = this.db.raw().prepare(
       "SELECT session_id, request_id, occurrence_id, subject, payload FROM background_answers WHERE runner_id=?",
     ).all(runnerId) as Array<{ session_id: string; request_id: string; occurrence_id: string; subject: string; payload: string | null }>;
@@ -54,6 +61,7 @@ export class BackgroundAnswers {
     const inventory = new Map(snapshots.map(s => [s.id, s]));
     for (const row of due) {
       const id = row.session_id;
+      if (priorAnswers && !priorAnswers.has(JSON.stringify([id, row.occurrence_id]))) continue;
       const current = pendingRequests(inventory.get(id)?.pendingApproval).find(p =>
         p.occurrenceId === row.occurrence_id && p.requestId === row.request_id);
       const session = this.db.getSession(id);
@@ -64,7 +72,15 @@ export class BackgroundAnswers {
         this.clear(id, row.occurrence_id);
         continue;
       }
-      this.hub.sendToRunner(runnerId, JSON.parse(row.payload) as Answer);
+      const answer = JSON.parse(row.payload) as Answer;
+      // An offline hook now owns the turn. Never retry a prior allow through
+      // that barrier. The ordinary recovery path must reject this permission.
+      if (session.pendingApproval?.kind === "policy_hook" && answer.type === "resolve_permission" &&
+          answer.optionId !== null && !current.options.some(o => o.optionId === answer.optionId && o.kind === "reject_once")) {
+        this.clear(id, row.occurrence_id);
+        continue;
+      }
+      this.hub.sendToRunner(runnerId, answer);
     }
   }
 

@@ -1691,6 +1691,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   450,
   // v451 slot
   // v452 slot
+  // 452: Background SSH approval snapshots, disconnected policy decisions and receipts (#5569).
+  452,
   // v453 slot
   // 453: background SSH catch-up from session history and current inventories (#5570).
   453,

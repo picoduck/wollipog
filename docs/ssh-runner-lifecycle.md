@@ -215,8 +215,9 @@ an interrupted turn when the runner returns.
 
 ### Catching up after an outage
 
-With protocol 453 on both sides, a background SSH machine restores current session state and
-then reads missing transcript pages, starting with recent active sessions. Opening a session
+With protocol 453 on both sides, the control plane processes saved policy decisions and
+waiting hooks before restoring pending approvals or retrying answers. It then reads missing
+transcript pages, starting with recent active sessions. Opening a session
 gives its history priority. The runner discards the old connection's message queue once the
 control plane confirms this mode. Earlier control planes and supervised machines keep their
 existing reconnect behavior.

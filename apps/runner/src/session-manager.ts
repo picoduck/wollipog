@@ -1906,6 +1906,7 @@ export interface SessionManagerColdCacheStats {
 }
 
 export class SessionManager {
+  backgroundPolicies?: import("./background-policies.js").BackgroundPolicies;
   /** A reconnect/restart can reconstruct the same queue id and content; tokens from the previous
    * process must still fail closed instead of matching the replacement generation. */
   private readonly queueEditGeneration = randomUUID();
@@ -27376,6 +27377,24 @@ export class SessionManager {
     }
     const managedAttentionResolution = (payload.kind === "permission_resolved" || payload.kind === "question_resolved") &&
       pendingRequests(this.store.readMeta(sessionId)?.pendingApproval).some((request) => request.ownerToolUseId);
+    if (payload.kind === "permission_request" && this.backgroundPolicies?.offline(sessionId)) {
+      try {
+        const result = this.backgroundPolicies.permission(sessionId, payload);
+        if (result) {
+          if (!this.emitEvent(sessionId, { ...payload, disconnectedPolicy: result.settled ? "settled" : "awaiting" })) return;
+          if (result.settled) {
+            // Drivers install their resolver while delivering the request.
+            queueMicrotask(() => {
+              if (this.active.get(sessionId) === entry) this.resolvePermission(sessionId, payload.requestId,
+                result.optionId, undefined, { kind: "policy", policyId: result.policyId });
+            });
+          }
+          return;
+        }
+      } catch (error) {
+        this.log("Waiting for control plane after policy journal failure: " + String(error));
+      }
+    }
     if (!this.emitEvent(sessionId, payload)) return;
     if (payload.kind === "tool_call") {
       entry?.policyHookToolCallIds?.add(payload.toolCallId);

@@ -7,6 +7,7 @@ import type { SessionMeta, SessionStore } from "./session-store.js";
 export const reconnectMessages = {
   // Indexed transcript, durable command receipts, worktree metadata and review readbacks.
   campaign_review_job_update: "saved",
+  disconnected_policy_decision: "saved",
   durable_session_command_update: "saved",
   media_review_dispatch_receipt: "saved",
   media_review_finished: "saved",
@@ -25,6 +26,7 @@ export const reconnectMessages = {
   antigravity_setup_updated: "current",
   assistant_credential: "current",
   governance_tripped: "saved",
+  background_policy_replay_complete: "current",
   heartbeat: "current",
   policy_hook_credential: "current",
   prompt_suggestion_ready: "current",
