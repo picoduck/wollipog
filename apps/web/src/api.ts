@@ -1481,6 +1481,12 @@ export function createApiClient(transport: ApiTransport) {
       { method: "POST" },
     ),
 
+  runSessionNow: (id: string, waitId: string) =>
+    req<{ sessionId: string }>(`/api/sessions/${encodeURIComponent(id)}/run-now`, {
+      method: "POST",
+      body: JSON.stringify({ waitId }),
+    }),
+
   /** Proceed Now (#3752): end the work a worktree or account handoff hold waits on, then run the
    * queued prompts. `holdId` is the hold the person confirmed; the server refuses any other. */
   releaseQueueHold: (id: string, holdId: string) =>

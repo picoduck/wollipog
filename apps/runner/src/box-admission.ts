@@ -68,10 +68,11 @@ export class BoxAdmission {
     return this.limit;
   }
 
-  acquire(request: AdmissionRequest): boolean {
+  acquire(request: AdmissionRequest, { overrideCapacity = false } = {}): boolean {
     if (this.held.has(request.sessionId)) return true;
     this.capacityLockWaiters.delete(request.sessionId);
-    if (!Number.isInteger(request.weight) || request.weight < 1 || request.weight > this.limit) return false;
+    if (!Number.isInteger(request.weight) || request.weight < 1 ||
+        request.weight > (overrideCapacity ? 256 : this.limit)) return false;
 
     const claimed: string[] = [];
     if (request.exclusiveGroup) {
@@ -117,8 +118,11 @@ export class BoxAdmission {
     }
     let global: string[] | null = null;
     try {
-      if (this.usedCapacity() + request.weight <= this.limit) {
-        global = this.claimSlots(this.root, this.limit, request.weight, request);
+      // Run Now still takes real slots, visible to every sibling process. Only the global
+      // ceiling changes for this claim. Provider, target and exclusive leases still apply.
+      const needed = this.usedCapacity() + request.weight;
+      if (overrideCapacity || needed <= this.limit) {
+        global = this.claimSlots(this.root, Math.max(this.limit, needed), request.weight, request);
       }
     } finally {
       this.releaseSlots(mutation);

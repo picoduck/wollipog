@@ -2139,7 +2139,10 @@ export class SessionManager {
   private activeTurnLimit: number;
   private readonly activeTurnLimitConfigured: boolean;
   private readonly idleProcessPolicy: "retain" | "park_when_needed";
-  private readonly activeTurnWaiters = new Map<string, AdmissionRequest>();
+  private readonly activeTurnWaiters = new Map<string, AdmissionRequest & { waitId: string }>();
+  /** Carry a manual admission through the next turn gate only. A stopped launch or a
+   * cancelled turn must never lend its override to another wait. */
+  private readonly runNextTurn = new Set<string>();
   /** The queue hold last published for each session (#1651), kept apart from the active entry so
    * a replacement provider still clears the hold its predecessor reported. */
   private readonly publishedQueueHolds = new Map<string, SessionQueueHoldView>();
@@ -2219,7 +2222,7 @@ export class SessionManager {
   private readonly admitted = new Set<string>();
   private readonly mediaReviewAdmissions = new Map<string,string>();
   private readonly admissionQueue: Array<{
-    request: AdmissionRequest;
+    request: AdmissionRequest & { waitId: string };
     bypasses: number;
     resolve: (admitted: boolean) => void;
   }> = [];
@@ -11050,7 +11053,7 @@ export class SessionManager {
     if (this.isReviewSession(sessionId)) return Promise.resolve(true);
     // A restarted start command supersedes an older not-yet-admitted request for this session.
     this.cancelAdmissionWait(sessionId);
-    const request = this.admissionRequest(sessionId);
+    const request = { ...this.admissionRequest(sessionId), waitId: randomUUID() };
     if (this.admissionQueue.length === 0 && this.boxAdmission.acquire(request)) {
       this.admitted.add(sessionId);
       this.admissionWaitReasons.delete(sessionId);
@@ -11067,8 +11070,12 @@ export class SessionManager {
     return waiting;
   }
 
-  private emitAdmissionWait(request: AdmissionRequest): void {
+  private emitAdmissionWait(request: AdmissionRequest & { waitId: string }): void {
     const blocker = this.capacityBlocker(request);
+    if (runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "sessionCapacityOverride") &&
+        (blocker.kind === "runner_capacity" || blocker.kind === "request_weight" || blocker.kind === "queue_order")) {
+      blocker.waitId = request.waitId;
+    }
     const serialized = JSON.stringify(blocker);
     if (this.admissionWaitReasons.get(request.sessionId) === serialized) return;
     this.admissionWaitReasons.set(request.sessionId, serialized);
@@ -11203,19 +11210,53 @@ export class SessionManager {
     };
   }
 
+  /** Take the selected wait out of order, without relaxing any other session's admission. */
+  runSessionNow(sessionId: string, waitId: string): boolean {
+    const meta = this.store.readMeta(sessionId);
+    if (!waitId || meta?.status !== "queued" || meta.capacityWait?.waitId !== waitId || this.shuttingDown) return false;
+    const turn = this.activeTurnWaiters.get(sessionId);
+    if (turn?.waitId === waitId) {
+      if (!this.active.get(sessionId)?.queue.length || this.runNextTurn.has(sessionId)) return false;
+      this.runNextTurn.add(sessionId);
+      this.scheduleDrain(sessionId);
+      return true;
+    }
+    const index = this.admissionQueue.findIndex(({ request }) =>
+      request.sessionId === sessionId && request.waitId === waitId);
+    if (index < 0) return false;
+    const next = this.admissionQueue[index]!;
+    if (!this.boxAdmission.acquire(next.request, { overrideCapacity: true })) {
+      this.emitAdmissionWait(next.request);
+      return false;
+    }
+    this.admissionQueue.splice(index, 1);
+    this.admissionWaitReasons.delete(sessionId);
+    this.admitted.add(sessionId);
+    this.runNextTurn.add(sessionId);
+    next.resolve(true);
+    this.drainAdmissionQueue();
+    return true;
+  }
+
   private acquireActiveTurn(sessionId: string): boolean {
-    if (this.activeTurnAdmitted.has(sessionId)) return true;
+    if (this.activeTurnAdmitted.has(sessionId)) {
+      this.runNextTurn.delete(sessionId);
+      return true;
+    }
     if (this.isReviewSession(sessionId)) return true;
     const request = this.activeTurnRequest(sessionId);
-    if (this.activeTurnAdmission.acquire(request)) {
+    if (this.activeTurnAdmission.acquire(request, { overrideCapacity: this.runNextTurn.has(sessionId) })) {
+      this.runNextTurn.delete(sessionId);
       this.activeTurnWaiters.delete(sessionId);
       this.activeTurnAdmitted.add(sessionId);
       this.reportCapacity();
       return true;
     }
     if (!this.activeTurnWaiters.has(sessionId)) {
-      this.activeTurnWaiters.set(sessionId, request);
+      const waitId = randomUUID();
+      this.activeTurnWaiters.set(sessionId, { ...request, waitId });
       const blocker = this.activeTurnBlocker(request);
+      if (runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "sessionCapacityOverride")) blocker.waitId = waitId;
       this.emitStatus(sessionId, "queued", blocker.description, undefined, blocker);
       this.reportCapacity();
     }
@@ -11224,6 +11265,7 @@ export class SessionManager {
   }
 
   private cancelActiveTurnWait(sessionId: string): boolean {
+    this.runNextTurn.delete(sessionId);
     if (!this.activeTurnWaiters.delete(sessionId)) return false;
     this.activeTurnAdmission.clearFailure(sessionId);
     if (this.activeTurnWaiters.size === 0 && this.activeTurnRetryTimer) {
@@ -11415,6 +11457,7 @@ export class SessionManager {
   }
 
   private releaseAdmission(sessionId: string): void {
+    this.runNextTurn.delete(sessionId);
     if (!this.admitted.delete(sessionId)) return;
     this.boxAdmission.release(sessionId);
     this.drainAdmissionQueue();
@@ -13018,7 +13061,9 @@ export class SessionManager {
     // Release prompts admitted while the provider was starting. Deferred so the caller first
     // activates the pre-launch FIFO, whose ordinals precede anything admitted during startup.
     setImmediate(() => {
-      if (this.active.get(sessionId) === entry && entry.queue.length) this.scheduleDrain(sessionId);
+      if (this.active.get(sessionId) !== entry) return;
+      if (entry.queue.length) this.scheduleDrain(sessionId);
+      else this.runNextTurn.delete(sessionId);
     });
     return true;
   }
@@ -16738,6 +16783,7 @@ export class SessionManager {
         return;
       }
     }
+    const manualAdmission = this.runNextTurn.has(sessionId);
     if (!this.acquireActiveTurn(sessionId)) return;
     if (!this.store.acquireLock(sessionId, this.lockOwner)) {
       if (this.active.get(sessionId) === entry) this.settleActiveWorkPermit(sessionId, entry);
@@ -16917,7 +16963,8 @@ export class SessionManager {
         if (entry.governanceTripped || this.queueHeld(entry)) break;
         // Keep the legacy eager drain when nobody else needs the active-work permit. Once another
         // session is waiting, release after this turn so a deep local FIFO cannot starve it.
-        if (this.activeTurnWaiters.size > 0) break;
+        // A manual exception covers only the first turn, even with no other waiters.
+        if (manualAdmission || this.activeTurnWaiters.size > 0) break;
       }
     } finally {
       entry.running = false;
@@ -24167,6 +24214,7 @@ export class SessionManager {
     if (this.activeTurnRetryTimer) clearTimeout(this.activeTurnRetryTimer);
     this.activeTurnRetryTimer = null;
     this.activeTurnWaiters.clear();
+    this.runNextTurn.clear();
     this.activeTurnAdmitted.clear();
     this.activeTurnAdmission.releaseAll();
     for (const waiter of this.admissionQueue.splice(0)) {

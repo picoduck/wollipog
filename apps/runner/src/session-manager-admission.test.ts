@@ -746,6 +746,47 @@ test("cancelling an active-turn lock collision clears its retained failed-attemp
   }
 });
 
+test("Run Now dispatches just one prompt from an active-turn wait and preserves the next wait", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-run-turn-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  store.create(meta("waiting"));
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, root, 1);
+  t.after(() => manager.shutdownAll());
+  const sibling = new BoxAdmission(join(root, "active-turns"), 1);
+  assert.ok(sibling.acquire({ sessionId: "busy", agentId: "claude", weight: 1 }));
+  const prompts: string[] = [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const gate = manager as any;
+  const entry = {
+    sessionId: "waiting", repoPath: root, cwd: root, worktree: null, status: "running", running: true, queue: [],
+    client: {
+      prompt: async (text: string) => { prompts.push(text); return "end_turn"; },
+      resolvePermission: () => false, cancel: () => {}, dispose: () => {}, setConfig: () => {}, agentSessionId: () => "provider",
+    },
+  };
+  gate.active.set("waiting", entry);
+  manager.prompt("waiting", "first");
+  manager.prompt("waiting", "second");
+  entry.running = false;
+  await gate.drain("waiting");
+  const waitId = gate.snapshot(store.readMeta("waiting")).capacityWait?.waitId;
+  assert.ok(waitId);
+  assert.equal(manager.runSessionNow("waiting", waitId), true);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const current = store.readMeta("waiting")?.capacityWait?.waitId;
+    if (current && current !== waitId) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(prompts, ["first"]);
+  const next = store.readMeta("waiting")?.capacityWait?.waitId;
+  assert.ok(next && next !== waitId);
+  assert.equal(manager.runSessionNow("waiting", waitId), false);
+  sibling.releaseAll();
+  await gate.drain("waiting");
+  assert.deepEqual(prompts, ["first", "second"]);
+});
+
 test("an active-turn waiter runs before another session drains its deeper local queue", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-active-turn-fairness-"));
   try {
@@ -1825,6 +1866,57 @@ test("parking eligibility is capability-derived and fails closed for provider-ow
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Run Now counts the selected resident and first turn over capacity without admitting other waiters", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-run-now-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  for (const id of ["running", "earlier", "selected"]) store.create(meta(id));
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, root, 1);
+  t.after(() => manager.shutdownAll());
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const gate = manager as any;
+  assert.equal(await gate.acquireAdmission("running"), true);
+  assert.equal(gate.acquireActiveTurn("running"), true);
+  const earlier = gate.acquireAdmission("earlier");
+  const selected = gate.acquireAdmission("selected");
+  const waitId = store.readMeta("selected")?.capacityWait?.waitId;
+  assert.ok(waitId);
+  assert.equal(manager.runSessionNow("earlier", waitId), false);
+  assert.equal(manager.runSessionNow("selected", waitId), true);
+  assert.equal(manager.runSessionNow("selected", waitId), false);
+  assert.equal(await selected, true);
+  assert.equal(gate.acquireActiveTurn("selected"), true);
+  assert.deepEqual(manager.capacityState().dimensions?.activeTurns, { used: 2, limit: 1, available: 0 });
+  assert.equal(manager.capacityState().configuredUnits, 1);
+  assert.equal(new BoxAdmission(root, 1).usedCapacity(), 2);
+  gate.releaseActiveTurn("selected");
+  assert.equal(gate.acquireActiveTurn("selected"), false, "a subsequent turn waits normally");
+  assert.equal(manager.runSessionNow("selected", waitId), false, "old launch cannot admit a later wait");
+  gate.cancelActiveTurnWait("selected");
+  gate.releaseAdmission("selected");
+  assert.equal(manager.capacityState().queuedSessions, 1);
+  gate.releaseActiveTurn("running");
+  gate.releaseAdmission("running");
+  assert.equal(await earlier, true);
+});
+
+test("Run Now respects independent quotas and counts the full weight across processes", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-override-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const first = new BoxAdmission(root, 1);
+  const second = new BoxAdmission(root, 1);
+  const request = { sessionId: "first", agentId: "a", weight: 1, exclusiveGroup: "home", targetId: "cloud", targetLimit: 1 };
+  assert.ok(first.acquire(request));
+  const next = { sessionId: "next", agentId: "a", weight: 2 };
+  for (const constraint of [{ agentLimit: 1 }, { exclusiveGroup: "home" }, { targetId: "cloud", targetLimit: 1 }]) {
+    assert.equal(second.acquire({ ...next, ...constraint }, { overrideCapacity: true }), false);
+  }
+  assert.ok(second.acquire(next, { overrideCapacity: true }));
+  assert.equal(first.usedCapacity(), 3);
+  second.releaseAll();
+  assert.equal(first.usedCapacity(), 1);
 });
 
 test("box admission is FIFO and a queued launch can be cancelled", async () => {

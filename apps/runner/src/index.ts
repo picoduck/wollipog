@@ -3629,6 +3629,17 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       );
       break;
     }
+    case "run_session_now": {
+      const { requestId, sessionId, waitId } = msg;
+      let admitted = false;
+      try {
+        admitted = sessions.runSessionNow(sessionId, waitId);
+      } catch (error) {
+        log(`Running queued session ${sessionId} failed: ${errText(error)}`);
+      }
+      sendUp({ type: "run_session_now_result", requestId, sessionId, waitId, admitted });
+      break;
+    }
     case "release_queue_hold": {
       const { requestId, sessionId, holdId } = msg;
       void sessions.releaseQueueHold(sessionId, holdId, msg.actor).then(

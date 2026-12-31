@@ -30575,6 +30575,26 @@ test("stopBackgroundJob is refused for a runner older than v190 without contacti
   assert.equal(hub.sentOfType("stop_background_job").length, 0);
 });
 
+test("Run Now only dispatches the current capacity wait to a supported runner", async () => {
+  const { db, hub, svc } = makeHarness();
+  const id = seedSession(svc, hub);
+  db.updateSessionStatus(id, "queued", Date.now());
+  assert.ok(db.setSessionCapacityWait(id, {
+    kind: "runner_capacity", description: "Full", usedUnits: 1, limitUnits: 1, requiredUnits: 1, waitId: "current",
+  }));
+  assert.equal((await svc.runSessionNow(id, "old")).status, 409);
+  assert.equal(hub.sentOfType("run_session_now").length, 0);
+  hub.requestHandler = (msg) => {
+    if (msg.type !== "run_session_now") throw new Error("unexpected");
+    return { ...msg, type: "run_session_now_result", admitted: true };
+  };
+  assert.equal((await svc.runSessionNow(id, "current")).status, 200);
+  assert.equal(hub.sentOfType("run_session_now").length, 1);
+  db.registerRunner(runnerMeta(), Date.now(), 456);
+  assert.equal((await svc.runSessionNow(id, "current")).status, 409);
+  assert.equal(hub.sentOfType("run_session_now").length, 1);
+});
+
 test("releaseQueueHold asks the runner to release the hold the requester saw and returns the ended jobs (#3752)", async () => {
   const { hub, svc } = makeHarness();
   const id = seedSession(svc, hub);

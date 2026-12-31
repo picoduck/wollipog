@@ -38702,6 +38702,7 @@ function validRunnerCapacityBlocker(
     Number.isSafeInteger(blocker.usedUnits) && blocker.usedUnits! >= 0 &&
     Number.isSafeInteger(blocker.limitUnits) && blocker.limitUnits! >= 1 &&
     Number.isSafeInteger(blocker.requiredUnits) && blocker.requiredUnits! >= 1 &&
+    (blocker.waitId === undefined || (!aggregate && validIdentity(blocker.waitId) && blocker.waitId.length > 0)) &&
     validIdentity(blocker.agentId) && validIdentity(blocker.targetId) && validWaiting;
 }
 
