@@ -373,7 +373,7 @@ import {
   FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS,
   WorkflowDecisionRevocationRolledBack,
 } from "./db.js";
-import { BackgroundAnswers } from "./background-answers.js";
+import { BackgroundAnswers, historyDismissalSubject, requireHistoryForPermission } from "./background-answers.js";
 import { questionPolicyAnswers } from "./question-policy.js";
 import type { SessionEvent } from "@wollipog/protocol";
 import type { UiEvidenceReviewDelivery, UiEvidenceReviewReceipt } from "@wollipog/protocol";
@@ -25035,6 +25035,11 @@ export class SessionsService {
     return owner ? this.dailyBudgetForOwner(owner.organizationId, owner.userId, owner.isOwner) : null;
   }
 
+  private hasDailyBudget(sessionId: string): boolean {
+    const owner = this.db.sessionPersonalUser(sessionId);
+    return !!owner && (this.db.getUsageDailyBudget(owner.organizationId).perUserUsd ?? 0) > 0;
+  }
+
   /** Admission must recheck other sessions' spend even when this session has been idle. */
   private budgetTurnError(session: SessionView): string | null {
     // A session at rest that a suggested follow-up took past its own budget has no card yet: this turn raises it (#5539).
@@ -25645,7 +25650,17 @@ export class SessionsService {
     }
     if (runnerSeq != null) {
       const cursor = this.db.getHydratedSeq(sessionId);
-      if (runnerSeq <= cursor) return; // already ingested (duplicate live frame / replay)
+      if (runnerSeq <= cursor) {
+        // A forced probe can have committed the event while this frame was
+        // queued. Apply the live request once, without appending it again.
+        if (incomingRequest && disconnected !== "settled" && this.backgroundCatchUp(head.runnerId) &&
+            this.backgroundAnswers.takeProbedRequest(head.runnerId, sessionId, incomingRequest, history?.historyEpoch ?? null, runnerSeq)) {
+          this.deferRequest(session(), incomingRequest, history?.historyEpoch ?? null, runnerSeq, !disconnected);
+          if (history?.complete) this.settleDeferredRequests(sessionId);
+          else void this.hydrateHistory(sessionId);
+        }
+        return;
+      }
       this.db.invalidateCampaignReportsForLiveEvent(sessionId, payload, now);
       if (runnerSeq !== cursor + 1) {
         this.db.observeSessionAttentionEvent(sessionId, payload, now, `runner:${history?.historyEpoch ?? "legacy"}:${runnerSeq}`);
@@ -26518,7 +26533,8 @@ export class SessionsService {
     const deferred = this.deferredRequests.get(sessionId);
     if (!deferred) return;
     const history = this.db.getRunnerHistoryState(sessionId);
-    if (!history?.complete || history.hydratedSeq < deferred.throughSeq) return;
+    if (!history) return;
+    const unavailable = !history.complete || history.hydratedSeq < deferred.throughSeq;
     this.deferredRequests.delete(sessionId);
     const session = this.db.getSession(sessionId);
     const connection = deferred.connection.deref();
@@ -26537,6 +26553,10 @@ export class SessionsService {
             requestId: request.requestId, answers: {}, action: "dismiss" });
           continue;
         }
+      } else if (unavailable && request.kind !== "authentication" && current.pendingApproval?.kind !== "policy_hook") {
+        // The provider is parked. Never infer an allow (even a human one) or
+        // spend a one-shot admission against an unknown count. Dismissal is safe.
+        requireHistoryForPermission(request);
       } else {
         const turn: SessionView = { ...current, status: "running" };
         // Live allows still apply. A later allow must never authorize an
@@ -26556,7 +26576,9 @@ export class SessionsService {
 
   /** Only current, unanswered occurrences can need policy processing. History
    * can contain settled requests with the same provider id and is never actionable. */
-  private recoverBackgroundPermissions(session: SessionView, snapshot: SessionSnapshot, now: number): SessionSnapshot {
+  private recoverBackgroundPermissions(
+    session: SessionView, snapshot: SessionSnapshot, now: number, liveOccurrences?: ReadonlySet<string>,
+  ): SessionSnapshot {
     if (!snapshot.pendingApproval || session.archived || isTerminal(snapshot.status)) return snapshot;
     // Disconnect can leave the cached row stopped or idle. The provider was
     // running when it asked, before its own request parked the turn.
@@ -26569,8 +26591,10 @@ export class SessionsService {
       if (existing) {
         if (existing.governancePolicyId) request.governancePolicyId = existing.governancePolicyId;
         if (existing.humanRequired) request.humanRequired = true;
+        if (historyDismissalSubject(existing)) requireHistoryForPermission(request);
         return true;
       }
+      const live = liveOccurrences?.has(request.occurrenceId);
       if (this.governancePolicies().some(p => p.enabled &&
           (p.conditions?.minToolCalls != null || p.conditions?.maxToolCalls != null))) {
         // Registration's neutral cursor cannot establish a count. The negotiated
@@ -26578,11 +26602,11 @@ export class SessionsService {
         if (snapshot.historyEpoch == null) return false;
         const history = this.db.getRunnerHistoryState(session.id);
         if (history?.historyEpoch !== snapshot.historyEpoch || history.hydratedSeq < snapshot.seq) {
-          this.deferRequest(session, request, snapshot.historyEpoch, snapshot.seq);
+          this.deferRequest(session, request, snapshot.historyEpoch, snapshot.seq, live);
           return false;
         }
       }
-      const decision = this.evaluatePermission(turn, request, "awaiting");
+      const decision = this.evaluatePermission(turn, request, live ? undefined : "awaiting");
       this.resolvePermissionPolicy(turn, request, decision, now);
       return true;
     });
@@ -26721,9 +26745,10 @@ export class SessionsService {
         // A cancelled turn can look idle before its runner-owned limit card
         // arrives. Keep the busy status until the negotiated runtime inventory
         // (ordered after the limit notices) can announce the actual outcome.
+        // A daily allowance also needs the negotiated cursor to book today's usage.
         if (catchUp && snap.status === "idle" && !snap.pendingApproval && snap.historyEpoch == null &&
-            (snap.config?.maxToolCalls || snap.config?.costBudgetUsd) &&
-            (owner.status === "running" || owner.status === "starting" || owner.status === "queued")) {
+            (owner.status === "running" || owner.status === "starting" || owner.status === "queued") &&
+            (snap.config?.maxToolCalls || snap.config?.costBudgetUsd || this.hasDailyBudget(snap.id))) {
           chunk[index] = { ...snap, status: owner.status };
         }
         // A runner too old to prove provider retirement keeps the generation's slot held (#3788).
@@ -26876,6 +26901,7 @@ export class SessionsService {
           } else if (snap.status !== "idle") {
             this.db.clearPolicyResumeStatus(snap.id);
           }
+          if (catchUp) this.backgroundAnswers.forgetProbe(runnerId, snap.id);
           this.deferredRequests.delete(snap.id);
           const current = catchUp ? this.recoverBackgroundPermissions(existing, snap, now) : snap;
           const history = this.db.updateSessionFromSnapshot(snap.id, current, now);
@@ -27060,9 +27086,14 @@ export class SessionsService {
     } else {
       this.db.clearPolicyResumeStatus(snapshot.id);
     }
+    const prior = this.deferredRequests.get(snapshot.id);
+    const connection = prior?.connection.deref();
+    const live = prior && connection && (prior.epoch == null || prior.epoch === runtimeSnapshot.historyEpoch) &&
+      connection === this.hub.runnerConnection(runnerId) ? prior.live : undefined;
+    if (this.backgroundCatchUp(runnerId)) this.backgroundAnswers.forgetProbe(runnerId, snapshot.id, snapshot);
     this.deferredRequests.delete(snapshot.id);
     const current = runtimeSnapshot.pendingApproval && this.backgroundCatchUp(runnerId)
-      ? this.recoverBackgroundPermissions(existing, runtimeSnapshot, now) : runtimeSnapshot;
+      ? this.recoverBackgroundPermissions(existing, runtimeSnapshot, now, live) : runtimeSnapshot;
     const history = this.db.updateSessionFromSnapshot(snapshot.id, current, now);
     this.finishSessionRuntimeUpdate({ existing, runtimeSnapshot: current, unacknowledgedRevision, campaignBefore }, history, now, batch);
   }
@@ -27112,6 +27143,10 @@ export class SessionsService {
   ): (CommittedRuntimeUpdate & { before: () => void }) | null {
     const sessionId = snapshot.id;
     if (this.deferredRequests.has(sessionId) || (snapshot.pendingApproval && this.backgroundCatchUp(runnerId))) return null;
+    // Charging one session can park its siblings. Apply that charge and the
+    // resulting cards before another snapshot captures its notification baseline.
+    if (snapshot.seq > 0 && this.backgroundCatchUp(runnerId) && this.hasDailyBudget(sessionId) &&
+        snapshot.seq > this.db.getHydratedSeq(sessionId)) return null;
     const existing = this.db.getSession(sessionId);
     if (!existing || existing.runnerId !== runnerId || this.db.isTombstoned(sessionId) ||
         this.pendingMediaLifecycle(existing) || this.db.hasSessionStopIntent(sessionId) ||
@@ -27212,6 +27247,7 @@ export class SessionsService {
     // The ledger may price a token residual the runner reported at zero cost (Codex), so the
     // settled session total, not the runner's figure, decides whether a budget gate re-evaluates.
     if (runtimeSnapshot.status === "idle" || runtimeSnapshot.costUsd > existing.costUsd ||
+        (history && history.tailSeq > history.hydratedSeq && this.backgroundCatchUp(existing.runnerId) && this.hasDailyBudget(sessionId)) ||
         this.db.sessionCostUsd(sessionId) > existing.costUsd) {
       this.gateOnPolicy(sessionId, now);
       this.notifyTransition(existing, sessionId);
@@ -27302,6 +27338,7 @@ export class SessionsService {
     force = false,
     priority: "interactive" | "background" = "interactive",
   ): Promise<void> {
+    let retried = false;
     try {
       do {
         this.rehydrate.delete(sessionId);
@@ -27310,6 +27347,13 @@ export class SessionsService {
           await this.scheduleRunnerHistory(runnerId, () => this.fetchIndexedHistoryChain(sessionId, force), priority);
         } else {
           await this.fetchHistoryOnce(sessionId);
+        }
+        // Requeue behind other sessions once on failure. If history is still
+        // unavailable, surface the parked request without granting permission.
+        if (!retried && !this.rehydrate.has(sessionId) && this.deferredRequests.has(sessionId) &&
+            !this.db.getRunnerHistoryState(sessionId)?.complete) {
+          retried = true;
+          this.rehydrate.add(sessionId);
         }
       } while (this.rehydrate.has(sessionId) && this.hub.isRunnerOnline(runnerId));
       this.settleDeferredRequests(sessionId);
@@ -27478,6 +27522,7 @@ export class SessionsService {
     // the runner's own boundary, including a history replacement.
     const boundary = !force && initial.historyEpoch != null && this.backgroundCatchUp(session.runnerId)
       ? { logEpoch: initial.historyEpoch, throughSeq: initial.tailSeq } : undefined;
+    const probe = !boundary && this.backgroundCatchUp(session.runnerId) ? this.hub.runnerConnection(session.runnerId) : undefined;
     let logEpoch: number | undefined;
     let throughSeq: number | undefined;
     let eventEpoch = initial.eventEpoch;
@@ -27610,6 +27655,10 @@ export class SessionsService {
           this.hub.sessionEvent(event, { suppressReminderWake: answered });
           trailingAsk = this.updateTrailingAsk(trailingAsk, applied.events[i]!.payload);
           const payload = applied.events[i]!.payload;
+          if (probe && afterSeq + i + 1 > initial.tailSeq &&
+              afterSeq + i + 1 > (this.deferredRequests.get(sessionId)?.throughSeq ?? 0)) {
+            this.backgroundAnswers.noteProbeEvent(probe, sessionId, payload, activeLogEpoch, afterSeq + i + 1);
+          }
           if (payload.kind === "permission_resolved" || payload.kind === "question_resolved") {
             this.retireDeferredRequest(sessionId, payload, afterSeq + i + 1);
           }

@@ -381,6 +381,8 @@ test("count rules and live requests wait for unread pages without reviving resol
       svc.onSessionEvent(id, resolution, events[id]!.push(resolution), 501, "r");
     }
     if (id === "replaced") svc.applySessionRuntimeUpdate("r", { ...base, id, historyEpoch: 1, seq: tail });
+    if (id === "allowed") svc.applySessionRuntimeUpdate("r", { ...base, id, historyEpoch: 1, seq: tail,
+      status: "input_required", pendingApproval: { ...ask, context: { toolName: "List" } } });
   }
   for (let pass = 0; pass < 2; pass++) {
     await Promise.all(sessions.map(s => svc.hydrateHistory(s.id, { force: true })));
@@ -407,6 +409,81 @@ test("count rules and live requests wait for unread pages without reviving resol
   assert.equal(db.getHydratedSeq("allowed"), events.allowed!.length);
   assert.equal(db.getSession("allowed")?.pendingApproval, null);
   assert.equal(sent.filter(m => m.type === "resolve_permission").length, 2);
+});
+
+test("a failed page retries automatically and a persistently unreadable count cannot allow a permission", async t => {
+  for (const persistent of [false, true]) {
+    const { db, hub, svc, pushes } = fixture();
+    t.after(() => db.close());
+    let attempts = 0;
+    const answers: ControlPlaneToRunner[] = [];
+    hub.attachRunner("r", { send(data: string) {
+      const message = JSON.parse(data) as ControlPlaneToRunner;
+      if (message.type === "resolve_permission") answers.push(message);
+      if (message.type !== "session_history_page") return;
+      const { requestId, sessionId } = message;
+      const failed = ++attempts === 1 || persistent;
+      setImmediate(() => hub.resolveRunnerRequest({ type: "session_history_page_result", requestId, sessionId,
+        ...(failed ? { ok: false, code: "history_corrupt" as const } : { ok: true, events: [
+          { seq: 1, ts: 10, payload: { kind: "tool_call" as const, toolCallId: "one", title: "Read", status: "completed" as const } },
+          { seq: 2, ts: 11, payload: { kind: "permission_request" as const, ...ask } },
+        ], page: { logEpoch: 1, throughSeq: 2, nextAfterSeq: 2, hasMore: false } }) }, "r"));
+    } }, PROTOCOL_VERSION);
+    assert.ok(svc.upsertGovernancePolicy({ policyId: "count", name: "Count", priority: 10, enabled: true,
+      effect: "ask", scope: { toolName: "Read" }, conditions: { minToolCalls: 1, humanRequired: true } }).ok);
+    svc.hydrateRunnerSessions("r", [base]);
+    const waiting = { ...base, historyEpoch: 1, seq: 2, status: "input_required" as const,
+      pendingApproval: { ...ask, context: { toolName: "Read" } } };
+    svc.applySessionRuntimeUpdate("r", waiting);
+    for (let i = 0; i < 30 && !pushes.length; i++) await turn();
+    assert.equal(attempts, 2);
+    const card = db.getSession(base.id)?.pendingApproval;
+    assert.equal(card?.humanRequired, true);
+    assert.equal(card?.occurrenceId, ask.occurrenceId);
+    assert.equal(db.getSession(base.id)?.status, "input_required");
+    assert.equal(pushes.length, 1);
+    if (persistent) {
+      assert.match(card!.title, /history/i);
+      svc.applySessionRuntimeUpdate("r", waiting);
+      assert.equal(svc.approve(base.id, ask.requestId, "allow").ok, false);
+      assert.equal(answers.length, 0);
+      assert.deepEqual(card!.options.map(o => o.name), ["Dismiss"]);
+      assert.equal(svc.approve(base.id, ask.requestId, card!.options[0]!.optionId).ok, true);
+      await svc.hydrateHistory(base.id);
+      assert.equal(answers.length, 1);
+      assert.deepEqual(answers.map(m => m.type === "resolve_permission" && m.optionId), [null]);
+      svc.hydrateRunnerSessions("r", [waiting]);
+      assert.deepEqual(answers.map(m => m.type === "resolve_permission" && m.optionId), [null, null]);
+      assert.equal(db.getSession(base.id)?.pendingApproval, null);
+      assert.equal(pushes.length, 1);
+    } else assert.equal(card?.governancePolicyId, "count");
+  }
+});
+
+test("a forced read ahead of the live frame can neither create nor swallow the request", async t => {
+  const { db, hub, svc, pushes } = fixture();
+  t.after(() => db.close());
+  const payload = { ...ask, kind: "permission_request" as const };
+  hub.attachRunner("r", { send(data: string) {
+    const message = JSON.parse(data) as ControlPlaneToRunner;
+    if (message.type !== "session_history_page") return;
+    const { requestId, sessionId } = message;
+    setImmediate(() => hub.resolveRunnerRequest({ type: "session_history_page_result", requestId, sessionId,
+      ok: true, events: [{ seq: 1, ts: 10, payload }],
+      page: { logEpoch: 1, throughSeq: 1, nextAfterSeq: 1, hasMore: false } }, "r"));
+  } }, PROTOCOL_VERSION);
+  svc.hydrateRunnerSessions("r", [{ ...base, historyEpoch: 1 }]);
+  await svc.hydrateHistory(base.id, { force: true });
+  assert.equal(db.getHydratedSeq(base.id), 1);
+  assert.equal(db.getSession(base.id)?.pendingApproval, null);
+  svc.applySessionRuntimeUpdate("r", { ...base, historyEpoch: 1, seq: 0 });
+  svc.onSessionEvent(base.id, payload, 1, 10, "r");
+  assert.equal(db.getSession(base.id)?.pendingApproval?.occurrenceId, ask.occurrenceId);
+  assert.ok(svc.approve(base.id, ask.requestId, "allow").ok);
+  svc.onSessionEvent(base.id, payload, 1, 10, "r");
+  assert.equal(db.getSession(base.id)?.pendingApproval, null);
+  assert.equal(pushes.length, 1);
+  assert.equal(db.listEvents(base.id).filter(e => e.payload.kind === "permission_request").length, 1);
 });
 
 test("negotiated history resumes after a mid-page disconnect and matches uninterrupted ingestion", async t => {
@@ -507,6 +584,51 @@ test("a budget crossed offline produces one input alert even when registration p
     assert.equal(session.pendingApproval?.runnerGuardrail?.tripId, "cost");
     assert.equal(session.pendingApproval?.requestId, parked?.requestId);
     assert.deepEqual(pushes, ["Offline needs your input"]);
+  }
+});
+
+test("one daily crossing parks both sessions and alerts the spender once, live or recovered", async t => {
+  for (const mode of ["live", "recover", "sibling-first"] as const) {
+    for (const status of ["idle", "running"] as const) {
+      const { db, hub, svc, pushes } = fixture();
+      t.after(() => db.close());
+      const now = Date.now();
+      const usage = { kind: "token_usage", inputTokens: 1, outputTokens: 1, costUsd: 2.5 } as const;
+      const socket = { send(data: string) {
+        const request = JSON.parse(data) as ControlPlaneToRunner;
+        if (request.type !== "session_history_page") return;
+        setImmediate(() => hub.resolveRunnerRequest({ type: "session_history_page_result", requestId: request.requestId,
+          sessionId: request.sessionId, ok: true, events: [{ seq: 1, ts: now, payload: usage }],
+          page: { logEpoch: 1, throughSeq: 1, nextAfterSeq: 1, hasMore: false } }, "r"));
+      } };
+      hub.attachRunner("r", socket, PROTOCOL_VERSION);
+      const spender = { ...base, title: "Spender", config: {}, historyEpoch: 1, createdAt: now, updatedAt: now };
+      const sibling = { ...spender, id: "two", title: "Sibling", status: "idle" as const };
+      svc.hydrateRunnerSessions("r", [spender, sibling]);
+      db.raw().prepare("UPDATE session_ownership SET owner_kind='user', owner_id='usr_local_owner'").run();
+      db.setUsageDailyBudget("org_personal", 2, now);
+      const crossed = { ...spender, costUsd: 2.5, seq: 1, tokensIn: 1, tokensOut: 1, status };
+      const current = mode === "sibling-first" ? [sibling, crossed] : [crossed, sibling];
+      const reconnect = async () => {
+        hub.detachRunner("r", socket);
+        hub.attachRunner("r", socket, PROTOCOL_VERSION);
+        svc.hydrateRunnerSessions("r", current.map(s => ({ ...s, historyEpoch: undefined, seq: 0 })));
+        svc.applySessionRuntimeUpdates("r", current);
+        await svc.hydrateHistory(spender.id);
+      };
+      if (mode === "live") {
+        svc.onSessionEvent(spender.id, usage, 1, now, "r");
+        if (status === "idle") svc.onSessionStatus(spender.id, status);
+      } else await reconnect();
+      const check = () => {
+        assert.deepEqual(pushes, ["Spender needs your input"], mode + " " + status);
+        assert.equal(db.userCostTodayUsd("org_personal", "usr_local_owner", now), 2.5);
+        for (const session of current) assert.equal(db.getSession(session.id)?.pendingApproval?.kind, "daily_budget");
+      };
+      check();
+      await reconnect();
+      check();
+    }
   }
 });
 

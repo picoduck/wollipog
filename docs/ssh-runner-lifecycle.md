@@ -223,7 +223,9 @@ control plane confirms this mode. Earlier control planes and supervised machines
 existing reconnect behavior.
 
 When a policy depends on tool counts, an approval waits for the missing history so the
-control plane can check the full count. Requests that arrive during catch-up appear once
+control plane can check the full count. If a page fails twice, the request explains why
+you can only dismiss it. Retry the action once the history is available.
+Requests that arrive during catch-up appear once
 the control plane catches up, unless they have already been resolved or withdrawn.
 
 An approval can be answered as soon as it appears. The control plane retains an unconfirmed
