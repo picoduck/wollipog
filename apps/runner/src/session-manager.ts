@@ -170,6 +170,8 @@ import { makeDriver, type Driver } from "./drivers/factory.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import type { ClaudeGuardRefreshOutcome as ManagedWorktreeGuardRefreshOutcome } from "./hook-settings.js";
 import { WorktreeGuardInventory, type GuardedSession } from "./worktree-guard-inventory.js";
+import type { AntigravitySuggestions } from "./antigravity-suggestion.js";
+import { conversationMessages, recentConversation } from "./conversation-excerpt.js";
 import {
   managedWorktreeAdminMatches, managedWorktreeGitLayout, managedWorktreeGitWritableRoots, managedWorktreeReadOnlyPaths,
 } from "./managed-worktree-sandbox.js";
@@ -192,6 +194,7 @@ import type {
   DriverOptions,
   DriverSteerResult,
   DriverSubscriptionUsageUpdate,
+  PromptSuggestionSource,
   PromptSuggestionUsage,
   StopReason,
 } from "./drivers/driver.js";
@@ -550,6 +553,8 @@ export interface SessionLaunchPreparation {
   scrubInheritedEnv?: string[];
   /** ACP only: narrow handling this launch's agent needs (see `acp-compatibility.ts`). */
   acpCompatibility?: DriverOptions["acpCompatibility"];
+  /** ACP only: answers suggestion requests from an excerpt of the conversation (#5541). */
+  promptSuggestions?: Pick<AntigravitySuggestions, "available" | "request">;
   /** Runner-provisioned Agent Control server for this Antigravity launch. */
   antigravityMcp?: AcpMcpStdioServer;
   /** The launch must not start a provider (nothing verified to run, #4779). The sentence is the
@@ -1133,6 +1138,12 @@ export function effectiveAcpCompatibility(
     ...(stateReadOnly ? { resumable: false } : {}),
     ...(fullControlChild && compatibility.profile === "antigravity" ? { campaignOperationAttestation: true as const } : {}),
   } };
+}
+
+/** Whether no later turn will carry a suggestion's usage: the session has ended, or it speaks ACP, whose
+ * `usage_update` tells the context's size and cost but never a turn's tokens (#5541). */
+function suggestionUsageGoesAlone(meta: Pick<SessionMeta, "status" | "driver">): boolean {
+  return isTerminal(meta.status) || meta.driver === "acp";
 }
 
 /** Bound on the conversation carried into a fresh Antigravity conversation (`conversationHandoff`):
@@ -8620,8 +8631,6 @@ export class SessionManager {
         this.store.patchMeta(m.sessionId, { status: "input_required" });
       } else if (terminal) {
         if (reconciled.pendingApproval) this.store.patchMeta(m.sessionId, { pendingApproval: null });
-        // The runner stopped between ending this session and reporting its last suggestions (#5539).
-        this.reportSuggestionUsage(m.sessionId);
       } else if (pendingRequests(reconciled.pendingApproval).some((request) => request.ownerToolUseId)) {
         // The parent conversation's resume coordinate cannot resume an exact child callback.
         // Preserve child questions for inspection/dismissal, but never offer parent continuation.
@@ -8700,6 +8709,8 @@ export class SessionManager {
           this.log(`failed worktree recovery reconciliation failed for ${boundedSessionIdForLog(m.sessionId)}: ${errText(error)}`);
         });
       }
+      // The runner stopped between recording a suggestion's usage and reporting it (#5539).
+      if (suggestionUsageGoesAlone(reconciled)) this.reportSuggestionUsage(m.sessionId);
       const finalMeta = this.store.readMetaIfCached?.(m.sessionId) ?? reconciled;
       reconciledSessions.push(finalMeta);
       this.scheduleHistoricalClaudeJobReconciliation(finalMeta, "startup");
@@ -12485,6 +12496,9 @@ export class SessionManager {
               ...(interrupted ? { claudeRepublicationInterrupted: true } : {}) };
           })(),
           acpSessionContext,
+          // A container or cloud target has its own executable and account, and this source asks the host's.
+          ...(launchPreparation?.promptSuggestions && !meta.review && isolation?.backend !== "container" && isolation?.backend !== "cloud"
+            ? { promptSuggestions: this.excerptSuggestions(sessionId, launchPreparation.promptSuggestions) } : {}),
           acpAgentControlServerName,
           ...(canUseWorktreeAuto && meta.agentId === ANTIGRAVITY_AGENT_ID && meta.context.kind === "native" &&
             this.antigravitySkillDigest && this.dataDir ? {
@@ -13127,23 +13141,7 @@ export class SessionManager {
    * newest first kept within a bound: agy has no API to inject history, so this rides once ahead of
    * the next prompt, and tool calls are not replayed (as in Omnigent's Antigravity harness). */
   private conversationHandoff(sessionId: string, fromCwd: string, toCwd: string): string {
-    const turns: Array<{ role: "user" | "assistant"; text: string; open: boolean }> = [];
-    for (const { payload } of this.store.readEvents(sessionId)) {
-      if (payload.kind === "user_message" && payload.text.trim()) {
-        turns.push({ role: "user", text: payload.text.trim(), open: false });
-      } else if (payload.kind === "agent_message" && !payload.parentToolUseId) {
-        const last = turns.at(-1);
-        if (last?.role === "assistant" && last.open) {
-          last.text = payload.final && payload.text.trim() ? payload.text : last.text + payload.text;
-        } else if (payload.text.trim()) {
-          turns.push({ role: "assistant", text: payload.text, open: true });
-        }
-        if (payload.final) turns.at(-1)!.open = false;
-      } else if (payload.kind === "agent_response_completed") {
-        const last = turns.at(-1);
-        if (last) last.open = false;
-      }
-    }
+    const turns = conversationMessages(this.store.readEvents(sessionId));
     const lines: string[] = [];
     let size = 0;
     for (const turn of [...turns].reverse()) {
@@ -15354,9 +15352,17 @@ export class SessionManager {
       });
   }
 
+  private excerptSuggestions(sessionId: string, source: NonNullable<SessionLaunchPreparation["promptSuggestions"]>): PromptSuggestionSource {
+    return {
+      available: () => source.available(),
+      request: async (request) => source.request({ ...request, messages: await recentConversation(this.store, sessionId, request.signal) }),
+    };
+  }
+
   /** Counts a request's usage without letting it stop a session: the control plane re-checks every budget
    * when a turn ends or an idle session reports, so it waits for a turn's own next usage, whose record
-   * carries it (`emitEvent`), or for the session's end. */
+   * carries it (`emitEvent`), or for the session's end. Where neither is to come, it goes by itself now,
+   * in the record that gates nothing. */
   private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage, model?: string | null): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
@@ -15368,7 +15374,7 @@ export class SessionManager {
         ? { uncachedPromptSuggestions: usage.cachedInputTokens ? undefined : { model, count: prior?.model === model ? prior.count + 1 : 1 } } : {}),
     });
     this.store.flush(sessionId);
-    if (isTerminal(meta.status)) this.reportSuggestionUsage(sessionId);
+    if (suggestionUsageGoesAlone(meta)) this.reportSuggestionUsage(sessionId);
   }
 
   private reportSuggestionUsage(sessionId: string): void {

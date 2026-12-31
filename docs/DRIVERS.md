@@ -340,14 +340,18 @@ methods:
   `{text, usage?}`. Return `text: null` for an answer that tried to use a tool. Stop at once when `signal`
   aborts, and never make the next turn wait. Report `usage` even when the answer is not used.
 
+ACP turns never emit `token_usage`, so no turn's record would ever carry a suggestion's usage there. For
+those sessions the runner reports it at once, or at its next start, in a record of its own.
+
 Set `supportsPromptSuggestions` in the installation's capabilities, and add the agent to
 `apps/web/src/prompt-suggestion-agents.ts`. A provider that reports background work some time after a
 turn also implements `providerActivitySettled(signal)`, which answers only once it knows: a check that timed
 out, failed or returned something unexpected is no answer, and until a later one tells, an automatic turn gets
 no suggestion. `signal` aborts when that turn's offer is withdrawn: answer true then and drop the wait.
-A driver whose provider may not cache a repeated conversation also implements `promptSuggestionModel()`.
-After two requests in a row for one model that report no cached input, the session makes no more until that
-model changes, also after a relaunch.
+A driver that sends the whole conversation again, to a provider that may not cache it, also implements
+`promptSuggestionModel()`. After two requests in a row for one model that report no cached input, the session
+makes no more until that model changes, also after a relaunch. Antigravity's requests never read the cache,
+but they send only a short excerpt, so its driver leaves this out.
 
 The request needs protocol 450 on both ends:
 
@@ -369,7 +373,7 @@ by itself, even without a rate. The runner stores it with the session, and the n
 of a turn's own carries it in `promptSuggestions`, beside that turn's figures: each entry has its own `id`,
 the time it was spent (`at`) and its amounts. One event means one price and one budget check for both. If
 that record can't be written, the turn's own figures are written alone and the suggestion's wait. When
-the session ends first, an event without usage of its own carries it (`promptSuggestionUsageOnly`), which
+the session ends first, or its turns report no usage, an event without usage of its own carries it (`promptSuggestionUsageOnly`), which
 gates nothing. What it cost stays out of every later card and stop as well, such as those of a reconnect,
 until the next real usage under that budget, or a message to that session, which meets the whole total. An idle session's totals can
 lag by its last suggestion, and until that is reported no further request is made. The event is the only
@@ -427,6 +431,49 @@ suggestion request is made: Pi compacted the conversation, or image blocking lef
 Pi's package name does not resolve in an `.mjs` extension, so the extension loads Pi's public module from
 beside its executable. Pi as a standalone binary, or started by another program, has none there and gets no
 suggestions. `pnpm probe:pi-assumptions` compares the two requests of a real Pi.
+
+**Google Antigravity** can't answer beside a conversation, and a second session with a copy of one read
+nothing from the prompt cache. So `apps/runner/src/antigravity-suggestion.ts` makes each request in a
+conversation of its own, from agy 1.6.7:
+
+- It launches the executable and credential context a session would, as `agy acp --agent
+  wollipog-suggestion`, in an empty folder under the runner's data directory. A file that changed since its
+  version was checked isn't launched, and the setup checks it again. Sessions on a container or cloud target
+  have another executable and account, so they get no suggestions. The agent's definition in that
+  folder has no tools, no MCP servers and none of agy's default components. agy runs its default agent, with
+  tools, when it doesn't know an agent's name. So any tool call, permission request or other request from
+  agy is refused, cancels the prompt and makes the answer `text: null`.
+- It sends an excerpt (`conversation-excerpt.ts`) with the shared prompt: the person's messages and the
+  agent's own replies, at most 9 messages and 12,000 characters as encoded, marked as untrusted data.
+  The end of the last reply is always in it.
+- It selects `gemini-4-hydrogen-low` and goes on only when agy confirms that model and level. The row
+  advertises `supportsPromptSuggestions` only when the setup's check found the model, and no other model,
+  account or provider is ever used. When agy refuses the model all the same, suggestions stay off until the
+  runner restarts.
+- agy saves a conversation as soon as `session/new` opens it. Its id is written to
+  `antigravity-suggestions/cleanup/<id>` in the data directory before the excerpt is sent. Once the process
+  has ended, `agy conversations clean --yes <id>` deletes that conversation alone. The record goes only when
+  agy says that it deleted one conversation or doesn't know that id. Until then the deletion is repeated
+  after 30 seconds, 5 minutes, 30 minutes and then every hour, also after a runner restart. While 20 wait,
+  no new requests are made. Deleting needs no sign-in, so it also works while the account is signed out.
+  agy can't delete anything under runner-owned bwrap or Seatbelt isolation, where its state is read-only, so
+  there are no suggestions there.
+
+Measured with agy 1.6.7 and a signed-in account on Linux, 2026-12-31, with a harmless conversation: six
+requests took 2.8 to 4.1 seconds from process start to answer, most of it spent opening the conversation.
+A short conversation used 742 input tokens and one with a very long reply 2,052, with 91 to 151 output
+tokens, mostly thinking, and nothing from the cache. agy's default agent used 13,948 input tokens for a
+one-line prompt. A cancel ended a running prompt within 5 ms, with its usage once the model had started.
+That account's saved conversations were read-only in the test, so deleting was checked with real agy in a
+throwaway home with a local stand-in for the model: it took about 0.1 seconds, also worked after a killed
+process, and left the other conversations. Looking up an id among many thousands of saved conversations took
+1.2 to 2.9 seconds.
+
+Known gaps: agy keeps a transcript of the request in `brain/<id>/` in its own state directory (about 16 KB,
+with the excerpt), as it does for every conversation, and `conversations clean` doesn't remove it. A runner
+killed between `session/new` and its answer leaves one empty conversation whose id nobody knows. One that
+is stopped cancels the request and waits up to 3 seconds for its id and usage. Nothing is guessed at or
+deleted by age, size or title.
 
 ## 2. ClaudeCodeDriver — native `claude` (subscription)
 

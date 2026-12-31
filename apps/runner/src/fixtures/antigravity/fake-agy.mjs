@@ -42,6 +42,12 @@ function recordEnvironment(label) {
   })}\n`);
 }
 
+// Suggested follow-ups (#5541) use another agy release's behavior, modeled in its own file.
+if (state && (args[0] === "conversations" || args[0] === "acp" && args[1] === "--agent")) {
+  recordEnvironment(args[0]);
+  await (await import("./fake-agy-suggestion.mjs")).run(state, modes, args);
+}
+
 if (args[0] === "--version") {
   recordEnvironment("version");
   // A one-time stall: the next version check, from any copy, never answers.

@@ -416,6 +416,23 @@ test("New Session gets a row only for a found runtime, and only a ready setup ma
     "bwrap with network keeps sessions available; only resume is withheld");
 });
 
+test("the row offers suggested follow-ups for a tested agy whose account has the model, where agy can delete a conversation (#5541)", () => {
+  const context = antigravityCredentialContext({ HOME: "/home/fixture" });
+  const models = [{ id: "fixture-pro", name: "Fixture Pro" }, { id: "gemini-4-hydrogen", name: "Gemini Hydrogen" }];
+  const executable = { path: "/opt/agy/bin/agy", version: "1.6.7" };
+  const offers = (overrides: Partial<AntigravitySetupView>, isolation: typeof PROVIDER | typeof BWRAP = PROVIDER, launchable = true,
+    efforts?: string[]) => antigravityAgentDefinition(setup({ executable, models, ...overrides }), context, isolation, launchable,
+    efforts && new Map([["gemini-4-hydrogen", efforts]]))!.capabilities?.supportsPromptSuggestions;
+  assert.equal(offers({}), true);
+  assert.equal(offers({}, PROVIDER, true, ["low", "high"]), true);
+  assert.equal(offers({}, PROVIDER, true, ["high"]), undefined, "not at that thinking level");
+  assert.equal(offers({ models: models.slice(0, 1) }), undefined, "the account lacks the model");
+  assert.equal(offers({ executable: { ...executable, version: "1.6.6" } }), undefined, "an untested version");
+  assert.equal(offers({}, BWRAP), undefined, "agy's saved conversations are read-only there");
+  assert.equal(offers({}, PROVIDER, false), undefined, "nothing a launch may run");
+  assert.equal(offers({ status: "sign_in_required" }), undefined);
+});
+
 test("the Antigravity row replaces its previous self, never a configured agent, and keeps another agent's identity", () => {
   const qwen: AgentDefinition = { id: "qwen-code", name: "Qwen Code", command: "qwen", args: ["--acp"], env: {}, source: "registry" };
   const row = antigravityAgentDefinition(setup({}), antigravityCredentialContext({}), PROVIDER)!;

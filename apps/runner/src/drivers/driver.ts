@@ -289,6 +289,9 @@ export interface DriverOptions {
    * transport never treats them as pending again, whatever Claude reports for them afterwards. */
   endedBackgroundTaskIds?: string[];
   acpSessionContext?: AcpSessionContextConfig;
+  /** ACP only: how suggestions are requested for this session, which its own process can't answer (Google
+   * Antigravity, #5541). */
+  promptSuggestions?: PromptSuggestionSource;
   /** Name of the runner's per-launch server, separate from user-supplied ACP context. */
   acpAgentControlServerName?: string;
   antigravitySkills?: { home: string; dataDir: string; digest(name: string): string | undefined };
@@ -335,6 +338,12 @@ export interface PromptSuggestionAnswer {
   text: string | null;
   /** Reported whether or not the answer is used. */
   usage?: PromptSuggestionUsage;
+}
+
+/** Answers a driver's suggestion requests outside its own process. */
+export interface PromptSuggestionSource {
+  available(): boolean;
+  request(request: PromptSuggestionRequest): Promise<PromptSuggestionAnswer>;
 }
 
 export interface Driver {
