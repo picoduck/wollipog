@@ -83,6 +83,7 @@ function fixture(t: TestContext) {
   }
   const scope: Record<string, any> = {
     tunnel: null, // Match runner startup for a connection without private SSH forwarding.
+    backgroundPolicies: undefined,
     ws: null, republishWindow: null, registered: true, controlPlanePeerRefused: false, controlPlaneProtocolVersion: PROTOCOL_VERSION,
     automaticAccountSwitchConfigurationSynchronized: true,
     heartbeatPongObserved: false, missedHeartbeatPongs: 3,
@@ -128,7 +129,7 @@ function fixture(t: TestContext) {
       send: (_socket: unknown, message: RegisteredMessage) => { registeredScope.result = message; },
     };
     const marker = serverSource.indexOf('          type: "registered",');
-    const from = serverSource.lastIndexOf("        send(socket, {", marker);
+    const from = serverSource.lastIndexOf("        const backgroundApprovalSnapshots =", marker);
     const to = serverSource.indexOf("        // Close/forget requests", marker);
     assert.ok(from >= 0 && to > from);
     install(serverSource.slice(from, to), registeredScope);
@@ -297,6 +298,21 @@ test("the register frame's Antigravity setup always has the v403 shape, whatever
   assertLegacy("initial register metadata");
   options!.onUpdate(managed);
   assertLegacy("register metadata after an update");
+});
+
+test("registration replaces SSH policy snapshots and clears them for older control planes", t => {
+  const f = fixture(t);
+  assert.equal(f.initial.response.backgroundApprovalSnapshots, undefined);
+  f.initial.socket.emit("close");
+  f.scope.tunnel = {};
+  f.db.isBackgroundRunner = () => true;
+  const replacements: unknown[] = [];
+  f.scope.backgroundPolicies = { replace: (value: unknown) => replacements.push(value) };
+  const current = f.start();
+  assert.deepEqual(current.response.backgroundApprovalSnapshots, []);
+  assert.deepEqual(replacements, [[]]);
+  f.scope.applyRegistered({ ...current.response, protocolVersion: RUNNER_CAPABILITY_MIN_PROTOCOL.backgroundApprovalPolicies - 1 });
+  assert.deepEqual(replacements, [[], undefined]);
 });
 
 test("only a private SSH peer retains launch permissions across a disconnect and registration retry", t => {
