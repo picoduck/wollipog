@@ -39,6 +39,8 @@ import type { BoxConfig, ControlPlaneDb } from "./db.js";
 import { readCompatibleEnv, type Environment } from "./env-compat.js";
 import type { Hub } from "./hub.js";
 import { localSshSupportsStdinNull, SSH_BASE_OPTS, SSH_TEARDOWN_TIMEOUT_MS, sshLaunchDiagnostic, supervisedSshCommand } from "./ssh-runner-launch.js";
+import { backgroundTunnel, checkServiceSupport, CredentialRejected, serviceState, ServiceUnavailable } from "./background-ssh.js";
+import { privateTunnelFailure } from "./ssh-runner-launch.js";
 import { runnerHarnessReadiness } from "./host-admin-route.js";
 
 /** Home-relative path the runner binary is deployed to on the box (cwd is $HOME over SSH). */
@@ -1071,6 +1073,10 @@ function downloadFollowingRedirects(
 /* ----------------------------- orchestrator ----------------------------- */
 
 interface BoxRuntime {
+  privateTunnel?: boolean;
+  installingService?: boolean;
+  serviceOperation?: boolean;
+  fallback?: string;
   child: ChildProcess | null;
   remotePort: number;
   reconnectTimer: ReturnType<typeof setTimeout> | null;
@@ -1105,6 +1111,7 @@ interface BinaryReadiness {
 }
 
 export interface OrchestratorDeps {
+  backgroundSsh?: boolean;
   db: ControlPlaneDb;
   hub: Hub;
   cpPort: number;
@@ -1150,7 +1157,7 @@ export function legacySshAccountBoxes(
   return configs.filter((cfg) => cfg.runnerDataDir === null && managedBoxSshAccountKey(cfg) === key);
 }
 
-export function stopAndWaitForManagedChild(child: ChildProcess, timeoutMs = 35_000): Promise<void> {
+export function stopAndWaitForManagedChild(child: ChildProcess, timeoutMs = 35_000, tunnelOnly = false): Promise<void> {
   if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1164,7 +1171,7 @@ export function stopAndWaitForManagedChild(child: ChildProcess, timeoutMs = 35_0
       error ? reject(error) : resolve();
     };
     const onExit = (code: number | null) => finish(
-      child.stdin && code !== 0 ? new Error("SSH runner shutdown was not acknowledged; inspect remote cleanup before reconnecting") : undefined,
+      !tunnelOnly && child.stdin && code !== 0 ? new Error("SSH runner shutdown was not acknowledged; inspect remote cleanup before reconnecting") : undefined,
     );
     const onError = (error: Error) => finish(error);
     child.once("exit", onExit);
@@ -1176,7 +1183,10 @@ export function stopAndWaitForManagedChild(child: ChildProcess, timeoutMs = 35_0
       finish(new Error("managed runner did not acknowledge shutdown before the timeout; the local SSH transport was terminated"));
     }, timeoutMs);
     try {
-      if (child.stdin && !child.stdin.destroyed) child.stdin.end();
+      // OpenSSH keeps forwarding existing channels after its remote reader exits. Only
+      // connection-tied runners need EOF acknowledgement before a replacement launch.
+      if (tunnelOnly) child.kill("SIGKILL");
+      else if (child.stdin && !child.stdin.destroyed) child.stdin.end();
       else if (!child.killed && !child.kill()) finish(new Error("managed runner refused the stop signal"));
     } catch (error) {
       finish(error as Error);
@@ -1293,12 +1303,20 @@ export class BoxOrchestrator {
   /** Begin bootstrapping an already-persisted box (called by POST /api/boxes). */
   add(boxId: string): void {
     const cfg = this.deps.db.getBoxConfig(boxId);
-    if (cfg) this.start(cfg);
+    if (!cfg) return;
+    if (this.deps.backgroundSsh && !cfg.service && cfg.runnerDataDir && !cfg.deployedVersion) {
+      const rt = this.runtimeFor(boxId);
+      if (cfg.workspaces.length === 1 && cfg.workspaces[0]?.id === "home" && cfg.workspaces[0].path === ".") {
+        rt.installingService = true;
+      } else rt.fallback = "Custom SSH workspaces require a connection-tied runner.";
+    }
+    this.start(cfg);
   }
 
   reconnect(boxId: string, reviewed?: PreparedRunnerUpdate): Promise<ManagedBoxReconnectResult> {
     const cfg = this.deps.db.getBoxConfig(boxId);
     if (!cfg) return Promise.resolve("not_found");
+    if (this.runtimes.get(boxId)?.serviceOperation || (reviewed && cfg.service)) return Promise.resolve("in_progress");
     const accountKey = managedBoxSshAccountKey(cfg);
     const pendingAdoption = this.pendingLegacyAccountAdoption(cfg);
     if (this.legacyAccountOperations.has(accountKey) || (pendingAdoption && pendingAdoption.boxId !== boxId)) {
@@ -1327,7 +1345,7 @@ export class BoxOrchestrator {
       rt.activeBinaryVerified = false;
       rt.activeBinarySha256 = null;
       const child = rt.child;
-      const stop = this.stopManagedChild(child);
+      const stop = rt.privateTunnel ? stopAndWaitForManagedChild(child, SSH_TEARDOWN_TIMEOUT_MS, true) : this.stopManagedChild(child);
       this.pendingStops.set(boxId, stop);
       try {
         await stop;
@@ -1526,7 +1544,14 @@ export class BoxOrchestrator {
   onRunnerDisconnected(runnerId: string): void {
     const boxId = this.deps.db.boxIdForRunner(runnerId);
     if (!boxId) return;
-    const pending = this.runtimes.get(boxId)?.readiness;
+    const rt = this.runtimes.get(boxId);
+    if (rt?.privateTunnel && rt.activeCredentialId &&
+        !this.deps.db.serviceCredentialAccepted(runnerId, rt.activeCredentialId)) {
+      void this.stopRuntime(boxId);
+      this.setStatus(boxId, "failed", "Runner credential rejected. Restart the service with a new credential.");
+      return;
+    }
+    const pending = rt?.readiness;
     if (pending) { pending.registered = false; clearTimeout(pending.timer); }
     // Only downgrade from online; a bootstrapping/deploying/failed status is already accurate.
     if (this.deps.db.getBox(boxId)?.status === "online") this.setStatus(boxId, "offline");
@@ -1651,6 +1676,42 @@ export class BoxOrchestrator {
     return deploymentAttemptIsCurrent(rt.epoch, epoch, rt.removed, this.stopping);
   }
 
+  private async joinService(cfg: BoxConfig, rt: BoxRuntime, epoch: number): Promise<void> {
+    const binding = cfg.service!;
+    const path = contentAddressedRunnerPath(binding.sha256);
+    if (!await this.remoteRunnerMatches(cfg, binding.sha256)) throw new Error("Unable to verify the installed SSH service binary.");
+    let state = await serviceState(cfg, path, "status");
+    if (!this.live(rt, epoch)) return;
+    if (!this.deps.db.serviceCredentialAccepted(cfg.runnerId, binding.credentialId)) {
+      throw new CredentialRejected("Runner credential rejected. Restart the service with a new credential.");
+    }
+    if (!state.installed) {
+      try {
+        state = await serviceState(cfg, path, "install");
+      } catch (error) {
+        if (!(error instanceof ServiceUnavailable) || !rt.installingService || !this.live(rt, epoch)) throw error;
+        // Only a definite refusal before unit creation can go back to the supervised path.
+        this.deps.db.clearBackgroundService(cfg.boxId, cfg.sshPort);
+        rt.installingService = false;
+        rt.fallback = error.message;
+        const tied = this.deps.db.getBoxConfig(cfg.boxId);
+        if (tied) await this.bootstrap(tied, rt, epoch, null);
+        return;
+      }
+    }
+    rt.installingService = false;
+    if (!this.live(rt, epoch)) return;
+    if (!state.running) state = await serviceState(cfg, path, "start");
+    if (!state.running) throw new Error("SSH service did not start.");
+    if (!this.live(rt, epoch)) return;
+    const args = await backgroundTunnel(cfg, this.deps.cpPort, await localSshSupportsStdinNull());
+    if (!this.live(rt, epoch)) return;
+    rt.activeBinaryVerified = true;
+    rt.activeBinarySha256 = binding.sha256;
+    rt.activeCredentialId = binding.credentialId;
+    this.launch(cfg, rt, epoch, "", null, path, false, args);
+  }
+
   private async bootstrap(
     cfg: BoxConfig,
     rt: BoxRuntime,
@@ -1662,7 +1723,12 @@ export class BoxOrchestrator {
     let stage: "connect" | "install" | "credential" = "connect";
     try {
       if (!this.live(rt, epoch)) return;
+      rt.serviceOperation = !!(cfg.service || rt.installingService);
       this.setStatus(cfg.boxId, "bootstrapping");
+      if (cfg.service) {
+        await this.joinService(cfg, rt, epoch);
+        return;
+      }
       const triple = await this.detectTriple(cfg);
       stage = "install";
       // Persist the detected platform: the Runners view shows it, and "Update runner" needs it
@@ -1683,6 +1749,17 @@ export class BoxOrchestrator {
       }
       rt.activeBinaryVerified = binaryReadiness.kind === "verified";
       rt.activeBinarySha256 = binaryReadiness.sha256;
+      if (rt.installingService) {
+        try {
+          if (!triple.includes("-linux-") || !binaryReadiness.sha256) throw new ServiceUnavailable("A verified Linux runner is required.");
+          await checkServiceSupport(cfg, binaryReadiness.runnerPath, this.deps.cpPort);
+        } catch (error) {
+          if (!(error instanceof ServiceUnavailable)) throw error;
+          rt.fallback = error.message;
+          rt.installingService = false;
+        }
+        if (!this.live(rt, epoch)) return;
+      }
       stage = "credential";
       const secret = this.deps.issueCredential(cfg.runnerId);
       rt.activeCredentialId = secret.credential.credentialId;
@@ -1691,6 +1768,13 @@ export class BoxOrchestrator {
       if (!this.live(rt, epoch)) return;
       const fresh = this.deps.db.getBoxConfig(cfg.boxId);
       if (!fresh) return;
+      if (rt.installingService && binaryReadiness.sha256) {
+        stage = "install";
+        const service = { sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
+        this.deps.db.bindBackgroundService(cfg.boxId, service);
+        await this.joinService({ ...fresh, service }, rt, epoch);
+        return;
+      }
       if (adoptionEpoch && !managedAdoptionEpochIsCurrent(
         rt.epoch,
         epoch,
@@ -1705,7 +1789,9 @@ export class BoxOrchestrator {
       const msg = bootstrapFailureMessage(stage, (err as Error).message);
       this.log(`${cfg.boxId} bootstrap failed: ${msg}`);
       this.setStatus(cfg.boxId, "failed", msg);
-      this.scheduleReconnect(cfg, rt, epoch);
+      if (!(err instanceof CredentialRejected)) this.scheduleReconnect(cfg, rt, epoch);
+    } finally {
+      if (this.live(rt, epoch)) rt.serviceOperation = false;
     }
   }
 
@@ -1717,6 +1803,7 @@ export class BoxOrchestrator {
     adoptionEpoch: string | null,
     runnerPath: string,
     stdinNullSupported = false,
+    privateArgs?: string[],
   ): void {
     const controlPlaneUrl = `ws://127.0.0.1:${rt.remotePort}/runner`;
     const baseline = rt.readiness?.baseline;
@@ -1735,27 +1822,25 @@ export class BoxOrchestrator {
       }, 90_000),
     };
     rt.readiness.timer.unref();
-    const remoteCommand = buildRemoteCommand({
-      runnerPath,
-      runnerId: cfg.runnerId,
-      controlPlaneUrl,
-      tokenFile,
-      dataDir: cfg.runnerDataDir,
-      adoptLegacyDataDir: adoptionEpoch !== null,
-      workspaces: cfg.workspaces,
-    });
-    const args = buildSshArgs({
-      sshTarget: cfg.sshTarget,
-      sshPort: cfg.sshPort,
-      remotePort: rt.remotePort,
-      cpPort: this.deps.cpPort,
-      remoteCommand: supervisedSshCommand(remoteCommand, `wollipog-ssh-${randomUUID()}.scope`),
+    const args = privateArgs ?? buildSshArgs({
+      sshTarget: cfg.sshTarget, sshPort: cfg.sshPort, remotePort: rt.remotePort, cpPort: this.deps.cpPort,
+      remoteCommand: supervisedSshCommand(buildRemoteCommand({
+        runnerPath,
+        runnerId: cfg.runnerId,
+        controlPlaneUrl,
+        tokenFile,
+        dataDir: cfg.runnerDataDir,
+        adoptLegacyDataDir: adoptionEpoch !== null,
+        workspaces: cfg.workspaces,
+      }), `wollipog-ssh-${randomUUID()}.scope`),
       stdinNullSupported,
     });
-    this.log(`${cfg.boxId} launching ssh ${cfg.sshTarget} (tunnel :${rt.remotePort} → CP :${this.deps.cpPort})`);
+    if (privateArgs) this.log(`${cfg.boxId} opening private SSH tunnel`);
+    else this.log(`${cfg.boxId} launching ssh ${cfg.sshTarget} (tunnel :${rt.remotePort} → CP :${this.deps.cpPort})`);
     const child = this.spawnTunnel(args);
     // EPIPE is expected if the remote launch fails before accepting stdin.
     child.stdin?.on("error", () => {});
+    rt.privateTunnel = !!privateArgs;
     rt.child = child;
     let stderrTail = "";
     let diagnosticLine = "";
@@ -1791,6 +1876,11 @@ export class BoxOrchestrator {
         if (!this.live(rt, epoch)) return;
         // ExitOnForwardFailure makes ssh exit before the remote command runs, so this runner never
         // dialed the other listener and the tunnel that holds the port is untouched.
+        if (privateArgs) {
+          this.setStatus(cfg.boxId, "offline", privateTunnelFailure(stderrTail) ?? "The private SSH tunnel closed.");
+          this.scheduleReconnect(cfg, rt, epoch);
+          return;
+        }
         if (remoteForwardFailurePort(stderrTail) === rt.remotePort) {
           this.recoverOccupiedTunnelPort(cfg, rt, epoch);
           return;
@@ -1846,7 +1936,8 @@ export class BoxOrchestrator {
   }
 
   private setStatus(boxId: string, status: BoxStatus, error: string | null = null): void {
-    this.deps.db.setBoxStatus(boxId, status, Date.now(), error);
+    const fallback = this.runtimes.get(boxId)?.fallback;
+    this.deps.db.setBoxStatus(boxId, status, Date.now(), error ?? (fallback ? fallback + " Using a connection-tied runner." : null));
     this.deps.hub.boxChanged(boxId);
   }
 
@@ -1869,7 +1960,7 @@ export class BoxOrchestrator {
       try {
         if (rt.child.stdin) {
           // Keep the child and drain timer owned even when Remove drops its Machine runtime.
-          stopped = stopAndWaitForManagedChild(rt.child, SSH_TEARDOWN_TIMEOUT_MS).catch(() => {
+          stopped = stopAndWaitForManagedChild(rt.child, SSH_TEARDOWN_TIMEOUT_MS, rt.privateTunnel).catch(() => {
             this.log(JSON.stringify({ event: "ssh_runner_stop", boxId, outcome: "unacknowledged" }));
           });
         } else rt.child.kill();

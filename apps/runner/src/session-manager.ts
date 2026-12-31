@@ -8409,7 +8409,7 @@ export class SessionManager {
 
   /** On startup, no previous provider is attached to this manager. Demote sessions left mid-flight
    * and explicitly surface native Orchestrators whose loaded runtime bindings need replacement. */
-  reconcileStore(): void {
+  reconcileStore(backgroundSsh = false): void {
     void this.worktreePool.reconcileOrphans();
     const pendingWorktreeCleanup = this.cleanupJournal.list();
     const currentCheckpointOwnershipKeys = new Set<string>();
@@ -8674,6 +8674,9 @@ export class SessionManager {
           reconciled.status === "queued" || reconciled.status === "input_required") {
         // The process that owned any other pending approval is gone — clear the stale card too.
         this.store.patchMeta(m.sessionId, { status: "idle", pendingApproval: null });
+        if (backgroundSsh && (reconciled.status === "running" || reconciled.status === "input_required")) {
+          this.emitEvent(m.sessionId, { kind: "turn_interrupted" });
+        }
       }
       // Native providers can outlive their runner. Their loaded guard and credential bindings
       // cannot be adopted by this process. Preserve one owner action instead of advertising a
@@ -11314,11 +11317,16 @@ export class SessionManager {
       !this.deleting.has(sessionId);
   }
 
-  private parkOneIdleProvider(): boolean {
+  /** Same retirement and resume fences as capacity parking, independent of host capacity. */
+  parkDisconnectedProviders(): void {
+    while (this.parkOneIdleProvider(true)) { /* each success removes one eligible entry */ }
+  }
+
+  private parkOneIdleProvider(disconnected = false): boolean {
     const parkingAttemptPending = [...this.parkingSessions].some((sessionId) =>
       this.closing.get(sessionId)?.unconfirmed !== true);
-    if (this.idleProcessPolicy !== "park_when_needed" || parkingAttemptPending ||
-        !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "runnerCapacityDimensions")) return false;
+    if (!disconnected && (this.idleProcessPolicy !== "park_when_needed" || parkingAttemptPending ||
+        !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "runnerCapacityDimensions"))) return false;
     const candidate = [...this.active.entries()]
       .filter(([sessionId, entry]) => this.idleProviderCanPark(sessionId, entry))
       .sort(([left], [right]) =>

@@ -414,7 +414,7 @@ function detectOs(): OS {
 // positional (the script path under tsx/node), so slice(1) is correct for both.
 const parsed = parseArgs(process.argv.slice(1));
 if (parsed.showVersion) {
-  console.log(VERSION);
+  console.log(process.argv[2] === "--version" && process.argv[3] === "--background-ssh" ? "ssh-tunnel-v1" : VERSION);
   process.exit(0);
 }
 
@@ -1060,6 +1060,7 @@ function sameAcpCapabilities(
 let ws: WebSocket | null = null;
 let controlPlanePeerRefused = false;
 let registered = false;
+let parkDisconnected: ReturnType<typeof setInterval> | undefined;
 let controlPlaneProtocolVersion: number | null = null;
 let republishWindow: ProcessingWindow | null = null;
 let policyHookRegistrationGeneration = 0;
@@ -1545,7 +1546,9 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
     const { prepared: providerRelay, protocolVersion: launchProtocolVersion } = additiveOrchestrator
       ? await prepareOnRegisteredConnection({
           ...registrationTiming(),
-          registeredConnection: () => (registered && ws?.readyState === WebSocket.OPEN ? ws : null),
+          // A background service retains its single attested peer while its tunnel is down.
+          registeredConnection: (): object | null => registered && ws?.readyState === WebSocket.OPEN
+            ? ws : controlPlaneProtocolVersion != null ? tunnel : null,
           protocolVersion: () => controlPlaneProtocolVersion,
           prepare: () => providerAgentControlRelay(meta),
           onWaiting: () => sessions.noticeSessionLaunch(meta.sessionId, LAUNCH_REGISTRATION_WAIT_NOTICE),
@@ -1918,7 +1921,7 @@ sessions.setManagedWorktreeGuardRefresh((meta, protections) => {
   }
   return outcome;
 });
-sessions.reconcileStore(); // demote stale sessions and replay cleanup only after shell retirement is wired
+sessions.reconcileStore(!!tunnel); // demote stale sessions and replay cleanup only after shell retirement is wired
 
 // Buffer outbound events while the control-plane socket is down or mid-reconnect so a terminal
 // status or permission request produced during a blip is not lost. The buffering/coalescing/overflow
@@ -2959,6 +2962,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }
       backoff = INITIAL_BACKOFF_MS;
       registered = true;
+      clearInterval(parkDisconnected);
+      parkDisconnected = undefined;
       controlPlaneProtocolVersion = msg.protocolVersion ?? null;
       // Before anything that can throw (session recovery writes metadata): a setup that changed
       // after the register frame was built must still reach this control plane.
@@ -5155,7 +5160,7 @@ function connect(): void {
   republishWindow = null;
   registered = false;
   controlPlanePeerRefused = false;
-  controlPlaneProtocolVersion = null;
+  if (!tunnel) controlPlaneProtocolVersion = null;
   automaticAccountSwitchConfigurationSynchronized = false;
   sessions.setAutomaticAccountSwitchAuthorityReady(false);
   chunkedSkillsSync.reset();
@@ -5219,7 +5224,14 @@ function connect(): void {
     registered = false;
     forgetAgentControlRegistrationAnswers();
     for (const finish of registeredLocationSwitchLookups.values()) finish(undefined);
-    controlPlaneProtocolVersion = null;
+    // Retain the attested peer's protocol for already admitted launches during an outage.
+    if (!tunnel) controlPlaneProtocolVersion = null;
+    else if (!parkDisconnected) {
+      parkDisconnected = setInterval(() => {
+        if (!registered) sessions.parkDisconnectedProviders();
+      }, 30_000);
+      parkDisconnected.unref();
+    }
     automaticAccountSwitchConfigurationSynchronized = false;
     sessions.setAutomaticAccountSwitchAuthorityReady(false);
     // Shell processes are runner-owned, not transport-owned. Their bounded snapshots reconcile

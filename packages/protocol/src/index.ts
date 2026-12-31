@@ -4017,6 +4017,7 @@ export type BoxStatus = "bootstrapping" | "deploying" | "online" | "offline" | "
  * tunnel) it appears in the runner list under `runnerId`, so the UI correlates the two by id.
  */
 export interface BoxView {
+  background?: boolean;
   boxId: string;
   /** User-owned Machine name shared with the correlated runner. */
   displayName?: string;

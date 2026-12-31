@@ -7181,7 +7181,9 @@ export class SessionsService {
     // session is parked with the card rather than silently refused.
     const turnError = this.budgetTurnError(session);
     if (turnError) return fail(turnError, 409);
-    if (!pausedCampaign && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
+    const backgroundPrompt = !delivery && this.db.isBackgroundRunner?.(session.runnerId) &&
+      runnerSupportsProtocol(this.db.getRunner(session.runnerId)?.protocolVersion, "durablePromptQueueIdentity");
+    if (!pausedCampaign && !backgroundPrompt && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     const admissionQueuedPrompt = !delivery &&
       (session.status === "queued" || session.status === "starting");
     if (admissionQueuedPrompt) {
@@ -7388,7 +7390,7 @@ export class SessionsService {
     // provider may need to relaunch, and verification can then prove that the prompt was not sent.
     // Persisting before that attempt retains attachments/workspace references and gives recovery
     // a stable idempotency identity instead of relying on a browser-local draft.
-    const durablePrompt = (pausedCampaign && !delivery) || admissionQueuedPrompt || (retainAcrossWorktreeRecovery && !delivery &&
+    const durablePrompt = backgroundPrompt || (pausedCampaign && !delivery) || admissionQueuedPrompt || (retainAcrossWorktreeRecovery && !delivery &&
       session.status === "idle" &&
       session.worktreePath != null &&
       runnerSupportsProtocol(
@@ -7409,7 +7411,7 @@ export class SessionsService {
     // A prompt admitted behind authoritative input is runner-queued work, not a new turn. Keep the
     // input card intact; the runner advances status only after the input resolves and this dequeues.
     // Otherwise preserve runner-authoritative admission state while its provider slot is queued.
-    if (!pausedCampaign && !pendingInputBarrier && (!durablePrompt || (session.status !== "queued" && session.status !== "starting"))) {
+    if ((!backgroundPrompt || this.hub.isRunnerOnline(session.runnerId)) && !pausedCampaign && !pendingInputBarrier && (!durablePrompt || (session.status !== "queued" && session.status !== "starting"))) {
       // The socket send below can still reject synchronously. Defer campaign-attestation
       // invalidation until its success boundary so an undelivered prompt is a true no-op.
       // A caller that knows the provider is idle and follows the durable receipts admits the

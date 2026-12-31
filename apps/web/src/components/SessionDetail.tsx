@@ -4087,12 +4087,14 @@ function SessionDetailLoaded({
     : privacy.hide && isPersonalIdentifier(label) ? "the selected account" : label;
   // Why the composer cannot send a new message now (#2154). Edit & Resend states the same reason.
   // An archived session is also stopped; its notice is in the slot, so the slot's order decides.
+  const offlineQueue = !runnerOnline && box?.background &&
+    runnerSupportsProtocol(runner?.protocolVersion, "durablePromptQueueIdentity");
   const promptUnavailableReason = composerUnavailableReason({
     refusal: promptRefusal,
     archivedReason: archivedAssistantThread ? "This thread is archived and read-only."
       : archivedOrder ? sessionNoticeReason : undefined,
     status: session.status,
-    runnerOnline,
+    runnerOnline: runnerOnline || !!offlineQueue,
     machineName: runnerDisp.name,
     noticeReason: sessionNoticeReason,
     policyPaused,
@@ -4100,7 +4102,9 @@ function SessionDetailLoaded({
   });
   const canPrompt = promptUnavailableReason === null;
   const composerAgent = composerAgentName(session.driver, session.agentName, session.agentId);
-  const composerPlaceholder = composerPlaceholderText({
+  const composerPlaceholder = canPrompt && offlineQueue
+    ? "Disconnected. Messages will queue until the machine reconnects."
+    : composerPlaceholderText({
     unavailableReason: promptUnavailableReason,
     agent: composerAgent,
     narrow: isMobile,
@@ -6699,7 +6703,7 @@ function SessionDetailLoaded({
   }, [session.id, announcedSuggestion?.id]);
   // The phone capsule's preview (#2154): the draft's first line to edit, or who a new message goes
   // to. A composer that cannot send says why instead.
-  const composerIdlePlaceholder = canPrompt ? `Message ${composerAgent}` : composerPlaceholder;
+  const composerIdlePlaceholder = canPrompt && offlineQueue ? "Queue Message" : canPrompt ? `Message ${composerAgent}` : composerPlaceholder;
   // R focuses the composer from the reader; the idle, unfocused composer says so (#2166).
   const composerReplyKeycap = sessionReadingKeys && canPrompt && activePane === "reader" && !composerHasText &&
     !composerIdleCollapsed && !composerAnswerActive;

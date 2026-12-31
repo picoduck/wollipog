@@ -11,12 +11,13 @@ const marker = "# Wollipog SSH service ";
 const fail = (reason: string) => ({ ok: false as const, reason });
 class UnsafePath extends Error {}
 
-function render(host: ServiceHost, shell: string, box: string, dir: string, port: string) {
+function render(host: ServiceHost, shell: string, box: string, dir: string, port: string, credential: string) {
   // Read startup files at each boot. Quote separately for the login shell and systemd.
   const words = [
     "/usr/bin/env", "-u", "WOLLIPOG_SSH_SUPERVISED", "-u", "BASH_ENV",
     "WOLLIPOG_SSH_REQUIRE_CGROUP=1", host.execPath, "--runner-id", box,
-    "--control-plane-url", `ws://127.0.0.1:${port}/runner`, "--token-file", join(dir, "token"),
+    ...(port === "ssh-tunnel" ? ["--workspace", "home:" + host.home] : []),
+    "--control-plane-url", port === "ssh-tunnel" ? port : `ws://127.0.0.1:${port}/runner`, "--token-file", join(dir, "token"),
     "--data-dir", join(host.home, ".agent-manager/runner-data", box),
   ];
   // sshd starts a non-login Bash that reads .bashrc. Source it at the top level
@@ -27,6 +28,7 @@ function render(host: ServiceHost, shell: string, box: string, dir: string, port
   const digest = basename(dirname(host.execPath));
   return [
     marker + box, `# Build ${VERSION} ${/^[a-f0-9]{64}$/u.test(digest) ? digest : "-"}`,
+    ...(port === "ssh-tunnel" ? ["# Credential " + credential] : []),
     "[Unit]", "Description=Wollipog SSH Runner " + box,
     "StartLimitIntervalSec=300", "StartLimitBurst=5",
     "[Service]", "Type=exec", "Delegate=yes", "OOMPolicy=continue",
@@ -79,10 +81,12 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
     const state = parseSystemctlShow(unit, reply.stdout);
     if (state.loadState !== "loaded") throw new Error("unit unavailable");
     const build = /^# Build ([\w.+-]+) ([a-f0-9]{64}|-)$/mu.exec(host.readFile(file));
+    const credentialId = /^# Credential (rcred_[a-f0-9]{32})$/mu.exec(host.readFile(file))?.[1];
     const result = /^Result=(.+)$/mu.exec(reply.stdout)?.[1];
     const reason = result && result !== "success" ? result : host.exists(last) ? host.readFile(last).trim() : "";
     return {
       ok: true, installed: true, running: state.activeState === "active" && state.mainPid !== null,
+      ...(credentialId ? { credentialId } : {}),
       pid: state.mainPid, version: build?.[1] ?? null, sha256: build?.[2] === "-" ? null : build?.[2] ?? null,
       lastStop: results.has(reason) ? reason : null,
       transitioning: !["active", "failed", "inactive"].includes(state.activeState),
@@ -121,13 +125,13 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
 
   const [credential, port] = args;
   if (!credential || !/^rcred_[a-f0-9]{32}$/u.test(credential) ||
-      !port || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) return fail("invalid-arguments");
+      !port || (port !== "ssh-tunnel" && (!/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535))) return fail("invalid-arguments");
   const source = join(host.home, ".agent-manager/credentials", credential);
   checkPath(host, source, true, true);
   if (!host.exists(source)) return fail("credential-unavailable");
   const secret = host.readFile(source).trim();
   if (!secret) return fail("credential-unavailable");
-  const contents = render(host, shell, box, dir, port);
+  const contents = render(host, shell, box, dir, port, credential);
   if (state?.running || state?.transitioning) {
     return installed === contents && host.readFile(token) === secret ? state : fail("stop-before-refresh");
   }
