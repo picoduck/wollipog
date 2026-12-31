@@ -597,6 +597,15 @@ export function MachineDetail({ entry, actions, showTitle, children }: {
   );
 }
 
+function disconnectStatusLabel(box: BoxView): string {
+  if (box.modeChange === "changing") return "Changing…";
+  if (!box.triple && box.status === "bootstrapping") return "Checking…";
+  const mode = box.disconnectMode ?? (box.background ? "service" : "supervised");
+  if (mode === "service") return "Keeps Running";
+  if (mode === "until_reboot") return "Keeps Running Until Reboot";
+  return "Stops With Control Plane";
+}
+
 function DisconnectMode({ box, runner, manage }: { box: BoxView; runner?: RunnerView; manage?: boolean }) {
   const api = useApi();
   const [busy, setBusy] = useState(false);
@@ -618,8 +627,6 @@ function DisconnectMode({ box, runner, manage }: { box: BoxView; runner?: Runner
   const linux = box.triple?.includes("-linux-");
   const current = runnerSupportsProtocol(runner?.protocolVersion, "sshModeChange");
   const mode = box.disconnectMode ?? (box.background ? "service" : "supervised");
-  const label = mode === "service" ? "Keeps Running" :
-    mode === "until_reboot" ? "Keeps Running Until Reboot" : "Stops With Control Plane";
   const reason = legacy ? "Adopt the shared runner data before changing this setting." :
     !box.disconnectMode ? "Update Wollipog to manage background operation." :
     !linux ? "Background operation requires a Linux machine." :
@@ -630,7 +637,7 @@ function DisconnectMode({ box, runner, manage }: { box: BoxView; runner?: Runner
     <section className="ssh-disconnect" aria-label="When Disconnected">
       <div role="status" aria-atomic="true">
         <div className="ssh-disconnect-title"><span>When Disconnected</span>
-          <strong>{changing ? "Changing…" : !box.triple && box.status === "bootstrapping" ? "Checking…" : label}</strong>
+          <strong>{disconnectStatusLabel(box)}</strong>
         </div>
         <div className="section-note">
           {changing ? "Checking the runner before starting new work." :
