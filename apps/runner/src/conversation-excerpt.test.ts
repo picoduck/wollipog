@@ -163,6 +163,36 @@ test("a reply is read to its start, or to what an excerpt can use of it, before 
   assert.ok(decode(encodedExcerpt(long)).at(-1)!.text.startsWith("…"));
 });
 
+test("the search ends once nothing older can change the excerpt", async () => {
+  const later = (length: number, text = "later") => Array.from({ length }, () => ({ kind: "user_message", text }));
+  const reply = (text: string) => ({ kind: "agent_message", text: `${text} REPLY END` });
+  const cases: Record<string, [reads: number, ...events: unknown[]]> = {
+    "a cut reply before nine messages": [1, reply("x".repeat(12_000)), ...later(9)],
+    "a cut reply before eight messages": [1, reply("x".repeat(12_000)), ...later(8)],
+    "a reply that may have begun earlier": [20, reply("x"), ...later(9)],
+    "a message before a short reply": [1, { kind: "user_message", text: "ask" }, reply("x"), ...later(9)],
+    "too few messages, but no room for more": [1, reply("x".repeat(12_000)), ...later(2, "y".repeat(3_000))],
+    "too few messages": [20, reply("x".repeat(12_000)), ...later(1)],
+  };
+  for (const [name, [reads, ...events]] of Object.entries(cases)) {
+    const store = history([...tools(4_500), ...events]);
+    const excerpt = decode(encodedExcerpt(await recentConversation(store, "s")));
+    assert.equal(store.reads(), reads, name);
+    assert.match(excerpt.find(({ from }) => from === "agent")!.text, /REPLY END$/, name);
+  }
+});
+
+test("a cut shows wherever it falls, and only when something was said before it", async () => {
+  const blank = " ".repeat(13_000);
+  const read = async (role: string, ...texts: string[]) =>
+    decode(encodedExcerpt(await recentConversation(history(texts.map((text) => ({ kind: role, text }))), "s")))[0]!.text;
+  for (const texts of [["Why.", blank, "Run tests."], [`Why.${blank}`, "Run tests."], ["Why.", `${blank}Run tests.`], [`Why.${blank}Run tests.`]]) {
+    assert.match(await read("agent_message", ...texts), /^… +Run tests\.$/, String(texts.map(({ length }) => length)));
+  }
+  assert.match(await read("user_message", `Why.${blank}Run tests.`), /^… +Run tests\.$/);
+  for (const texts of [[blank, "Run tests."], [`${blank}Run tests.`]]) assert.equal(await read("agent_message", ...texts), "Run tests.");
+});
+
 test("events far larger than the memory there is are read without being kept", () => {
   // 160 MiB in every case, three events a read, in a process that has 64.
   const script = `

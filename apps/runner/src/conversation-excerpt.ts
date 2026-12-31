@@ -39,10 +39,15 @@ const OTHER_MESSAGE_MAX_CHARS = 3_000;
 const SCAN_PAGES = 20;
 const SCAN_PAGE_EVENTS = 200;
 
-/** The end of `text` that an excerpt can use. */
-const end = (text: string): string => text.slice(-EXCERPT_MAX_CHARS);
 /** A slice would keep the whole text it was taken from in memory. */
 const copy = (text: string): string => Buffer.from(text, "utf16le").toString("utf16le");
+
+/** The end of `text` that an excerpt can use. It shows when more than blank text was cut from it. */
+function end(text: string): string {
+  if (text.length <= EXCERPT_MAX_CHARS) return text;
+  const from = text.length - EXCERPT_MAX_CHARS + 1;
+  return copy(`${text.slice(0, from).trim() ? "…" : ""}${text.slice(from)}`);
+}
 
 /** What an event adds to the conversation's text, and nothing else of it: events can be megabytes. */
 interface Part {
@@ -88,14 +93,12 @@ class ConversationEnd {
     }
     if (role !== "assistant" || this.replaces) return;
     if (!said) {
-      if (!this.closed) this.space = copy(end(text + this.space));
+      if (!this.closed) this.space = end(text + this.space);
       return;
     }
     const reply = this.messages[0];
     if (reply?.role !== "assistant") this.messages.unshift({ role, text: text.trimEnd() });
-    else if (reply.text.length < EXCERPT_MAX_CHARS) {
-      reply.text = copy(end(this.closed ? `${text.trimEnd()}\n\n${reply.text}` : text + this.space + reply.text));
-    }
+    else reply.text = end(this.closed ? `${text.trimEnd()}\n\n${reply.text}` : text + this.space + reply.text);
     this.closed = false;
     this.replaces = final;
     this.space = "";
@@ -103,11 +106,6 @@ class ConversationEnd {
 
   hasReply(): boolean {
     return this.messages.some(({ role }) => role === "assistant");
-  }
-
-  /** The oldest message may have begun before what was read, so it isn't counted. */
-  complete(): boolean {
-    return this.messages.length > EXCERPT_MAX_MESSAGES && this.messages.slice(1).some(({ role }) => role === "assistant");
   }
 }
 
@@ -123,7 +121,7 @@ export async function recentConversation(store: ConversationHistory, sessionId: 
   let before = store.usageHistoryTail(sessionId).seq;
   /** From the first read on, so that history replaced between two of them fails the next. */
   let frozen: { logEpoch: number; throughSeq: number } | undefined;
-  for (let scanned = 0; before > 0 && !(scanned >= SCAN_PAGES && conversation.hasReply()); scanned++) {
+  for (let scanned = 0; before > 0 && !(conversation.hasReply() && (scanned >= SCAN_PAGES || settled(conversation.messages))); scanned++) {
     const start = Math.max(0, before - SCAN_PAGE_EVENTS);
     const parts: Part[] = [];
     // A page is also bounded in bytes, so one window can take several.
@@ -140,10 +138,7 @@ export async function recentConversation(store: ConversationHistory, sessionId: 
       if (!page.page.hasMore || page.page.nextAfterSeq <= afterSeq) break;
       afterSeq = page.page.nextAfterSeq;
     }
-    for (const part of parts.reverse()) {
-      conversation.prepend(part);
-      if (conversation.complete()) return conversation.messages;
-    }
+    for (const part of parts.reverse()) conversation.prepend(part);
     before = start;
   }
   return conversation.messages;
@@ -194,6 +189,15 @@ export function encodedExcerpt(messages: readonly ConversationMessage[]): string
     if (message !== reply && !add(message, OTHER_MESSAGE_MAX_CHARS)) break;
   }
   return `[${recent.flatMap((message) => chosen.get(message) ?? []).join(",")}]`;
+}
+
+/** Whether nothing said before `messages` can change the excerpt: neither another message, nor more of the
+ * oldest one, which may be a reply that began earlier. */
+function settled(messages: readonly ConversationMessage[]): boolean {
+  const [oldest, ...later] = messages;
+  if (!oldest) return false;
+  const longer = oldest.role === "assistant" ? { ...oldest, text: `x\n\n${oldest.text}` } : oldest;
+  return encodedExcerpt([{ role: "user", text: "x" }, longer, ...later]) === encodedExcerpt(messages);
 }
 
 /** The request a provider that can't see the conversation gets: the shared prompt with the excerpt. */
