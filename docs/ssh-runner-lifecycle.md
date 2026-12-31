@@ -30,7 +30,9 @@ page shows what happens if the SSH tunnel closes or you quit Wollipog.
 
 Existing machines keep their setup. To switch, select **Keep Running When Disconnected**
 or **Stop With Control Plane**, then **Change Now** or **When Idle**. A scheduled change
-survives restarting Wollipog. Choose **Cancel Change** before the restart to cancel it.
+survives restarting Wollipog. Close open terminals and agent TUIs, finish signing in
+and wait for work to finish. Sessions that cannot resume need to be stopped first.
+Choose **Cancel Change** before the runner restarts to cancel the scheduled change.
 The runner restarts once, using the same sessions, history and worktrees. A missing
 agent or sign-in restores the previous setup and appears on the machine page.
 

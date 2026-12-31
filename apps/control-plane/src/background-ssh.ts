@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import type { BoxConfig } from "./db.js";
 import { preparePrivateTunnelCommand, privateTunnelArgs, privateTunnelFailure, SSH_BASE_OPTS } from "./ssh-runner-launch.js";
 
+export class ServiceTransportError extends Error {}
 export class ServiceUnavailable extends Error {}
 export class CredentialRejected extends Error {}
 
@@ -21,11 +22,18 @@ function runSsh(args: string[]): Promise<string> {
         try { reason = JSON.parse(stdout).reason; } catch { /* transport error */ }
         if (error.code === 1 && typeof reason === "string" && /^[a-z-]{1,64}$/u.test(reason)) {
           const message = "SSH user service reported " + reason;
-          if (["user-manager-unavailable", "cgroup-delegation-unavailable", "linger-refused",
-            "unsupported-host", "unsafe-path"].includes(reason)) return reject(new ServiceUnavailable(message));
+          const causes = new Map([
+            ["user-manager-unavailable", "The systemd user manager is unavailable. Try connecting with a regular login account."],
+            ["cgroup-delegation-unavailable", "This account cannot manage its own group of runner processes."],
+            ["linger-refused", "This machine does not allow the user service to run after logout."],
+            ["unsupported-host", "Background operation requires a supported Linux runner and a regular login account."],
+            ["unsafe-path", "Check that the runner directories belong to your account and only you can write to them."],
+          ]);
+          const cause = causes.get(reason);
+          if (cause) return reject(new ServiceUnavailable(cause));
           return reject(new Error(message));
         }
-        reject(new Error("SSH service command failed. Check the connection and deployed runner."));
+        reject(new ServiceTransportError("SSH service command failed. Check the connection and deployed runner."));
       });
   });
 }

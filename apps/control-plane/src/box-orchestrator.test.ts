@@ -1158,7 +1158,7 @@ esac
     if (outcome === "refused") {
       assert.equal(launches[0]![7], undefined);
       orchestrator.onRunnerRegistered(id, runtime.activeCredentialId!);
-      assert.match(db.getBox(id)?.connectionNotice ?? "", /linger-refused/);
+      assert.match(db.getBox(id)?.connectionNotice ?? "", /run after logout/);
       assert.equal(db.getBox(id)?.lastError, null);
       orchestrator.onRunnerDisconnected(id);
       assert.equal(db.getBox(id)?.status, "offline");

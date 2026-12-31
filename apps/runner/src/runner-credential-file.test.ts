@@ -18,6 +18,20 @@ test("runner credential file is mode 600", () => {
   });
 });
 
+test("scoped credential parents are private under a shared-group umask", { skip: process.platform === "win32" }, () => {
+  withTempDir(dir => {
+    const previous = process.umask(0o002);
+    try {
+      const active = stageRunnerCredentialFile(dir, "test", {
+        runnerId: "box-0123abcd", controlPlaneInstanceId: "test", controlPlaneUrl: "ssh-tunnel",
+      }).promote();
+      for (const path of [join(dir, "credentials"), join(dir, "credentials", "instances"), join(active, "..")]) {
+        assert.equal(statSync(path).mode & 0o777, 0o700);
+      }
+    } finally { process.umask(previous); }
+  });
+});
+
 test("pending runner rotation preserves the active runner token until acknowledged cutover", () => {
   withTempDir((dir) => {
     const active = stageRunnerCredentialFile(dir, "opaque-active-token").promote();

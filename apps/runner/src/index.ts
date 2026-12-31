@@ -3139,8 +3139,12 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       if (registered && (msg.modeChange ? runnerSupportsProtocol(controlPlaneProtocolVersion, "sshModeChange")
         : tunnel && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundSshLifecycle"))) {
         // A parked provider can be resumed. Detached jobs and pending continuations cannot.
-        const active = msg.modeChange ? sessions.hasSshMigrationWork() : sessions.liveSessionIds().length > 0 ||
-          store.listSessions().some(meta => !isTerminal(meta.status));
+        const active = msg.modeChange
+          ? sessions.hasSshMigrationWork() || sessionStarts.busy || agentTuiPreparations.busy ||
+            shells.snapshots().some(shell => shell.status !== "exited") || npmRecovery.running || harnessUpdater.running ||
+            antigravitySetup.current().managedInstall?.operation?.status === "running" ||
+            !!metadata.providerLogins?.some(login => ["starting", "awaiting_code", "waiting_for_provider"].includes(login.status))
+          : sessions.liveSessionIds().length > 0 || store.listSessions().some(meta => !isTerminal(meta.status));
         // Never queue or replay this answer on a replacement connection.
         ws?.send(JSON.stringify({ type: "ssh_work_result", requestId: msg.requestId, active } satisfies RunnerToControlPlane));
       }

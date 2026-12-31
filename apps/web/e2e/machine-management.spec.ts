@@ -48,7 +48,7 @@ for (const width of [320, 393, 1280]) test(`SSH disconnect settings are keyboard
     ["background", "Keeps Running", "Stop With Control Plane"],
     ["background&untilReboot", "Keeps Running Until Reboot", "Stop With Control Plane"],
   ] as const) {
-    await page.goto(`/machine-management-e2e.html?ssh=online&${query}&${DESIGN_WORKSTATION}`);
+    await page.goto(`/machine-management-e2e.html?ssh=online&busy&${query}&${DESIGN_WORKSTATION}`);
     const region = page.getByRole("region", { name: "When Disconnected" });
     await expect(region.getByRole("status")).toContainText(label);
     const button = region.getByRole("button", { name: action });
@@ -60,6 +60,13 @@ for (const width of [320, 393, 1280]) test(`SSH disconnect settings are keyboard
     await expect(region.getByRole("button", { name: "When Idle" })).toBeFocused();
     await expectNoHorizontalOverflow(region);
     for (const control of await region.getByRole("button").all()) await expectFullyInViewport(control);
+    await region.getByRole("button", { name: "Change Now" }).press("Enter");
+    await expect(region.getByRole("alert")).toContainText("Wait for work to finish");
+    await region.getByRole("button", { name: "When Idle" }).press("Enter");
+    await expect(region.getByRole("status")).toContainText("when the machine is idle");
+    await region.getByRole("button", { name: "Cancel Change" }).press("Enter");
+    await expect(button).toHaveAttribute("aria-expanded", "false");
+    await expect(region.getByRole("alert")).toHaveCount(0);
   }
 });
 

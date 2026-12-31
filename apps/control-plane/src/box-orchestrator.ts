@@ -37,7 +37,7 @@ import type { BoxConfig, ControlPlaneDb } from "./db.js";
 import { readCompatibleEnv, type Environment } from "./env-compat.js";
 import type { Hub } from "./hub.js";
 import { localSshSupportsStdinNull, SSH_BASE_OPTS, SSH_TEARDOWN_TIMEOUT_MS, sshLaunchDiagnostic, supervisedSshCommand } from "./ssh-runner-launch.js";
-import { backgroundTunnel, checkInstalledService, checkServiceBinary, checkServiceSupport, CredentialRejected, serviceCommand, serviceState, ServiceUnavailable } from "./background-ssh.js";
+import { backgroundTunnel, checkInstalledService, checkServiceBinary, checkServiceSupport, CredentialRejected, serviceCommand, serviceState, ServiceTransportError, ServiceUnavailable } from "./background-ssh.js";
 import { privateTunnelFailure } from "./ssh-runner-launch.js";
 import { runnerHarnessReadiness } from "./host-admin-route.js";
 
@@ -1101,6 +1101,7 @@ interface BoxRuntime {
   readiness?: {
     baseline: ReturnType<typeof runnerHarnessReadiness> | null;
     registered: boolean;
+    regression?: { timer: NodeJS.Timeout; reason: string };
     timer: ReturnType<typeof setTimeout>;
   };
 }
@@ -1478,7 +1479,6 @@ export class BoxOrchestrator {
     return result === "not_found" ? "superseded" : result;
   }
 
-  /** Missing, stale and malformed answers all require explicit interruption consent. */
   private readonly idleTimers = new Map<string, NodeJS.Timeout>();
 
   private watchIdle(id: string, ticket: string) {
@@ -1532,7 +1532,7 @@ export class BoxOrchestrator {
     catch (error) {
       const reason = (error as Error).message;
       if (db.sshChange(id) === (ticket ?? null)) {
-        db.queueSshChange(id, null);
+        if (!(error instanceof ServiceTransportError)) db.queueSshChange(id, null);
         db.setSshReason(id, reason);
         hub.boxChanged(id);
       }
@@ -1549,21 +1549,26 @@ export class BoxOrchestrator {
       (s.pendingApproval || s.queued?.length || s.pendingPrompts?.some(p => p.state !== "failed") || s.backgroundWorkState === "running" ||
         s.backgroundWorkState === "continuation_pending" || !["idle", "completed", "failed", "stopped"].includes(s.status)));
     const wait = "Wait for work to finish or choose When Idle.";
-    if (busy()) return wait;
+    const runnerIdle = async () => {
+      const requestId = randomUUID();
+      const result = await hub.requestFromRunner(runnerId, requestId, { type: "ssh_work_probe", requestId, modeChange: true }, 5000)
+        .catch(() => null);
+      return result?.type === "ssh_work_result" && result.active === false;
+    };
+    // Long-running terminals and unresumable conversations must not cause a new
+    // forwarding probe every five seconds. Recheck after the SSH round trips.
+    if (busy() || !await runnerIdle() || db.sshChange(boxId) !== ticket) return wait;
     const path = contentAddressedRunnerPath(sha256);
-    if (!await this.remoteRunnerMatches(cfg, sha256)) throw new Error("Cannot verify the running binary.");
+    if (!await this.remoteRunnerMatches(cfg, sha256)) throw new ServiceTransportError("Cannot verify the running binary.");
     if (service) await checkInstalledService(cfg, path);
     else await checkServiceSupport(cfg, path, this.deps.cpPort);
-    const requestId = randomUUID();
     const stamp = hub.dispatchStamp(runnerId);
-    const result = await hub.requestFromRunner(runnerId, requestId, { type: "ssh_work_probe", requestId, modeChange: true }, 5000)
-      .catch(() => null);
+    if (!await runnerIdle()) return wait;
     const runner = db.getRunner(runnerId);
     const changed = () => !socket || hub.runnerConnection(runnerId) !== socket || !this.live(rt, epoch) ||
       !rt.child || rt.activeBinarySha256 !== sha256 || db.sshChange(boxId) !== ticket ||
       stamp !== hub.dispatchStamp(runnerId) || busy();
-    if (!runner?.agentsRefreshed || runner.status !== "online" ||
-        result?.type !== "ssh_work_result" || result.active !== false || changed()) return wait;
+    if (!runner?.agentsRefreshed || runner.status !== "online" || changed()) return wait;
 
     // Fence dispatch in the same turn as the idle decision. The durable service binding
     // then owns recovery, even if the control plane dies before the SSH command returns.
@@ -1607,6 +1612,7 @@ export class BoxOrchestrator {
     });
   }
 
+  /** Missing, stale and malformed answers all require explicit interruption consent. */
   private async backgroundWork(runnerId: string): Promise<"idle" | "active" | "work_unknown"> {
     const { db, hub } = this.deps;
     if (!runnerSupportsProtocol(hub.runnerProtocolVersion(runnerId), "backgroundSshLifecycle")) return "work_unknown";
@@ -1710,7 +1716,9 @@ export class BoxOrchestrator {
 
   canRemoveService(boxId: string) {
     const rt = this.runtimes.get(boxId);
-    return !this.deps.db.getBoxConfig(boxId)?.service?.transition && !this.lifecycleOperations.has(boxId) && !rt?.trial && !rt?.serviceOperation && !this.stopping;
+    // A persisted removal may be waiting for a permanently unreachable host.
+    // Permit confirmed deletion between attempts, once no SSH command is in flight.
+    return this.deps.db.getBoxConfig(boxId)?.service?.transition !== "verify" && !this.lifecycleOperations.has(boxId) && !rt?.trial && !rt?.serviceOperation && !this.stopping;
   }
 
   async uninstallService(cfg: BoxConfig) {
@@ -1792,7 +1800,6 @@ export class BoxOrchestrator {
         : authenticatedBefore.some(account => !current.accounts?.some(next => next.id === account.id && next.authStatus === "authenticated"))
           ? "authentication_regressed"
           : undefined;
-    clearTimeout(pending.timer);
     this.log(JSON.stringify({ event: "ssh_runner_readiness", boxId, epoch: rt.epoch, outcome: problem ? "failed" : "ready", reason: problem ?? null, transport: "online" }));
     this.deps.db.setBoxHarnessReadiness(boxId, { state: problem ? "failed" : "ready", checkedAt: Date.now(), ...(problem ? { reason: problem } : {}) });
     this.deps.hub.boxChanged(boxId);
@@ -1803,14 +1810,25 @@ export class BoxOrchestrator {
       const account = authenticatedBefore.find(a => !current.accounts?.some(n => n.id === a.id && n.authStatus === "authenticated"));
       const blocked = current.agents.find(a => a.ownershipBlocked && !previouslyBlocked.has(a.id));
       if (account || agent || blocked) {
-        this.restoreSupervised(boxId, account ? "Sign-in missing for " + account.id + "." :
-          "Agent unavailable: " + (agent ?? blocked)!.id + ".");
+        // Discovery can publish an incomplete inventory during startup. Give a
+        // subsequent snapshot time to recover, without extending the outer deadline.
+        const reason = account ? "Sign-in missing for " + account.id + "." : "Agent unavailable: " + (agent ?? blocked)!.id + ".";
+        if (pending.regression) pending.regression.reason = reason;
+        else {
+          const timer = setTimeout(() => {
+            if (rt.readiness === pending && pending.regression) this.restoreSupervised(boxId, pending.regression.reason);
+          }, 10_000);
+          timer.unref();
+          pending.regression = { timer, reason };
+        }
         return;
       }
       this.deps.db.bindBackgroundService(boxId, { ...moving, transition: undefined, baseline: undefined });
       this.deps.hub.fenceSshLaunches(runnerId, false);
       this.deps.hub.boxChanged(boxId);
     }
+    clearTimeout(pending.regression?.timer);
+    clearTimeout(pending.timer);
     if (rt.trial) {
       if (problem) {
         this.rollbackService(boxId, rt, problem);
@@ -1837,12 +1855,20 @@ export class BoxOrchestrator {
         this.rollbackService(boxId, rt, "credential rejected");
         return;
       }
+      if (this.deps.db.getBoxConfig(boxId)?.service?.transition === "verify") {
+        this.restoreSupervised(boxId, "Runner credential rejected.");
+        return;
+      }
       void this.stopRuntime(boxId);
       this.setStatus(boxId, "failed", "Runner credential rejected. Restart the service with a new credential.");
       return;
     }
     const pending = rt?.readiness;
-    if (pending) { pending.registered = false; clearTimeout(pending.timer); }
+    if (pending) {
+      pending.registered = false;
+      // Migration has one absolute deadline even across repeated socket churn.
+      if (this.deps.db.getBoxConfig(boxId)?.service?.transition !== "verify") clearTimeout(pending.timer);
+    }
     // Only downgrade from online; a bootstrapping/deploying/failed status is already accurate.
     if (this.deps.db.getBox(boxId)?.status === "online") this.setStatus(boxId, "offline");
   }
@@ -2002,7 +2028,7 @@ export class BoxOrchestrator {
       try {
         state = await serviceState(cfg, path, "install", binding.lifecycle ? binding.credentialId : undefined);
       } catch (error) {
-        if (!(error instanceof ServiceUnavailable) || !(rt.installingService || binding.transition === "verify") || !this.live(rt, epoch)) throw error;
+        if (!(error instanceof ServiceUnavailable) || !(binding.installing || binding.transition === "verify") || !this.live(rt, epoch)) throw error;
         // Only a definite refusal before unit creation can go back to the supervised path.
         this.deps.db.clearBackgroundService(cfg.boxId, cfg.sshPort);
         if (binding.transition) {
@@ -2024,6 +2050,10 @@ export class BoxOrchestrator {
     if (state.sha256 != null && state.sha256 !== binding.sha256) throw new Error("Unexpected running SSH service build.");
     if (!state.running) throw new Error("SSH service did not start.");
     if (!this.live(rt, epoch)) return;
+    if (binding.installing) {
+      this.deps.db.bindBackgroundService(cfg.boxId, { ...binding, installing: undefined });
+      this.deps.hub.boxChanged(cfg.boxId);
+    }
     const args = await backgroundTunnel(cfg, this.deps.cpPort, await localSshSupportsStdinNull());
     if (!this.live(rt, epoch)) return;
     rt.activeBinaryVerified = true;
@@ -2105,7 +2135,7 @@ export class BoxOrchestrator {
       if (!fresh) return;
       if (rt.installingService && binaryReadiness.sha256) {
         stage = "install";
-        const service = { lifecycle: true, sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
+        const service = { installing: true as const, lifecycle: true, sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
         this.deps.db.bindBackgroundService(cfg.boxId, service);
         await this.joinService({ ...fresh, service }, rt, epoch);
         return;
@@ -2297,6 +2327,7 @@ export class BoxOrchestrator {
     if (!rt) return Promise.resolve();
     if (rt.trial) clearTimeout(rt.trial.timer);
     rt.trial = undefined;
+    clearTimeout(rt.readiness?.regression?.timer);
     if (rt.readiness) clearTimeout(rt.readiness.timer);
     rt.readiness = undefined;
     rt.epoch++; // supersede any in-flight attempt and pending reconnect timers

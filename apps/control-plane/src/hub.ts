@@ -1047,6 +1047,8 @@ export class Hub {
 
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
     if (this.changingMode.has(runnerId) && (msg.type === "durable_session_command" ||
+        msg.type === "shell_open" || msg.type === "start_provider_login" || msg.type === "update_harness" ||
+        msg.type === "prepare_idle_harness_update" || msg.type === "antigravity_setup" ||
         msg.type === "start_session" || msg.type === "prompt_session" || msg.type === "fork_session" ||
         msg.type === "steer_session" || msg.type === "invoke_session_command" || msg.type === "commit_session_role")) return false;
     const launch = msg.type === "durable_session_command" ? msg.command : msg;
