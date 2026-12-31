@@ -225,6 +225,7 @@ import { registerDecisionModelRoutes } from "./decision-model-route.js";
 import { DecisionModelSettings } from "./decision-model-settings.js";
 import { DecisionRuntime, hubDecisionTransport, sanitizeRunDecisionResult } from "./decision-runtime.js";
 import { ArchivedHistoryRetention } from "./archived-history-retention.js";
+import { startPromptSuggestionRecovery } from "./prompt-suggestion-recovery.js";
 import { startSearchRowOwnerBackfill } from "./search-row-owner-backfill.js";
 import { registerSessionArchiveRoute } from "./session-archive-route.js";
 import { MutationAuditArchiveRetention } from "./mutation-audit-archive-retention.js";
@@ -1835,6 +1836,9 @@ app.register(async (instance) => {
       case "session_prompt_suggestion":
         // Ephemeral like the queue: never stored, and only from the session's owning runner.
         svc.onPromptSuggestion(runnerId!, msg.sessionId, msg.suggestion);
+        break;
+      case "prompt_suggestion_ready":
+        svc.onPromptSuggestionReady(runnerId!, msg.sessionId, msg.turnId, msg.automatic);
         break;
       case "process_status":
         app.log.info(
@@ -6295,6 +6299,7 @@ archivedHistoryRetention.start();
 mutationAuditArchiveRetention.start();
 incrementalVacuum.start();
 const stopSearchRowOwnerBackfill = startSearchRowOwnerBackfill(db, app.log);
+const stopPromptSuggestionRecovery = startPromptSuggestionRecovery(db, usagePricingReady, (id) => hub.sessionChangedById(id), app.log);
 // Half-open-socket liveness sweep. A runner whose socket silently died (sleep / Wi-Fi drop / NAT
 // rebind) stays readyState=OPEN with no FIN/RST, so onGone never fires: the runner reads 'online'
 // and its sessions 'running' forever, and prompts written to the dead socket are lost. The app-level
@@ -6359,6 +6364,7 @@ app.addHook("onClose", async () => {
   mutationAuditArchiveRetention.stop();
   incrementalVacuum.stop();
   stopSearchRowOwnerBackfill();
+  stopPromptSuggestionRecovery();
   clearInterval(runnerLivenessTimer);
   try {
     await outboundEvents.close();

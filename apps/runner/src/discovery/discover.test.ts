@@ -23,9 +23,10 @@ import {
   enrichModelsForProjectedAvailability,
   unavailableCodexAgentDefinition,
   unavailableClaudeAgentDefinition,
+  verifiedCodexAppServerCapabilities,
 } from "./discover.js";
 import { resolvedLaunchIdentity } from "./resolve.js";
-import { applyCodexCommandSandboxProbe } from "./codex-app-server.js";
+import { applyCodexCommandSandboxProbe, interpretCodexAppServerProbe } from "./codex-app-server.js";
 import { LEASE_WORKER_ERRORS, ProviderHomeLeaseError } from "../provider-home-lease-worker-protocol.js";
 
 const testAdmission = { authorize: async () => ({ settle: async (proofs: Promise<boolean>[]) => { await Promise.all(proofs); } }) };
@@ -1373,4 +1374,17 @@ test("mergeAgents preserves an explicit diagnostic when an old discovered row om
     codexAppServer: undefined,
   });
   assert.equal(mergeAgents([configured], [oldDiscovered])[0]!.codexAppServer?.failure?.message, "Configured fallback.");
+});
+
+test("Codex says it can suggest a follow-up from 0.179.0, where thread/sample was verified (#5539)", () => {
+  const stdout = "Usage: codex app-server [OPTIONS] [COMMAND]\n  generate-json-schema\n  --listen <URL> (default: stdio://)";
+  for (const [version, expected] of [["0.178.9", undefined], ["0.179.0", true], ["0.180.0", true], ["0.146.0", undefined]] as const) {
+    const compatibility = interpretCodexAppServerProbe(version, { code: 0, stdout, stderr: "" });
+    assert.equal(verifiedCodexAppServerCapabilities([], compatibility)?.supportsPromptSuggestions, expected, version);
+    const claimed = { models: [], effortLevels: [], slashCommands: [], supportsImages: true, supportsApprovals: true, supportsPromptSuggestions: true };
+    const configured = cfg({ id: "configured", driver: "codex-app-server", command: "codex", capabilities: claimed });
+    const discovered = codexAgentDefinitions(
+      cfg({ id: "codex", name: "Codex", driver: "codex", command: "/usr/bin/codex", bin: "codex", source: "discovered" }), compatibility, []);
+    assert.equal(mergeAgents([configured], discovered)[0]!.capabilities?.supportsPromptSuggestions, expected, `configured, ${version}`);
+  }
 });

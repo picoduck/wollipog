@@ -2,4 +2,5 @@
  * them. Each agent's own change adds its line here once that agent can make a suggestion. */
 export const promptSuggestionAgents: readonly string[] = [
   "Claude Code",
+  "Codex",
 ];

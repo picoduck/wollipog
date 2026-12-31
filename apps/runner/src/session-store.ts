@@ -300,6 +300,9 @@ export interface SessionMeta {
   /** v447 (#5536): whether the control plane last said this session may offer prompt suggestions;
    * absent, like `false`, means it may not. The suggestions themselves are never stored. */
   promptSuggestions?: boolean;
+  /** #5539: what suggestions used since a turn last used anything. The next record of a turn's own usage
+   * carries it, or one at the session's end, so a suggestion never raises a budget card by itself. */
+  promptSuggestionUsage?: import("@wollipog/protocol").PromptSuggestionUsageRecord[];
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
   questionGuidanceDelivered?: boolean;
@@ -352,6 +355,9 @@ export interface SessionMeta {
   ratePricedUsage?: RatePricedUsageTotal[] | null;
   /** The last control-plane priced cost applied to `costUsd` (#3111); travels with ratePricedUsage. */
   acknowledgedCostUsd?: number;
+  /** The part of the price `acknowledgedCostUsd` that suggested follow-ups cost (#5539), kept with that price:
+   * an older control plane or runner replaces the price without naming a new part. */
+  acknowledgedSuggestionCost?: { priceUsd: number; costUsd: number };
   preview: string | null;
   pendingApproval: PendingApproval | null;
   /** Owner-only discriminator retained while a restart recovery card waits for peer negotiation.
@@ -3388,6 +3394,18 @@ export class SessionStore {
     return ev;
   }
 
+  /** `appendEvent`, and `fallback` in its place when `payload` can't be written. Never both: a write can fail
+   * after all of it landed, and then the failure stands. */
+  appendEventOr(id: string, payload: SessionEventPayload, fallback: SessionEventPayload): StoredEvent | null {
+    const last = this.seqReconciled.has(id) ? this.readMeta(id)?.seq : this.historyTail(id, true).seq;
+    try {
+      return this.appendEvent(id, payload);
+    } catch (error) {
+      if (this.historyTail(id, true).seq !== last) throw error;
+      return this.appendEvent(id, fallback);
+    }
+  }
+
   /** Offline repair under the runner data-directory lease, on a fresh store. Only insert
    * independently verified records at proven gaps. Never replay them through the driver,
    * adjust usage or rewrite surviving lines. A crash leaves the old or new active file and
@@ -4469,7 +4487,7 @@ export class SessionStore {
     event: StoredEvent,
     protocolVersion: number | null | undefined,
   ): StoredEvent | null {
-    if (!this.eventProjectionRequired(protocolVersion)) return event;
+    if (!this.eventProjectionRequired(protocolVersion)) return rewriteEventsForProtocol([event], protocolVersion)[0]!;
     return this.projectEventsWithIndex(
       [event],
       protocolVersion,
@@ -4484,7 +4502,7 @@ export class SessionStore {
     events: StoredEvent[],
     protocolVersion: number | null | undefined,
   ): StoredEvent[] {
-    if (!this.eventProjectionRequired(protocolVersion)) return events;
+    if (!this.eventProjectionRequired(protocolVersion)) return rewriteEventsForProtocol(events, protocolVersion);
     return this.projectEventsWithIndex(
       events,
       protocolVersion,
@@ -4498,7 +4516,7 @@ export class SessionStore {
     afterSeq: number,
     protocolVersion: number | null | undefined,
   ): StoredEvent[] {
-    if (!this.eventProjectionRequired(protocolVersion)) return this.readEvents(id, afterSeq);
+    if (!this.eventProjectionRequired(protocolVersion)) return rewriteEventsForProtocol(this.readEvents(id, afterSeq), protocolVersion);
     const index = this.refreshEventProjectionIndex(id, protocolVersion);
     if (afterSeq >= this.projectedSeq(index, index.localTail)) return [];
     const localAfter = this.localSeqForProjected(index, afterSeq);
@@ -4534,6 +4552,7 @@ export class SessionStore {
         if (!result.ok) return result;
         return {
           ...result,
+          events: rewriteEventsForProtocol(result.events, protocolVersion),
           page: { ...result.page, logEpoch: this.projectedHistoryEpoch(result.page.logEpoch, protocolVersion) },
         };
       }
@@ -5561,6 +5580,26 @@ export function providerHistoryQuarantineView(m: SessionMeta): ProviderHistoryQu
   };
 }
 
+/** What suggested follow-ups cost within the last acknowledged price, or undefined when that price did not say. */
+function acknowledgedSuggestionCostUsd(m: SessionMeta): number | undefined {
+  if (m.acknowledgedCostUsd === undefined) return 0;
+  return m.acknowledgedSuggestionCost?.priceUsd === m.acknowledgedCostUsd ? m.acknowledgedSuggestionCost.costUsd : undefined;
+}
+
+/** A cost the control plane acknowledged, without what suggested follow-ups cost: it reads that from their
+ * events alone, so a snapshot can never charge it again, to any control plane (#5539). */
+export function withoutSuggestions(m: SessionMeta, costUsd: number): number {
+  return Math.max(0, costUsd - (acknowledgedSuggestionCostUsd(m) ?? 0));
+}
+
+/** Rewrites payloads for a peer whose history omits nothing, so every event keeps its sequence. */
+function rewriteEventsForProtocol(events: StoredEvent[], protocolVersion: number | null | undefined): StoredEvent[] {
+  return events.map((event) => {
+    const payload = projectSessionEventPayloadForProtocol(event.payload, protocolVersion);
+    return payload === null || payload === event.payload ? event : { ...event, payload };
+  });
+}
+
 export function metaToSnapshot(
   m: SessionMeta,
   controlPlaneProtocolVersion: number | null = PROTOCOL_VERSION,
@@ -5714,13 +5753,14 @@ export function metaToSnapshot(
     tokensOut: m.tokensOut,
     contextTokensUsed: m.contextTokensUsed,
     contextWindow: m.contextWindow,
-    costUsd: m.costUsd,
+    costUsd: withoutSuggestions(m, m.costUsd),
+    ...(acknowledgedSuggestionCostUsd(m) === undefined ? { costIncludesSuggestions: true as const } : {}),
     // Registration precedes negotiation and is where a reconnect prices unseen usage, so it always
     // carries the entries; an older control plane ignores the field.
     ...(Array.isArray(m.ratePricedUsage) &&
         (controlPlaneProtocolVersion === null || runnerSupportsProtocol(controlPlaneProtocolVersion, "ratePricedSnapshotUsage"))
       ? { ratePricedUsage: m.ratePricedUsage,
-          ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: m.acknowledgedCostUsd }) } : {}),
+          ...(m.acknowledgedCostUsd === undefined ? {} : { acknowledgedCostUsd: withoutSuggestions(m, m.acknowledgedCostUsd) }) } : {}),
     ...(m.costReconciliationRevision ? { costReconciliationRevision: m.costReconciliationRevision } : {}),
     ...(m.costReconciliationIdentity ? { costReconciliationIdentity: m.costReconciliationIdentity } : {}),
     ...(m.costReconciliationDeltaUsd !== undefined ? { costReconciliationDeltaUsd: m.costReconciliationDeltaUsd } : {}),

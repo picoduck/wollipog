@@ -15,6 +15,8 @@ export const PROBES = [
   { id: "escalation", script: runner + "codex-escalation-probe.ts", minimum: 13, timeout: 25 * 60_000, documentation: "docs/adr/0012-managed-worktree-guard-hook.md" },
   { id: "guard", script: runner + "codex-guard-hook-probe.ts", minimum: 26, timeout: 40 * 60_000, documentation: "docs/adr/0012-managed-worktree-guard-hook.md" },
   { id: "diagnostics", script: runner + "codex-diagnostics-probe.ts", minimum: 3, timeout: 90_000, documentation: "docs/DRIVERS.md#openai-inference-transport" },
+  // One result on a Codex that is not offered thread/sample, six otherwise. The probe itself reports "could not run" when it stops early.
+  { id: "thread-sample", script: runner + "codex-thread-sample-probe.ts", minimum: 1, timeout: 90_000, documentation: "docs/DRIVERS.md#suggested-follow-ups" },
   { id: "mcp-wait", script: runner + "codex-mcp-wait-probe.ts", minimum: 1, timeout: 35 * 60_000, documentation: "docs/DRIVERS.md; skills/using-wollipog/SKILL.md" },
   { id: "mcp-controls", script: runner + "codex-mcp-wait-probe.ts", minimum: 3, args: ["--seconds", "310", "--entry", "orchestrator", "--default-limit", "--without-approval"], timeout: 25 * 60_000, documentation: "docs/DRIVERS.md; skills/using-wollipog/SKILL.md" },
   { id: "mcp-code-mode", script: runner + "codex-mcp-wait-probe.ts", minimum: 2, args: ["--seconds", "310", "--code-mode"], timeout: 20 * 60_000, documentation: "docs/agent-control.md; skills/using-wollipog/SKILL.md" },

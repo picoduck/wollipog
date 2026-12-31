@@ -487,7 +487,7 @@ export function latestReconciliationRepair(db: ControlPlaneDb, sessionId: string
 export function correctionFrame(db: ControlPlaneDb, sessionId: string, baseRevision = observedReconciliationRevision(db, sessionId)): import("@wollipog/protocol").PricedSessionCostMessage {
   const target = reconciliationCoordinate(db, sessionId);
   const repair = latestReconciliationRepair(db, sessionId);
-  return { type: "priced_session_cost", sessionId, costUsd: db.sessionCostUsd(sessionId),
+  return { type: "priced_session_cost", sessionId, ...db.acknowledgedSessionCost(sessionId),
     costReconciliationRevision: target.revision, costReconciliationIdentity: target.identity,
     costReconciliationDeltaUsd: target.deltaUsd,
     costReconciliationBase: reconciliationCoordinate(db, sessionId, baseRevision),

@@ -7,6 +7,18 @@ import { CAMPAIGN_CEILING_INCREASES_LIMIT, CAMPAIGN_ROOT_REALLOCATIONS_LIMIT, CA
 type Member = { session_id: string; root_id: string; cost: number; tools: number; cost_limit: number | null; tool_limit: number | null;
   user_cost_limit: number | null; user_tool_limit: number | null; active: number };
 
+/** What suggested follow-ups cost the sessions in `sessions` that were counted since the last real usage of any of them
+ * (#5539). The order in which this control plane first counts usage decides, not when it was spent. An unread price that
+ * may include some counts as theirs while its session rests. With `ofDay`, only that day's of either. */
+export const heldSuggestionCostSql = (sessions: string, ofDay = false) => `WITH scope(session_id) AS (${sessions})${ofDay ? ", day(start) AS (SELECT ?)" : ""},
+  real(counted_at) AS (SELECT COALESCE(MAX(${ofDay ? "CASE WHEN u.day>=(SELECT start FROM day) THEN u.day_counted_at END" : "u.counted_at"}), 0)
+    FROM usage_session_real u WHERE u.session_id IN (SELECT session_id FROM scope)) SELECT
+    COALESCE((SELECT SUM(g.cost_picousd) / 1e12 FROM usage_session_suggestions g WHERE ${ofDay ? "+" : ""}g.session_id IN (SELECT session_id FROM scope)
+      AND g.cost_pending=0 AND g.counted_at>(SELECT counted_at FROM real)${ofDay ? " AND g.spent_at>=(SELECT start FROM day)" : ""}), 0)
+    + COALESCE((SELECT SUM(b.cost_microusd) / 1e6 FROM usage_session_unread_bookings b WHERE b.session_id IN (SELECT session_id FROM scope)
+      AND b.counted_at>(SELECT counted_at FROM real)${ofDay ? " AND b.bucket_ts>=(SELECT start FROM day)" : ""}), 0) AS held`;
+const ALLOWANCE_REACHED = "Campaign allowance reached; unfinished work remains incomplete.";
+
 /** A member session's open live estimate for a running Claude turn, on the terms cost guardrails
  * use (#3112): none while a checkpoint is accounting the window its recorded cost already holds. */
 const LIVE_COST = "CASE WHEN s.live_settling=0 AND s.live_cost_usd>0 THEN s.live_cost_usd ELSE 0 END";
@@ -380,11 +392,13 @@ export class CampaignBudgetLedger {
       outstanding.costUsd = roundUsdMicros(total - actual.costUsd);
       actual.includesEstimate = true;
     }
-    const exhausted = authority.costUsd !== undefined && actual.costUsd >= authority.costUsd ||
+    // Suggested follow-ups alone never end an allowance (#5539).
+    const exhausted = authority.costUsd !== undefined && actual.costUsd >= authority.costUsd &&
+        this.withoutHeld(actual.costUsd, "campaign", rootId) >= authority.costUsd ||
       authority.toolCalls !== undefined && actual.toolCalls >= authority.toolCalls;
     if (exhausted && header.state === "active") {
-      this.stop(rootId, "exhausted", "Campaign allowance reached; unfinished work remains incomplete.");
-      header.state = "exhausted"; header.reason = "Campaign allowance reached; unfinished work remains incomplete.";
+      this.stop(rootId, "exhausted", ALLOWANCE_REACHED);
+      header.state = "exhausted"; header.reason = ALLOWANCE_REACHED;
     }
     const remaining = { costUsd: authority.costUsd === undefined ? null : Math.max(0, authority.costUsd - actual.costUsd - outstanding.costUsd),
       toolCalls: authority.toolCalls === undefined ? null : Math.max(0, authority.toolCalls - actual.toolCalls - outstanding.toolCalls) };
@@ -487,6 +501,12 @@ export class CampaignBudgetLedger {
       limit !== null && limit > 0 && (allocated === null || limit < allocated) ? Math.min(ceiling ?? Infinity, limit) : ceiling;
     return { costBudgetUsd: lowered(current.costBudgetUsd, row.cost_limit, row.user_cost_limit),
       maxToolCalls: lowered(current.maxToolCalls, row.tool_limit, row.user_tool_limit) };
+  }
+
+  /** The campaign whose cost ceiling governs a member, if one does. */
+  costCeilingRoot(sessionId: string): string | null {
+    const rootId = this.governingRoot(sessionId);
+    return rootId && this.costCeiling(rootId) ? rootId : null;
   }
 
   /** Whether the Human authorized a cost ceiling, the only limit that needs priced usage. */
@@ -1122,19 +1142,31 @@ export class CampaignBudgetLedger {
     return {...receipt,settlementDigest:createHash("sha256").update(JSON.stringify(receipt)).digest("hex")};
   }
 
-  admissionError(sessionId: string): string | null {
+  /** A campaign's, or one member's, cost without the suggested follow-ups that no real usage followed (#5539). */
+  private withoutHeld(costUsd: number, scope: "campaign" | "session", id: string): number {
+    const { held } = this.sql.prepare(heldSuggestionCostSql(scope === "campaign" ? "SELECT session_id FROM campaign_budget_members WHERE root_id=?" : "SELECT ?"))
+      .get(id) as { held: number };
+    return held > 0 ? roundUsdMicros(costUsd - held) : costUsd;
+  }
+
+  /** Why a session may not start work. With `running`, why its work has to stop: suggested follow-ups that no
+   * real usage followed count toward the first, and never cause the second (#5539). */
+  admissionError(sessionId: string, running = false): string | null {
     const rootId = this.governingRoot(sessionId); if (!rootId) return null;
     const v = this.view(rootId)!;
-    if (v.state !== "active") {
-      const reason = v.reason ?? "campaign allowance unavailable";
-      return v.state === "exhausted" && sessionId === rootId && this.fullControl(rootId)
+    const reached = v.state === "exhausted" ||
+      !running && v.state === "active" && v.authority.costUsd !== undefined && v.actual.costUsd >= v.authority.costUsd;
+    if (v.state !== "active" || reached) {
+      const reason = v.reason ?? (reached ? ALLOWANCE_REACHED : "campaign allowance unavailable");
+      return reached && sessionId === rootId && this.fullControl(rootId)
         ? `${reason} The campaign's owner can increase its limits under Campaign Allocation, in Guardrails or Campaign Status.` : reason;
     }
     const row = this.sql.prepare(`SELECT m.*, ${LIVE_COST} AS live_cost FROM campaign_budget_members m
       LEFT JOIN sessions s ON s.id=m.session_id WHERE m.session_id=?`).get(sessionId) as Member & { live_cost: number };
     // An allocation reached by a running turn's estimate stops its worker, as a settled one does (#3196).
     const cost = row.live_cost > 0 ? roundUsdMicros(row.cost + row.live_cost) : row.cost;
-    if (v.authority.costUsd !== undefined && (row.cost_limit === null || cost >= row.cost_limit) ||
+    if (v.authority.costUsd !== undefined && (row.cost_limit === null ||
+          cost >= row.cost_limit && (!running || this.withoutHeld(cost, "session", sessionId) >= row.cost_limit)) ||
         v.authority.toolCalls !== undefined && (row.tool_limit === null || row.tools >= row.tool_limit)) {
       // The root can't reallocate for itself once this stops it, so only its owner's action is named.
       return sessionId === rootId

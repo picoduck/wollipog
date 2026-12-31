@@ -6321,3 +6321,114 @@ test("a Codex agent's title is stored without a signed link's query, wherever it
     assert.doesNotMatch(titles[0]!, /AWSAccessKeyId|MADEUPKEY|Expires|secret/u, `${before} before the link`);
   }
 });
+
+/* ---------------- Suggested follow-ups (#5539) ---------------- */
+
+const SAMPLE = { sourceTurnId: "turn-1", responseId: "r", text: '{"suggestion":"Run the tests"}', inputTokens: 1_000, cachedInputTokens: 900, outputTokens: 20 };
+
+/** A driver whose last turn finished, on a server that answers `thread/sample` with `reply`. */
+function sampling(reply: (params: any) => unknown = () => SAMPLE, extra: Partial<DriverOptions> = {}, identity = "wollipog/0.179.0 (Linux)") {
+  const h = makeHarness({ config: { model: "gpt", serviceTier: "fast" }, ...extra });
+  const requests: Array<{ method: string; params: any }> = [];
+  let nextId = 7;
+  const internals = h.driver as any;
+  Object.assign(internals, { threadId: "thread", lastTurnId: "turn-1", serverIdentity: identity, peer: {
+    request: async (method: string, params: any, options: { onId?: (id: number) => void } = {}) => {
+      const id = nextId++;
+      options.onId?.(id);
+      requests.push({ method, params });
+      return method === "thread/sample" ? reply(params) : {};
+    },
+    notify: () => {}, dispose: () => {},
+  } });
+  internals.beginRootTurnUsage(); internals.closeTurnUsage();
+  const ask = (signal = new AbortController().signal) => h.driver.requestPromptSuggestion({ prompt: "predict", signal });
+  return { ...h, internals, requests, ask };
+}
+
+test("a suggestion samples the finished turn at low effort without MCP servers, and changes nothing else", async () => {
+  const h = sampling();
+  assert.deepEqual(await h.ask(), { text: SAMPLE.text, usage: { inputTokens: 1_000, cachedInputTokens: 900, outputTokens: 20, model: "gpt",
+    pricingContext: { requestInputTokens: 1_000, serviceTier: "fast" } } });
+  assert.deepEqual(h.requests, [{ method: "thread/sample", params: { threadId: "thread", expectedTurnId: "turn-1", prompt: "predict",
+    effort: "low", disableMcp: true, threadSource: "wollipog_prompt_suggestion" } }]);
+  assert.deepEqual([h.events, h.stderr, h.driver.agentTurnId()], [[], [], "turn-1"]);
+});
+
+test("a suggestion needs Codex 0.179.0 on the running server, and is never made for a review", async () => {
+  for (const [identity, supported] of [["wollipog/0.178.9 (Linux)", false], ["wollipog/0.179.0 (Linux)", true], ["wollipog/0.180.1 (Linux)", true],
+    ["codex-test", false], ["unknown", false]] as const) {
+    const h = sampling(undefined, {}, identity);
+    assert.equal(h.driver.canRequestPromptSuggestion(), supported, identity);
+    if (!supported) assert.deepEqual([await h.ask(), h.requests], [{ text: null }, []], identity);
+  }
+  assert.equal(sampling(undefined, { review: { harness: "codex" } as unknown as DriverOptions["review"] }).driver.canRequestPromptSuggestion(), false);
+});
+
+test("a server that lacks the method or answers in another shape is asked once", async () => {
+  const refuse = (error: unknown) => () => { throw error; };
+  for (const reply of [
+    refuse({ code: -32601, message: "method not found" }),
+    refuse({ code: -32600, message: "Invalid request: unknown variant `thread/sample`, expected one of `initialize`" }),
+    refuse({ code: -32600, message: "Invalid request: missing field `turnId`" }),
+    refuse({ code: -32600, message: "thread/sample requires experimentalApi capability" }),
+    refuse({ code: -32602, message: "invalid params" }),
+    () => null, () => ({}), () => ({ ...SAMPLE, text: undefined }), () => ({ ...SAMPLE, text: { value: "x" } }),
+    () => ({ ...SAMPLE, sourceTurnId: undefined }), () => ({ ...SAMPLE, inputTokens: "1000" }), () => ({ ...SAMPLE, outputTokens: undefined }),
+  ]) {
+    const h = sampling(reply);
+    await assert.rejects(h.ask());
+    assert.equal(h.driver.canRequestPromptSuggestion(), false);
+    assert.deepEqual([await h.ask(), h.requests.length, h.events], [{ text: null }, 1, []]);
+  }
+});
+
+test("a request Codex understood and declined does not turn suggestions off", async () => {
+  for (const error of [{ code: -32600, message: "sample source turn must be the latest finished turn" }, { code: -32603, message: "stream error" }]) {
+    const h = sampling(() => { throw error; });
+    await assert.rejects(h.ask());
+    assert.equal(h.driver.canRequestPromptSuggestion(), true);
+  }
+});
+
+test("a null answer still counts its tokens, unreported tokens count nothing, and another turn's answer is dropped", async () => {
+  const usage = async (sample: object) => await sampling(() => ({ ...SAMPLE, ...sample })).ask();
+  assert.equal((await usage({ text: null })).usage!.inputTokens, 1_000);
+  assert.deepEqual(await usage({ inputTokens: null, cachedInputTokens: null, outputTokens: null }), { text: SAMPLE.text });
+  const other = await usage({ sourceTurnId: "turn-0" });
+  assert.deepEqual([other.text, other.usage!.outputTokens], [null, 20]);
+});
+
+test("withdrawing a suggestion cancels its request by id, and the next turn does not wait for either", async () => {
+  let answer!: (error: unknown) => void;
+  const h = sampling(() => new Promise((_resolve, reject) => { answer = reject; }));
+  const abort = new AbortController();
+  const asked = h.ask(abort.signal);
+  abort.abort();
+  assert.deepEqual(h.requests.at(-1), { method: "thread/sample/cancel", params: { requestId: 7 } });
+  void h.driver.prompt("next", []);
+  await waitForCondition(() => h.requests.some(({ method }) => method === "turn/start"));
+  answer({ code: -32603, message: "sample canceled" });
+  await assert.rejects(asked);
+  assert.equal(h.driver.canRequestPromptSuggestion(), true);
+  assert.equal(h.requests.filter(({ method }) => method === "thread/sample/cancel").length, 1);
+});
+
+test("whether background work is over is the server's answer, and never yes without a server to ask", async () => {
+  const h = sampling();
+  h.internals.cb.onProviderActivity = () => {};
+  h.internals.peer.requestWithDeadline = async () => ({ data: [] });
+  assert.equal(await h.driver.providerActivitySettled(), false);
+  assert.equal(await h.driver.providerActivitySettled(AbortSignal.abort()), true, "the caller's signal reaches the check");
+  h.internals.peer = null;
+  assert.equal(await h.driver.providerActivitySettled(), true);
+});
+
+test("a suggestion already withdrawn, or asked for while a turn runs, sends nothing", async () => {
+  const h = sampling();
+  const abort = new AbortController(); abort.abort();
+  assert.deepEqual(await h.ask(abort.signal), { text: null });
+  h.internals.promptBusy = true;
+  assert.deepEqual(await h.ask(), { text: null });
+  assert.deepEqual(h.requests, []);
+});

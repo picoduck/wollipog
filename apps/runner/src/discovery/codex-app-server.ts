@@ -8,6 +8,8 @@ import { classifyCodexSandboxProbe, codexSandboxProbeCommand } from "../codex-sa
 export const MIN_VERIFIED_CODEX_APP_SERVER_VERSION = "0.147.0";
 export const MIN_VERIFIED_CODEX_SESSION_NAMING_VERSION = "0.149.1";
 export const MIN_VERIFIED_CODEX_ORCHESTRATOR_APPROVAL_VERSION = "0.154.0";
+/** The experimental `thread/sample` that suggested follow-ups use (#5539). */
+export const MIN_VERIFIED_CODEX_THREAD_SAMPLE_VERSION = "0.179.0";
 /** Oldest build whose generated schema has been verified to expose the complete device-code flow. */
 export const MIN_VERIFIED_CODEX_DEVICE_LOGIN_VERSION = "0.155.1";
 export const CODEX_APP_SERVER_CONTRACT_FINGERPRINT = "codex-app-server-v2-skill-rows-2026-09-24";

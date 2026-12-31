@@ -1,6 +1,8 @@
 import { OWNER_CONFIRMATION_NOTICE_PREFIX, type PromptSessionMessage, type WollipogPromptOrigin } from "@wollipog/protocol";
 import { AUTOMATIC_TURN_RESTART_CANCELLED_REASON, isAgentQuestionPreference } from "@wollipog/protocol";
-import { normalizePromptSuggestion, type PromptSuggestion } from "@wollipog/protocol";
+import { normalizePromptSuggestion, type PromptSuggestion, type PromptSuggestionReadyMessage } from "@wollipog/protocol";
+import { parsePromptSuggestionAnswer, PROMPT_SUGGESTION_PROMPT, PROMPT_SUGGESTION_TIMEOUT_MS } from "./prompt-suggestion-request.js";
+import type { RpcError } from "./jsonrpc.js";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, managedWorktreeUnsupportedReason, type AcpMcpStdioServer } from "@wollipog/protocol";
 import { isProviderCapacityFailure, PROVIDER_RETRY_CONTINUATION } from "./provider-turn-retry.js";
 import { artifactGuidance } from "./artifact-guidance.js";
@@ -140,6 +142,7 @@ import {
   isPromptImageReference,
   isWorkspaceReference,
   promptImageCount,
+  PROMPT_SUGGESTION_USAGE_PARENT,
   PROTOCOL_VERSION,
   providerSupportsConversationFork,
   queueHoldReason,
@@ -189,6 +192,7 @@ import type {
   DriverOptions,
   DriverSteerResult,
   DriverSubscriptionUsageUpdate,
+  PromptSuggestionUsage,
   StopReason,
 } from "./drivers/driver.js";
 import { AcpLaunchRefusedError } from "./acp-compatibility.js";
@@ -295,6 +299,7 @@ import {
   SessionStore,
   isAdoptedSession,
   metaToSnapshot,
+  withoutSuggestions,
   type BackgroundJobEnd,
   type BackgroundJobEndActor,
   type BackgroundJobEndReason,
@@ -936,6 +941,12 @@ interface ActiveSession {
   /** The provider's suggested next message after the turn it names (#5536): the current turn, whose
    * diff may still be being recorded, or `lastNormallyCompletedTurnId`. Only ever in memory. */
   promptSuggestion?: PromptSuggestion;
+  /** A person's own message or answer started the current turn, or the one that finished last (#5539). */
+  turnStartedByPerson?: boolean;
+  /** The suggestion being asked for after `turnId`, until its answer or anything that withdraws it. */
+  suggestionRequest?: { turnId: string; abort: AbortController; offered?: true; asked?: true };
+  /** The last turn a provider was asked for a suggestion after. It is never asked twice. */
+  suggestionAskedTurnId?: string;
   /** Managed jobs owned by the currently dequeued runner continuation. */
   currentBackgroundJobIds?: string[];
   backgroundPromptAccepted?: boolean;
@@ -2124,6 +2135,8 @@ export class SessionManager {
   private readonly publishedWorktreeSwitches = new Map<string, SessionWorktreeSwitchView>();
   /** The prompt suggestion each session last offered (#5536), so each edge is sent once. */
   private readonly publishedPromptSuggestions = new Map<string, PromptSuggestion>();
+  /** Ids of prompts a person sent, oldest first (#5539). One forgotten here only counts as automatic. */
+  private readonly personPrompts = new Set<string>();
   /** When a hold began (#1778). A turn in between — one the provider starts on its own, or a
    * continuation that crosses the barrier — interrupts the published hold but not the wait, so the
    * bound keeps counting from here rather than restarting. It starts only once a hold exists, so a
@@ -5232,6 +5245,7 @@ export class SessionManager {
     if (releaseLease) this.releaseActiveWorktreeLease(active);
     const deleted = this.active.delete(sessionId);
     if (deleted) {
+      this.cancelSuggestionRequest(active);
       if (active.providerActivity && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerBackgroundActivity")) {
         const current = this.store.readMeta(sessionId);
         if (current) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(current) });
@@ -8606,6 +8620,8 @@ export class SessionManager {
         this.store.patchMeta(m.sessionId, { status: "input_required" });
       } else if (terminal) {
         if (reconciled.pendingApproval) this.store.patchMeta(m.sessionId, { pendingApproval: null });
+        // The runner stopped between ending this session and reporting its last suggestions (#5539).
+        this.reportSuggestionUsage(m.sessionId);
       } else if (pendingRequests(reconciled.pendingApproval).some((request) => request.ownerToolUseId)) {
         // The parent conversation's resume coordinate cannot resume an exact child callback.
         // Preserve child questions for inspection/dismissal, but never offer parent continuation.
@@ -9717,7 +9733,9 @@ export class SessionManager {
       tokensIn: retainAccounting ? (prior?.tokensIn ?? 0) : 0,
       tokensOut: retainAccounting ? (prior?.tokensOut ?? 0) : 0,
       ratePricedUsage: retainAccounting ? prior?.ratePricedUsage : [],
+      ...(retainAccounting && prior?.promptSuggestionUsage ? { promptSuggestionUsage: prior.promptSuggestionUsage } : {}),
       acknowledgedCostUsd: retainAccounting ? prior?.acknowledgedCostUsd : undefined,
+      acknowledgedSuggestionCost: retainAccounting ? prior?.acknowledgedSuggestionCost : undefined,
       contextTokensUsed: priorResumeId ? prior?.contextTokensUsed : undefined,
       contextWindow: priorResumeId ? prior?.contextWindow : undefined,
       costUsd: retainAccounting ? (prior?.costUsd ?? 0) : 0,
@@ -9802,7 +9820,9 @@ export class SessionManager {
           meta.tokensIn = latest.tokensIn;
           meta.tokensOut = latest.tokensOut;
           meta.ratePricedUsage = latest.ratePricedUsage;
+          meta.promptSuggestionUsage = latest.promptSuggestionUsage;
           meta.acknowledgedCostUsd = latest.acknowledgedCostUsd;
+          meta.acknowledgedSuggestionCost = latest.acknowledgedSuggestionCost;
           meta.costReconciliationRevision = latest.costReconciliationRevision;
           meta.costReconciliationDeltaUsd = latest.costReconciliationDeltaUsd;
           meta.costReconciliationIdentity = latest.costReconciliationIdentity;
@@ -10575,8 +10595,9 @@ export class SessionManager {
       durable?.failed("prompt queue is full", "QUEUE_FULL");
     } else if (initialPrompt || (initialImages && initialImages.length)) {
       if (priorResumeId) this.handoffResumeLockToTurn(spec.sessionId, launchGeneration);
+      // An automation's launch gets no suggestion until a person writes, so any other launch is a person's.
       if (!this.prompt(spec.sessionId, initialPrompt ?? "", initialImages ?? [], undefined, undefined, durable,
-        false, undefined, false, undefined, undefined, undefined, false, true)) {
+        false, undefined, false, undefined, undefined, this.personPromptId(durable), false, true)) {
         return false;
       }
     } else {
@@ -12506,6 +12527,7 @@ export class SessionManager {
           const live = this.active.get(sessionId);
           if (!live || live.client !== client || !!live.providerActivity === running) return;
           live.providerActivity = running;
+          this.syncPromptSuggestion(sessionId);
           if (!runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "providerBackgroundActivity")) return;
           const current = this.store.readMeta(sessionId);
           if (current) this.send({ type: "session_runtime_updated", snapshot: this.snapshot(current) });
@@ -13602,9 +13624,17 @@ export class SessionManager {
     this.nextQueueOrdinalBySession.delete(sessionId);
   }
 
+  /** The id a person's prompt is queued under, which becomes its turn's id. */
+  private personPromptId(durable?: DurableCommandLifecycle): string {
+    const id = durable?.commandId ?? randomUUID();
+    this.personPrompts.add(id);
+    if (this.personPrompts.size > 1_000) this.personPrompts.delete(this.personPrompts.values().next().value!);
+    return id;
+  }
+
   promptFromControlPlane(command: PromptSessionMessage, durable?: DurableCommandLifecycle): boolean {
     return this.prompt(command.sessionId, command.text, command.images, command.slashCommand, command.config,
-      durable, false, undefined, false, undefined, undefined, undefined,
+      durable, false, undefined, false, undefined, undefined, command.personMessage ? this.personPromptId(durable) : undefined,
       Boolean(durable && (command.campaignContinuation || command.reviewContinuation)), false, false, command.promptOrigin);
   }
 
@@ -15214,22 +15244,147 @@ export class SessionManager {
     this.syncPromptSuggestion(sessionId);
   }
 
-  /** The suggestion a dashboard may show now: its turn is the one that last completed normally, and
-   * the session is idle with nothing running, queued, awaiting an answer, or about to relaunch it. */
+  /** The suggestion a dashboard may show now: its turn is the one a suggestion may follow. */
   private currentPromptSuggestion(sessionId: string): PromptSuggestion | undefined {
     const entry = this.active.get(sessionId);
-    if (!entry?.promptSuggestion || entry.promptSuggestion.id !== entry.lastNormallyCompletedTurnId ||
+    return entry?.promptSuggestion && entry.promptSuggestion.id === this.suggestibleTurn(sessionId, entry)
+      ? entry.promptSuggestion : undefined;
+  }
+
+  /** The turn a suggestion may follow now: the one that last completed normally, while the session is
+   * idle with nothing running, queued, held, awaiting an answer, or about to relaunch it. */
+  private suggestibleTurn(sessionId: string, entry: ActiveSession): string | undefined {
+    if (!entry.lastNormallyCompletedTurnId || entry.governanceTripped || entry.controlPlaneHold ||
         entry.running || entry.providerInitiatedTurnActive || entry.queue.length || this.reservedPromotions(entry).size ||
         entry.pendingWorktreeRebind || entry.pendingProviderAccountSwitch || entry.pendingLocationSwitch ||
         !this.promptSuggestionsEnabled(sessionId) || this.projectMemoryChanged(sessionId, entry) ||
         (!entry.retiredWorktreeRebindFailed && !this.retiredBindWaitsForLiveWork(sessionId, entry) &&
           this.boundWorktreeRetired(sessionId, entry))) return undefined;
     const meta = this.store.readMeta(sessionId)!;
-    return meta.status === "idle" && !pendingRequests(meta.pendingApproval).length ? entry.promptSuggestion : undefined;
+    return meta.status === "idle" && !pendingRequests(meta.pendingApproval).length ? entry.lastNormallyCompletedTurnId : undefined;
   }
 
-  /** Publish both edges of a prompt suggestion, each once. */
+  /** The turn to ask a provider for a suggestion after (#5539). One that started by itself has to leave
+   * no background work: whatever is still running would soon start another turn. */
+  private turnToSuggestAfter(sessionId: string, entry: ActiveSession): string | undefined {
+    if (!entry.client.canRequestPromptSuggestion?.() || entry.suggestionAskedTurnId === entry.lastNormallyCompletedTurnId &&
+        !entry.suggestionRequest || !runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")) return undefined;
+    const turnId = this.suggestibleTurn(sessionId, entry);
+    if (!turnId) return undefined;
+    const meta = this.store.readMeta(sessionId)!;
+    // The control plane can't check a budget against usage it has not been told about.
+    if (!entry.suggestionRequest && meta.promptSuggestionUsage?.length) return undefined;
+    if (entry.turnStartedByPerson) return turnId;
+    // Work whose provider is gone never starts a turn by itself.
+    const ownWork = !meta.orphanedWork && meta.backgroundWorkState !== "orphaned" &&
+      (!!meta.backgroundWorkState || !!meta.pendingBackgroundTaskIds?.length ||
+        !!meta.backgroundJobs?.some((job) => !job.terminalStatus));
+    return entry.providerActivity || ownWork ? undefined : turnId;
+  }
+
+  private cancelSuggestionRequest(entry: ActiveSession): void {
+    const request = entry.suggestionRequest;
+    entry.suggestionRequest = undefined;
+    request?.abort.abort();
+  }
+
+  /** Start asking for a suggestion once its turn qualifies, and cancel it as soon as it does not. */
+  private syncSuggestionRequest(sessionId: string): void {
+    const entry = this.active.get(sessionId);
+    if (!entry || !entry.suggestionRequest && !entry.lastNormallyCompletedTurnId) return;
+    const turnId = this.turnToSuggestAfter(sessionId, entry);
+    if (entry.suggestionRequest?.turnId === turnId) return;
+    this.cancelSuggestionRequest(entry);
+    if (!turnId) return;
+    const request: NonNullable<ActiveSession["suggestionRequest"]> = { turnId, abort: new AbortController() };
+    entry.suggestionRequest = request;
+    void this.offerSuggestionRequest(sessionId, entry, request).catch((error) =>
+      this.log(`prompt suggestion check failed for ${sessionId}: ${errText(error)}`));
+  }
+
+  /** Tell the control plane a request is ready. It alone knows every budget and the child sessions. */
+  private async offerSuggestionRequest(sessionId: string, entry: ActiveSession, request: NonNullable<ActiveSession["suggestionRequest"]>): Promise<void> {
+    // Whatever settled the turn finishes first, so its status reaches the control plane before this.
+    await Promise.resolve();
+    if (!entry.turnStartedByPerson && await entry.client.providerActivitySettled?.(request.abort.signal)) {
+      // `onProviderActivity` tries again once that work ends. A withdrawn offer ends here too.
+      if (entry.suggestionRequest === request) entry.suggestionRequest = undefined;
+      return;
+    }
+    if (entry.suggestionRequest !== request) return;
+    request.offered = true;
+    this.send(this.suggestionReady(sessionId, entry, request.turnId));
+  }
+
+  private suggestionReady(sessionId: string, entry: ActiveSession, turnId: string): PromptSuggestionReadyMessage {
+    return { type: "prompt_suggestion_ready", sessionId, turnId, automatic: !entry.turnStartedByPerson };
+  }
+
+  /** The control plane allows the request offered for this turn. It is made once, and never retried. */
+  requestPromptSuggestion(sessionId: string, turnId: string): void {
+    const entry = this.active.get(sessionId);
+    const request = entry?.suggestionRequest;
+    if (!entry || !request?.offered || request.turnId !== turnId || request.asked) return;
+    // A canceled request answered since the offer: the control plane said yes without knowing its usage.
+    if (this.store.readMeta(sessionId)?.promptSuggestionUsage?.length) return this.cancelSuggestionRequest(entry);
+    request.asked = true;
+    entry.suggestionAskedTurnId = turnId;
+    const { client } = entry;
+    const { signal } = request.abort;
+    const limit = setTimeout(() => request.abort.abort(), PROMPT_SUGGESTION_TIMEOUT_MS);
+    limit.unref();
+    void Promise.resolve().then(() => client.requestPromptSuggestion!({ prompt: PROMPT_SUGGESTION_PROMPT, signal })).then((answer) => {
+      if (answer.usage) this.recordSuggestionUsage(sessionId, answer.usage);
+      const text = signal.aborted ? null : parsePromptSuggestionAnswer(answer.text);
+      if (text) this.onPromptSuggestion(sessionId, client, text, turnId);
+    }, (error) => {
+      // Never the provider's own words, which may quote the conversation.
+      if (!signal.aborted) this.log(JSON.stringify({ event: "prompt_suggestion_failed", sessionId,
+        supported: client.canRequestPromptSuggestion?.() === true,
+        ...(typeof (error as RpcError)?.code === "number" ? { code: (error as RpcError).code } : {}) }));
+    }).catch((error) => this.log(`prompt suggestion failed for ${sessionId}: ${errText(error)}`))
+      .finally(() => {
+        clearTimeout(limit);
+        if (entry.suggestionRequest === request) entry.suggestionRequest = undefined;
+      });
+  }
+
+  /** Counts a request's usage without letting it stop a session: the control plane re-checks every budget
+   * when a turn ends or an idle session reports, so it waits for a turn's own next usage, whose record
+   * carries it (`emitEvent`), or for the session's end. */
+  private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage): void {
+    const meta = this.store.readMeta(sessionId);
+    if (!meta) return;
+    this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, id: randomUUID(), at: Date.now() }] });
+    this.store.flush(sessionId);
+    if (isTerminal(meta.status)) this.reportSuggestionUsage(sessionId);
+  }
+
+  private reportSuggestionUsage(sessionId: string): void {
+    if (this.active.get(sessionId)?.historyIntegrityFailure) return;
+    try {
+      const promptSuggestions = this.store.readMeta(sessionId)?.promptSuggestionUsage;
+      if (!promptSuggestions?.length) return;
+      // Not `emitEvent`: that fails the session when a write fails, and this one can wait.
+      const stored = this.store.appendEvent(sessionId, { kind: "token_usage", parentToolUseId: PROMPT_SUGGESTION_USAGE_PARENT, promptSuggestions });
+      if (!stored) return;
+      this.send({ type: "session_event", sessionId, payload: stored.payload, seq: stored.seq, ts: stored.ts });
+      this.clearReportedSuggestions(sessionId);
+    } catch (error) {
+      // No other session's startup may fail with it.
+      this.log(`prompt suggestion usage could not be reported for ${sessionId}: ${errText(error)}`);
+    }
+  }
+
+  /** Only once history holds them. A crash before this repeats them, and each counts once by its `id`. */
+  private clearReportedSuggestions(sessionId: string): void {
+    this.store.patchMeta(sessionId, { promptSuggestionUsage: undefined });
+    this.store.flush(sessionId);
+  }
+
+  /** Publish both edges of a prompt suggestion, each once, and ask for one when it is time. */
   private syncPromptSuggestion(sessionId: string): void {
+    this.syncSuggestionRequest(sessionId);
     const next = this.currentPromptSuggestion(sessionId);
     const published = this.publishedPromptSuggestions.get(sessionId);
     if (published?.id === next?.id && published?.text === next?.text) return;
@@ -15239,12 +15394,16 @@ export class SessionManager {
     this.send({ type: "session_prompt_suggestion", sessionId, suggestion: next ?? null });
   }
 
-  /** A reconnected control plane holds no suggestions, so only one that still holds is offered again. */
-  republishPromptSuggestion(sessionId: string): Extract<RunnerToControlPlane, { type: "session_prompt_suggestion" }> | null {
+  /** A reconnected control plane holds no suggestions, so only one that still holds is offered again,
+   * or else the request that still waits for its answer. */
+  republishPromptSuggestion(sessionId: string): Extract<RunnerToControlPlane, { type: "session_prompt_suggestion" | "prompt_suggestion_ready" }> | null {
     const suggestion = this.currentPromptSuggestion(sessionId);
     if (!suggestion) {
       this.publishedPromptSuggestions.delete(sessionId);
-      return null;
+      const entry = this.active.get(sessionId);
+      const request = entry?.suggestionRequest;
+      return entry && request?.offered && !request.asked && runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")
+        ? this.suggestionReady(sessionId, entry, request.turnId) : null;
     }
     this.publishedPromptSuggestions.set(sessionId, suggestion);
     return { type: "session_prompt_suggestion", sessionId, suggestion };
@@ -16586,6 +16745,8 @@ export class SessionManager {
           this.publishAssistantThreadHealth(sessionId);
         }
         entry.activeTurnId = next.id;
+        entry.turnStartedByPerson = this.personPrompts.has(next.id) || !!next.sessionCommand ||
+          (!!next.recoveredQuestion && !next.recoveredQuestion.resolvedByParentSessionId);
         this.forgetCompletedTurn(sessionId, entry);
         entry.activeTurnSupersededByProviderWakeup = false;
         this.emitQueue(sessionId); // it just left the queue and is about to run
@@ -20905,7 +21066,9 @@ export class SessionManager {
         tokensOut: 0,
         costUsd: 0,
         ratePricedUsage: [],
+        promptSuggestionUsage: undefined,
         acknowledgedCostUsd: undefined,
+        acknowledgedSuggestionCost: undefined,
         costReconciliationRevision: undefined,
         costReconciliationDeltaUsd: undefined,
         costReconciliationIdentity: undefined,
@@ -21213,6 +21376,9 @@ export class SessionManager {
       costUsd = Math.max(costUsd, adjusted);
     }
     const updated = this.store.patchMeta(sessionId, { costUsd, acknowledgedCostUsd,
+      // An older control plane's price still includes what a newer one counted, and cannot say so (#5539).
+      acknowledgedSuggestionCost: runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "promptSuggestionRequests")
+        ? { priceUsd: acknowledgedCostUsd, costUsd: coordinate?.promptSuggestionCostUsd ?? 0 } : undefined,
       ...(revision !== undefined ? { costReconciliationRevision: revision } : {}),
       ...(correctionDeltaUsd !== undefined ? { costReconciliationDeltaUsd: correctionDeltaUsd } : {}),
       ...(identity !== undefined ? { costReconciliationIdentity: identity } : {}),
@@ -24034,7 +24200,7 @@ export class SessionManager {
     dispatch: import("@wollipog/protocol").CampaignBudgetDispatch,
   ): import("@wollipog/protocol").CampaignBudgetUsageCheckpoint {
     return { generation: dispatch.generation, historyEpoch: this.snapshot(meta).historyEpoch ?? 0,
-      throughSeq: meta.seq, costUsd: meta.costUsd };
+      throughSeq: meta.seq, costUsd: withoutSuggestions(meta, meta.costUsd) };
   }
 
   /**
@@ -24295,6 +24461,7 @@ export class SessionManager {
   ): void {
     const latchedBeforeFlush = this.active.get(sessionId)?.historyIntegrityFailure;
     this.flushTextDeltas(sessionId);
+    if (isTerminal(status)) this.reportSuggestionUsage(sessionId);
     // A flush that latched a history failure has already published the failed status; a status
     // computed before it must not overwrite that.
     if (!latchedBeforeFlush && this.active.get(sessionId)?.historyIntegrityFailure && status !== "failed") return;
@@ -24517,13 +24684,20 @@ export class SessionManager {
       // Persist to the box store (the source of truth) and stamp the runner-owned seq/ts onto the
       // live message so every dashboard's cache agrees. No lifecycle caller may observe a rejected
       // append: a complete-history failure is latched and contained to this session here.
-      const stored = this.store.appendEvent(sessionId, identifiedPayload);
+      // One record for both, so every budget is checked once, against the whole cost (#5539). When only the
+      // turn's own part can be written, the suggestions wait for its next one.
+      const promptSuggestions = identifiedPayload.kind === "token_usage" && (!identifiedPayload.parentToolUseId || identifiedPayload.independentUsage === true)
+        ? this.store.readMeta(sessionId)?.promptSuggestionUsage : undefined;
+      const stored = promptSuggestions?.length && identifiedPayload.kind === "token_usage"
+        ? this.store.appendEventOr(sessionId, { ...identifiedPayload, promptSuggestions }, identifiedPayload)
+        : this.store.appendEvent(sessionId, identifiedPayload);
       if (!stored) throw new Error("session metadata disappeared before history append");
       if (assistantErrorId && entry) entry.assistantTurnErrorId = assistantErrorId;
       try {
         // Relay what was stored: the store may have shortened an oversized record (#4288).
         this.accrueMeta(sessionId, stored.payload);
         this.send({ type: "session_event", sessionId, payload: stored.payload, seq: stored.seq, ts: stored.ts });
+        if (stored.payload.kind === "token_usage" && stored.payload.promptSuggestions) this.clearReportedSuggestions(sessionId);
       } catch (relayError) {
         // The authoritative append already committed. Do not misclassify a best-effort metadata or
         // transport failure as corrupt history, and never throw it through a driver callback; the
@@ -26050,6 +26224,7 @@ export class SessionManager {
     if (!updated?.backgroundWorkState) this.resumeDeferredHandoff(sessionId);
     // The work a deferred handoff waits on changed: the hold's counts follow, or it ends.
     this.syncQueueHold(sessionId);
+    this.syncPromptSuggestion(sessionId);
   }
 
   private mergeDurableBackgroundJobs(
@@ -27077,6 +27252,7 @@ export class SessionManager {
       live.providerInitiatedTurnId = turnId;
       live.providerInitiatedRequestIds = new Set();
       live.providerInitiatedTurnCancelled = rejectedOnStart;
+      live.turnStartedByPerson = false;
       this.forgetCompletedTurn(sessionId, live);
       if (live.running) live.activeTurnSupersededByProviderWakeup = true;
     } else {
@@ -28864,7 +29040,8 @@ export class SessionManager {
       const m = this.store.readMeta(sessionId);
       if (!m) return;
       // Rate-priced usage keeps its cache buckets, so a snapshot covering it is priced exactly (#3111).
-      const ratePricedUsage = Array.isArray(m.ratePricedUsage) ? accrueRatePricedUsage(m.ratePricedUsage, payload) : m.ratePricedUsage;
+      const ratePricedUsage = Array.isArray(m.ratePricedUsage)
+        ? accrueRatePricedUsage(m.ratePricedUsage, payload) : m.ratePricedUsage;
       this.store.patchMeta(sessionId, {
         tokensIn: m.tokensIn + (payload.inputTokens ?? 0),
         tokensOut: m.tokensOut + (payload.outputTokens ?? 0),

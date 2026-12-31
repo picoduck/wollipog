@@ -31,7 +31,8 @@ import {
   resolveNativeClaudeGitBash,
   unavailableClaudeCode,
 } from "./claude-code.js";
-import { probeNativeCodexAppServer, probeWslCodexAppServer, unavailableCodexAppServer } from "./codex-app-server.js";
+import { MIN_VERIFIED_CODEX_THREAD_SAMPLE_VERSION, probeNativeCodexAppServer, probeWslCodexAppServer, unavailableCodexAppServer,
+  versionAtLeast } from "./codex-app-server.js";
 import type { CodexVerifications } from "./codex-verifications.js";
 import { discoverAgentModels, type AgentModelDiscovery } from "./models.js";
 import { checkHarnessUpdate } from "./harness-updates.js";
@@ -349,13 +350,15 @@ function withSlashCommands(driver: AgentDriverKind, slashCommands: AgentSlashCom
  * driver-name assumption. A supported Codex App Server hands an MCP tool's image content to the
  * model as image input (reviewed end to end while dogfooding #1492); whether a given model accepts
  * it is that model's own `inputModalities`. */
-function verifiedCodexAppServerCapabilities(
+export function verifiedCodexAppServerCapabilities(
   slashCommands: AgentSlashCommand[],
   compatibility: NonNullable<AgentDefinition["codexAppServer"]>,
 ): AgentCapabilities | undefined {
   const caps = withSlashCommands("codex-app-server", slashCommands);
   return caps && compatibility.status === "supported"
-    ? { ...caps, supportsSteering: true, imageToolResults: true }
+    ? { ...caps, supportsSteering: true, imageToolResults: true,
+        ...(versionAtLeast(compatibility.installedVersion ?? "", MIN_VERIFIED_CODEX_THREAD_SAMPLE_VERSION)
+          ? { supportsPromptSuggestions: true } : {}) }
     : caps;
 }
 
@@ -373,10 +376,10 @@ function withoutConfiguredProviderAttestations(agent: AgentDefinition): AgentDef
     ? { ...withoutAccounting, codexAppServer: verifiedCodexAppServer as typeof codexAppServer }
     : withoutAccounting);
   if ((agent.driver !== "codex-app-server" && agent.driver !== "claude-code" && agent.driver !== "pi") ||
-      !unattested.capabilities?.supportsSteering) {
+      !(unattested.capabilities?.supportsSteering || unattested.capabilities?.supportsPromptSuggestions)) {
     return unattested;
   }
-  const { supportsSteering: _unverified, ...capabilities } = unattested.capabilities;
+  const { supportsSteering: _unverified, supportsPromptSuggestions: _unverifiedSuggestions, ...capabilities } = unattested.capabilities;
   return { ...unattested, capabilities };
 }
 
@@ -1190,6 +1193,9 @@ export function mergeAgents(
                 slashCommands: d.capabilities?.slashCommands ?? c.capabilities.slashCommands,
                 ...(d.codexAppServer?.status === "supported" && d.capabilities?.supportsSteering
                   ? { supportsSteering: true as const }
+                  : {}),
+                ...(d.codexAppServer?.status === "supported" && d.capabilities?.supportsPromptSuggestions
+                  ? { supportsPromptSuggestions: true as const }
                   : {}),
                 ...(sameInstallation && d.codexAppServer?.status === "supported" && d.capabilities?.imageToolResults
                   ? { imageToolResults: true as const }

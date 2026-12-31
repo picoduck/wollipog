@@ -8290,10 +8290,14 @@ test("history columns/index migrate additively and an unknown epoch adopts witho
     initial.close();
 
     const legacy = new DatabaseSync(path);
+    legacy.exec("DROP TRIGGER usage_uncounted_suggestion_event");
     legacy.exec("DROP INDEX idx_session_events_runner_seq");
     legacy.exec("ALTER TABLE session_events DROP COLUMN runner_seq");
     legacy.exec("ALTER TABLE sessions DROP COLUMN runner_history_epoch");
     legacy.exec("ALTER TABLE sessions DROP COLUMN runner_history_tail_seq");
+    // A migration that renames a table runs before those columns are back (#5539).
+    legacy.exec(`ALTER TABLE session_naming_preferences RENAME TO naming_now;
+      CREATE TABLE session_naming_preferences AS SELECT * FROM naming_now; DROP TABLE naming_now`);
     legacy.close();
 
     const upgraded = ControlPlaneDb.open(path);
