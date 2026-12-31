@@ -1916,6 +1916,10 @@ export function createApiClient(transport: ApiTransport) {
       body: JSON.stringify({ force }),
     }),
 
+  changeDisconnectMode: (boxId: string, background: boolean, when: "now" | "idle" | "cancel") =>
+    req<{ ok: true }>(`/api/boxes/${encodeURIComponent(boxId)}/disconnect-mode`, {
+      method: "POST", body: JSON.stringify({ background, when }),
+    }),
   restartBoxRunner: (boxId: string, force = false) =>
     req<{ ok: true }>(`/api/boxes/${encodeURIComponent(boxId)}/restart-runner`, {
       method: "POST", body: JSON.stringify({ force }),

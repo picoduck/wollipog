@@ -533,7 +533,9 @@ if (sshState && runner) {
     createdAt: 1, deployedVersion: "0.42.0+fixture", triple: "x86_64-pc-windows-msvc",
     ...(sshState === "legacy" ? { runnerDataLayout: "legacy" as const, legacyDataAccountStatus: "unclaimed" as const } : {}),
   };
-  if (fixtureParams.has("background")) {
+  if (fixtureParams.has("background") || fixtureParams.has("supervised")) {
+    box.disconnectMode = fixtureParams.has("untilReboot") ? "until_reboot" : box.background ? "service" : "supervised";
+    if (fixtureParams.has("waiting")) box.modeChange = "waiting";
     runner.os = "linux";
     box.triple = "x86_64-unknown-linux-gnu";
   }

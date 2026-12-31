@@ -13,8 +13,7 @@ import { hashToken } from "../../control-plane/src/auth.js";
 import { backgroundTunnel, checkServiceSupport, ServiceUnavailable } from "../../control-plane/src/background-ssh.js";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import { PERSONAL_ORGANIZATION_ID } from "../../control-plane/src/identity.js";
-import { contentAddressedRunnerPath, managedBoxRunnerDataDir } from "../../control-plane/src/box-orchestrator.js";
-import { makeManagedBoxRunnerCredentialIssuer } from "../../control-plane/src/runner-credentials.js";
+import { contentAddressedRunnerPath, managedBoxRunnerDataDir, runnerAssetNames, tripleFromUname } from "../../control-plane/src/box-orchestrator.js";
 import { skipLoopbackSsh, startLoopbackSsh, stopProcess } from "../../control-plane/test-support/loopback-sshd.js";
 import { transportRunnerEnvironment } from "./fixtures/transport-runner-environment.js";
 import { ProviderHomeLeaseRegistry } from "./provider-home-lease.js";
@@ -53,10 +52,12 @@ echo '{"ok":true,"installed":false,"running":false}'
     await assert.rejects(checkServiceSupport(cfg, "./runner", 12345),
       e => e instanceof ServiceUnavailable && /lacks background SSH/.test(e.message));
     writeFileSync(join(dir, "version"), "ssh-tunnel-v2");
+    await assert.rejects(checkServiceSupport(cfg, "./runner", 12345), ServiceUnavailable);
+    writeFileSync(join(dir, "version"), "ssh-auto-v1");
     await assert.rejects(checkServiceSupport(cfg, "./runner", 12345),
       e => e instanceof ServiceUnavailable && /refused Unix socket forwarding/.test(e.message));
     assert.deepEqual(readFileSync(join(dir, "calls"), "utf8").trim().split("\n"), [
-      "--version --background-ssh", "--version --background-ssh", "--ssh-service status " + boxId,
+      ...Array(3).fill("--version --background-ssh --automatic"), "--ssh-service status " + boxId,
     ]);
   } finally {
     process.env.PATH = original;
@@ -70,40 +71,64 @@ test("background SSH rejoins the same mock-agent runner after stop, kill and tun
   t.after(() => cleanup());
   const ssh = await startLoopbackSsh(t);
   const { dir, sshTarget, sshPort } = ssh;
-  const id = "box-" + randomBytes(4).toString("hex");
-  const socketDir = privateTunnelDirectory(id, process.getuid!());
-  mkdirSync(socketDir, { mode: 0o700 });
   const databasePath = join(dir, "plane.db");
   const db = ControlPlaneDb.open(databasePath);
   const owner = "fixture-owner";
   db.createDevice({ id: "fixture", name: "Test", tokenHash: hashToken(owner), now: Date.now() });
-  db.createBox({ boxId: id, runnerId: id, sshTarget, sshPort, runnerDataDir: managedBoxRunnerDataDir(id),
-    workspaces: [{ id: "home", name: "home", path: "." }], autoReconnect: true, now: Date.now() });
-  const { token, credential } = makeManagedBoxRunnerCredentialIssuer(db)(id);
-  // Substitute only the service manager. Require a read-only status call on each rejoin.
+  const instance = db.instanceId();
+  db.close();
+  // Pre-stage the release, but let real Add Machine, SSH preflight, installation,
+  // credential delivery and rejoin run. Only the user service manager is a fixture.
   const executable = `#!/bin/sh
-echo "$*" >> commands
-test "$*" = "--ssh-service status ${id}" || exit 1
-echo '{"ok":true,"installed":true,"running":true,"credentialId":"${credential.credentialId}"}'
+if test "$1" = --version; then echo ssh-auto-v1; exit 0; fi
+test "$1" = --ssh-service || exit 1
+case "$2" in
+  install)
+    test -f .agent-manager/credentials/"$4" && test "$4" = "$6" || exit 1
+    echo "$4" > credential ;;
+  start) touch running ;;
+  status) if test -e running; then echo "$*" >> commands; fi ;;
+  *) exit 1 ;;
+esac
+if test ! -e credential; then echo '{"ok":true,"installed":false,"running":false}'; exit 0; fi
+running=false
+if test -e running; then running=true; fi
+printf '{"ok":true,"installed":true,"running":%s,"credentialId":"%s"}' "$running" "$(cat credential)"
 `;
   const sha256 = createHash("sha256").update(executable).digest("hex");
   const binary = join(dir, contentAddressedRunnerPath(sha256));
   mkdirSync(dirname(binary), { recursive: true });
   writeFileSync(binary, executable, { mode: 0o700 });
-  db.bindBackgroundService(id, { lifecycle: true, port: sshPort, sha256, credentialId: credential.credentialId });
-  const binding = db.getBoxConfig(id)!;
-  const instance = db.instanceId();
-  const legacyPort = db.raw().prepare("SELECT ssh_port FROM boxes").get()?.ssh_port;
-  assert.equal(legacyPort, 0);
-  assert.throws(() => ssh.run(["-p", String(legacyPort), "--", sshTarget, "true"]), /Bad port/);
-  db.close();
+  const triple = tripleFromUname("Linux " + (process.arch === "arm64" ? "aarch64" : "x86_64"))!;
+  writeFileSync(join(dir, runnerAssetNames(triple)[0]), executable, { mode: 0o700 });
   writeFileSync(join(dir, "ssh"), `#!/bin/sh
 case " $* " in *" -R "*) echo $$ >> ${dir}/tunnels ;; esac
 exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
 `, { mode: 0o700 });
   const start = () => startControlPlaneProcess({ cwd, env: {
     ...transportRunnerEnvironment(dir), PATH: dir + ":" + process.env.PATH, CONTROL_PLANE_DB: databasePath,
+    WOLLIPOG_RUNNER_BIN_DIR: dir,
   } });
+  let cp: Awaited<ReturnType<typeof start>> | undefined = await start();
+  cleanup = () => cp!.stop();
+  const added = await fetch(cp.origin + "/api/boxes", { method: "POST",
+    headers: { authorization: "Bearer " + owner, "content-type": "application/json" },
+    body: JSON.stringify({ sshTarget, sshPort }) });
+  assert.equal(added.status, 201);
+  const { box: { boxId: id } } = await added.json() as { box: { boxId: string } };
+  const socketDir = privateTunnelDirectory(id, process.getuid!());
+  cleanup = async () => { await cp!.stop(); rmSync(socketDir, { recursive: true, force: true }); };
+  for (let i = 0; i < 300 && !existsSync(join(dir, "running")); i++) await delay(100);
+  assert.ok(existsSync(join(dir, "running")), cp.logs().slice(-1600));
+  const credential = { credentialId: readFileSync(join(dir, "credential"), "utf8").trim() };
+  const token = readFileSync(join(dir, ".agent-manager/credentials", credential.credentialId), "utf8").trim();
+  const check = ControlPlaneDb.open(databasePath);
+  const binding = check.getBoxConfig(id)!;
+  assert.equal(binding.service?.credentialId, credential.credentialId);
+  const legacyPort = check.raw().prepare("SELECT ssh_port FROM boxes").get()?.ssh_port;
+  assert.equal(legacyPort, 0);
+  assert.throws(() => ssh.run(["-p", String(legacyPort), "--", sshTarget, "true"]), /Bad port/);
+  check.close();
   const mock = join(dir, "mock.mjs");
   const turns = join(dir, "turns");
   const gate = join(dir, "gate");
@@ -147,14 +172,12 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
     return child;
   };
   let runner = launch();
-  let cp: Awaited<ReturnType<typeof start>> | undefined;
   cleanup = async () => {
     rmSync(gate, { force: true });
     if (cp) await cp.stop();
     await stopProcess(runner, "SIGTERM");
     rmSync(socketDir, { recursive: true, force: true });
   };
-  cp = await start();
   const api = async (path: string, body?: object) => {
     const response = await fetch(cp!.origin + "/api/" + path, { method: body ? "POST" : "GET",
       headers: { authorization: "Bearer " + owner, "content-type": "application/json" },
@@ -254,7 +277,8 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
       return history.includes("Done with " + mode);
     });
     assert.doesNotMatch(history, /session interrupted|turn_interrupted/i);
-    t.diagnostic(mode + " rejoined PID " + pid);
+    assert.equal(history.split("Done with " + mode).length - 1, 1);
+    t.diagnostic(id + " " + mode + " rejoined PID " + pid);
   }
   const pending = (await api(waiting)).session.pendingApproval;
   await api(waiting + "/approve", { requestId: pending.requestId, optionId: "allow" });
@@ -262,7 +286,7 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   assert.deepEqual(read(turns).trim().split("\n"), [
     "first", "ask permission", "stop", "runner-queued", "kill", "cold permission", "tunnel", "offline-message",
   ]);
-  assert.deepEqual(read(join(dir, "commands")).trim().split("\n"), Array(4).fill("--ssh-service status " + id));
+  assert.deepEqual(read(join(dir, "commands")).trim().split("\n"), Array(3).fill("--ssh-service status " + id));
   const reconnect = () => fetch(cp!.origin + "/api/boxes/" + id + "/reconnect", {
     method: "POST", headers: { authorization: "Bearer " + owner },
   });

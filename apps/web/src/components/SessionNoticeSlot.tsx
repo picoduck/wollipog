@@ -87,6 +87,7 @@ export interface SessionNoticeLead {
 
 /** Every entry's rank, in one table so the order is reviewed in one place (#1966). */
 export const SESSION_NOTICE_RANK = {
+  disconnectedRunner: 0,
   worktreeMissing: 1,
   historyQuarantine: 2,
   worktreeSetupFailed: 3,

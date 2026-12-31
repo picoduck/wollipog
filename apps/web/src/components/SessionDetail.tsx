@@ -5563,6 +5563,17 @@ function SessionDetailLoaded({
   const accountSwitchApplicable = sessionAccountSwitchApplicable(session);
   const accountSwitchSupported = runnerSupportsProtocol(runner?.protocolVersion, "sessionProviderAccountSwitch");
   const sessionNotices: SessionNoticeEntry[] = [...assistantSpendingNotices];
+  if (!runnerOnline && box?.background && !assistantThreadHealth) {
+    sessionNotices.push({
+      key: "disconnectedRunner", severity: "info", rank: SESSION_NOTICE_RANK.disconnectedRunner,
+      title: "Machine Disconnected",
+      render: ({ trailing, onDismiss }) => (
+        <Notice tone="info" title="Machine Disconnected" role="status" trailing={trailing} onDismiss={onDismiss}>
+          The agent may still be working. Activity will update when the machine reconnects.
+        </Notice>
+      ),
+    });
+  }
   const noticesBelowDock = assistantSpendingNotices.length > 0 || assistantThreadHealth !== undefined;
   const assistantHealth = assistantThreadHealth?.thread.health;
   const assistantTurnErrorId = assistantHealth?.turn?.errorId;

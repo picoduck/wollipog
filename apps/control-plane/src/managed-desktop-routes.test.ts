@@ -30,6 +30,15 @@ const identity: ManagedDesktopIdentity = {
 const challenge = Buffer.from("ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8", "base64url");
 const runnerId = "this-machine-2f5a7c9d";
 
+test("quit counts only local and supervised work, excluding background SSH even in a mixed list", () => {
+  const boxes = [{ runnerId: "tied" }, { runnerId: "service", background: true }];
+  const sessions = ["service", runnerId, "native", "tied"].map(id => ({
+    id, runnerId: id, status: "running", pendingApproval: null,
+  }));
+  assert.deepEqual(managedDesktopSessionsForRunner(() => sessions.slice(0, 1), runnerId, boxes), []);
+  assert.deepEqual(managedDesktopSessionsForRunner(() => sessions, runnerId, boxes).map(s => s.id), [runnerId, "tied"]);
+});
+
 function headers(domain = EXIT_RISK_REQUEST_DOMAIN) {
   return {
     [MANAGED_LAUNCH_ID_HEADER]: identity.launchId,

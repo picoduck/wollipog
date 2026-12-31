@@ -234,6 +234,7 @@ export interface MachineActions {
   settings: PageAction | null;
   /** ⋯ Machine Actions, in order (§9.1). */
   menu: PageMenuAction[];
+  canChangeMode?: boolean;
   /** The one lifecycle notice, or null (§13.2). */
   notice: ReactNode;
   /** Connection Details and Find Agent Sessions, while open. */
@@ -394,7 +395,7 @@ export function useMachineActions(entry: MachineListEntry | null, access: Machin
       )}
     </>
   );
-  return { settings, menu, notice, dialogs };
+  return { settings, menu, notice, dialogs, canChangeMode: access.canUpdate };
 }
 
 /** Which lifecycle notice a machine shows, the first that applies (§13.2), or null. */
@@ -581,6 +582,7 @@ export function MachineDetail({ entry, actions, showTitle, children }: {
           ))}
         </ul>
       </header>
+      {box && <DisconnectMode key={box.boxId} box={box} runner={runner} manage={actions.canChangeMode} />}
       {actions.notice}
       {box?.harnessReadiness?.state === "failed" && box.status === "online" && runner?.status === "online" && (
         <Notice tone="warning" title="Provider Readiness Needs Attention" role="status">
@@ -592,6 +594,71 @@ export function MachineDetail({ entry, actions, showTitle, children }: {
       {children}
       {actions.dialogs}
     </article>
+  );
+}
+
+function DisconnectMode({ box, runner, manage }: { box: BoxView; runner?: RunnerView; manage?: boolean }) {
+  const api = useApi();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [open, setOpen] = useState(false);
+  const change = async (when: "now" | "idle" | "cancel") => {
+    setBusy(true);
+    setError("");
+    try {
+      await api.changeDisconnectMode(box.boxId, !box.background, when);
+      setOpen(false);
+    } catch (cause) {
+      setError((cause as Error).message);
+    } finally { setBusy(false); }
+  };
+  const waiting = box.modeChange === "waiting";
+  const changing = box.modeChange === "changing";
+  const legacy = (box.runnerDataLayout === "legacy" && box.legacyDataAccountStatus !== "adopted") || box.legacyDataAdoption?.status === "pending";
+  const linux = box.triple?.includes("-linux-");
+  const current = runnerSupportsProtocol(runner?.protocolVersion, "sshModeChange");
+  const mode = box.disconnectMode ?? (box.background ? "service" : "supervised");
+  const label = mode === "service" ? "Keeps Running" :
+    mode === "until_reboot" ? "Keeps Running Until Reboot" : "Stops With Control Plane";
+  const reason = legacy ? "Adopt the shared runner data before changing this setting." :
+    !box.disconnectMode ? "Update Wollipog to manage background operation." :
+    !linux ? "Background operation requires a Linux machine." :
+    !current ? "Connect and update the runner to manage background operation." :
+    "This machine uses its original SSH connection. You can switch when it is idle.";
+  const action = box.background ? "Stop With Control Plane" : "Keep Running When Disconnected";
+  return (
+    <section className="ssh-disconnect" aria-label="When Disconnected">
+      <div role="status" aria-atomic="true">
+        <div className="ssh-disconnect-title"><span>When Disconnected</span>
+          <strong>{changing ? "Changing…" : !box.triple && box.status === "bootstrapping" ? "Checking…" : label}</strong>
+        </div>
+        <div className="section-note">
+          {changing ? "Checking the runner before starting new work." :
+            mode === "service" ? "Work continues while nobody is connected. The runner starts again after a reboot." :
+            mode === "until_reboot" ? "Work continues while nobody is connected until the machine reboots." :
+            box.disconnectReason ?? box.connectionNotice ?? reason}
+          {waiting && " The runner will restart once when the machine is idle. Sessions and worktrees stay in place."}
+        </div>
+      </div>
+      {manage && !changing && (waiting ?
+        <button className="btn sm" type="button" disabled={busy} onClick={() => void change("cancel")}>Cancel Change</button>
+        : box.disconnectMode && linux && current && !legacy && box.status === "online" && (
+          <>
+            <button className="btn sm" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{action}</button>
+            {open && <>
+              <div className="section-note">
+                {box.background ? "Disconnecting will stop work." : "Work will continue even when nobody is connected."}
+                {" "}The runner restarts once. Sessions, history and worktrees stay in place. You can cancel a scheduled change before it starts.
+              </div>
+              <div className="actions">
+                <button className="btn primary sm" type="button" disabled={busy} onClick={() => void change("now")}>Change Now</button>
+                <button className="btn sm" type="button" disabled={busy} onClick={() => void change("idle")}>When Idle</button>
+              </div>
+            </>}
+          </>
+        ))}
+      {error && <div role="alert">{error}</div>}
+    </section>
   );
 }
 

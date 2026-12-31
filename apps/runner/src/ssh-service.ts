@@ -13,7 +13,7 @@ const fail = (reason: string) => ({ ok: false as const, reason });
 class UnsafePath extends Error {}
 
 function render(host: ServiceHost, shell: string, box: string, dir: string, port: string, credential: string,
-  workspaces: string[]) {
+  workspaces: string[], adopted: boolean) {
   // Read startup files at each boot. Quote separately for the login shell and systemd.
   const words = [
     "/usr/bin/env", "-u", "WOLLIPOG_SSH_SUPERVISED", "-u", "BASH_ENV",
@@ -23,7 +23,7 @@ function render(host: ServiceHost, shell: string, box: string, dir: string, port
       return ["--workspace", spec.slice(0, colon + 1) + resolve(host.home, spec.slice(colon + 1))];
     }) : []),
     "--control-plane-url", port === "ssh-tunnel" ? port : `ws://127.0.0.1:${port}/runner`, "--token-file", join(dir, "token"),
-    "--data-dir", join(host.home, ".agent-manager/runner-data", box),
+    "--data-dir", adopted ? join(host.home, ".agent-manager") : join(host.home, ".agent-manager/runner-data", box),
   ];
   // sshd starts a non-login Bash that reads .bashrc. Source it at the top level
   // only. Exporting BASH_ENV would recursively source it in Bash-based setup tools.
@@ -64,8 +64,9 @@ const results = new Set(["success", "resources", "protocol", "timeout", "exit-co
 // Retain the store, including its owner marker and all session files.
 function removeConsumerTokens(host: ServiceHost, box: string, instance: string) {
   const hash = runnerDataDirOwnerHash({ runnerId: box, controlPlaneInstanceId: instance, controlPlaneUrl: "ssh-tunnel" });
-  const root = join(host.home, ".agent-manager/runner-data", box);
-  for (const data of [root, join(root, "runner-instances", hash)]) {
+  const legacy = join(host.home, ".agent-manager");
+  const roots = [join(legacy, "runner-data", box), legacy];
+  for (const data of roots.flatMap(root => [root, join(root, "runner-instances", hash)])) {
     const dir = join(data, "credentials/instances", hash);
     checkPath(host, dir);
     if (!host.exists(dir)) continue;
@@ -173,9 +174,11 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   if (!host.exists(current)) return fail("credential-unavailable");
   const secret = host.readFile(current).trim();
   if (!secret) return fail("credential-unavailable");
-  const workspaces = args.slice(3).map(arg => Buffer.from(arg, "base64url").toString());
+  // This selects the original root. It never authorizes adoption or bypasses owner checks.
+  const adopted = args[3] === "--adopted";
+  const workspaces = args.slice(adopted ? 4 : 3).map(arg => Buffer.from(arg, "base64url").toString());
   if (workspaces.some(spec => !/^[\w.-]+:[^\x00-\x1f]+$/u.test(spec))) return fail("invalid-workspace");
-  const contents = render(host, shell, box, dir, port, credential, workspaces);
+  const contents = render(host, shell, box, dir, port, credential, workspaces, adopted);
   if (state?.running || state?.transitioning) {
     return installed === contents && host.readFile(token) === secret ? state : fail("stop-before-refresh");
   }

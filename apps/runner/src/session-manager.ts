@@ -8001,6 +8001,24 @@ export class SessionManager {
     }
   }
 
+  /** Changing launch mode may park only resumable idle processes. Do not lose an
+   * ACP conversation that cannot reload, or interrupt a provider between queued turns. */
+  hasSshMigrationWork(): boolean {
+    if (this.launchGenerations.size || this.preLaunchAdmissionGenerations.size ||
+        this.worktreeOperations.size || this.worktreeSetupRuns.size || this.admissionQueue.length ||
+        this.preLaunchQueues.size || this.backgroundContinuationLaunching.size ||
+        this.backgroundContinuationTimers.size || this.reviewsPreparing.size) return true;
+    for (const [id, entry] of this.active) {
+      const meta = this.store.readMeta(id);
+      if (!meta || !meta.agentSessionId || !canResumeSession(meta) || entry.pendingWorktreeRebind ||
+          entry.pendingProviderAccountSwitch || entry.pendingLocationSwitch) return true;
+    }
+    return this.store.listSessions().some(meta =>
+      !isTerminal(meta.status) && meta.status !== "idle" || !!meta.pendingApproval ||
+      meta.backgroundWorkState === "running" || meta.backgroundWorkState === "continuation_pending" ||
+      (meta.pendingBackgroundTaskIds?.length ?? 0) > 0);
+  }
+
   /** Session ids with a live agent process (reported on reconnect for resync). */
   liveSessionIds(): string[] {
     return [...this.active.keys()];

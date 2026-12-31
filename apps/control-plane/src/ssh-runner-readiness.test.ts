@@ -10,6 +10,29 @@ import type { Hub } from "./hub.js";
 
 const agent: AgentDefinition = { id: "codex", name: "Codex", command: "codex", args: [], env: {}, available: true };
 
+test("migration records the missing authenticated account before restoring supervision", async () => {
+  const db = ControlPlaneDb.open(":memory:");
+  const id = "box-0123abcd";
+  const credentialId = "rcred_" + "c".repeat(32);
+  db.createBox({ boxId: id, runnerId: id, sshTarget: "fixture.invalid", sshPort: 22, workspaces: [],
+    autoReconnect: false, runnerDataDir: ".agent-manager/runner-data/" + id, now: 1 });
+  db.registerRunner({ runnerId: id, hostname: "test", os: "linux", version: "test", agents: [agent], workspaces: [] }, 2, PROTOCOL_VERSION);
+  db.updateRunnerAgents(id, [agent], 3);
+  const baseline = { connectedAt: 1, refreshed: true, agents: [{ id: agent.id, available: true, ownershipBlocked: false }],
+    accounts: [{ id: "work-codex", authStatus: "authenticated" as const }] };
+  db.bindBackgroundService(id, { port: 22, sha256: "a".repeat(64), credentialId, transition: "verify", baseline });
+  const orchestrator = new BoxOrchestrator({ db, hub: { boxChanged() {} } as unknown as Hub, cpPort: 4317,
+    issueCredential: () => { throw new Error("unexpected launch"); },
+    resolveBinary: async () => { throw new Error("unexpected launch"); } });
+  const rt = (orchestrator as unknown as { runtimeFor(id: string): object }).runtimeFor(id);
+  Object.assign(rt, { activeCredentialId: credentialId, readiness: { registered: true, baseline } });
+  orchestrator.onRunnerAgentsUpdated(id);
+  assert.equal(db.getBoxConfig(id)?.service?.transition, "remove");
+  assert.match(db.getBoxConfig(id)?.service?.reason ?? "", /Sign-in missing for work-codex/);
+  await orchestrator.shutdown();
+  db.close();
+});
+
 test("SSH replacement requires fresh discovery, reports regressions, and recovers without replacing the tunnel", t => {
   const db = ControlPlaneDb.open(":memory:");
   const metadata = { runnerId: "runner", hostname: "host", os: "linux" as const, version: "test", agents: [agent], workspaces: [] };

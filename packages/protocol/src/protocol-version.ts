@@ -1701,6 +1701,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 455: background SSH catch-up from session history and current inventories (#5570).
   455,
   // v456 slot
+  // 456: Idle SSH mode changes and durable When Disconnected state.
+  456,
   // v457 slot
   // v458 slot
   // v459 slot

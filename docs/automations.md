@@ -321,10 +321,9 @@ file; leader election is not part of this scheduler. Expose only the HTTPS dashb
 surface through Tailscale or a correctly configured reverse proxy—never expose runner or ACP ports.
 
 Turning off or suspending the laptop that hosts the control plane stops schedule evaluation and push
-delivery. On restart, explicit misfire policy decides what happens. An always-on control plane can
-keep a dashboard-supervised SSH tunnel alive, but that runner still exits whenever the owning
-control plane or tunnel exits; it is not independently durable. Use an independently supervised
-native runner against the reachable control plane, or accept the documented tunnel lifetime in
-[SSH runner lifecycle](./ssh-runner-lifecycle.md). Web Push also requires the control plane to be
+delivery. On restart, explicit misfire policy decides what happens. On SSH machines, check
+[When Disconnected](./ssh-runner-lifecycle.md#when-disconnected). A background runner can finish
+work already dispatched while the control plane is offline. A supervised runner exits when
+its tunnel closes. Web Push also requires the control plane to be
 online; there is no hosted relay in this slice. Signed trigger ingress likewise stops when the
 control plane is offline, though accepted deliveries remain durable while only their runner is offline.

@@ -2451,6 +2451,8 @@ CREATE TABLE IF NOT EXISTS boxes (
   ssh_target       TEXT NOT NULL,
   ssh_port         INTEGER NOT NULL DEFAULT 22,
   ssh_service      TEXT,
+  ssh_change       TEXT,
+  ssh_reason       TEXT,
   workspaces       TEXT NOT NULL DEFAULT '[]',
   status           TEXT NOT NULL DEFAULT 'offline',
   last_error       TEXT,
@@ -4848,6 +4850,8 @@ interface OutboundEventDeliveryRow {
 
 interface BoxRow {
   ssh_service: string | null;
+  ssh_change: string | null;
+  ssh_reason: string | null;
   box_id: string;
   runner_id: string;
   ssh_target: string;
@@ -5337,6 +5341,9 @@ export interface NewSessionInput {
 
 /** Full box record the SSH orchestrator needs to (re)bootstrap a box's runner. */
 export interface BackgroundService {
+  /** Owned transition. Never launch a supervised runner before confirmed removal. */
+  transition?: "verify" | "remove";
+  reason?: string;
   /** Absent on the original ssh-tunnel-v1 service, whose CLI takes no owner argument. */
   lifecycle?: boolean;
   /** Until discovery succeeds, sha256 remains the last known good build. */
@@ -9280,6 +9287,8 @@ export class ControlPlaneDb {
     }
     for (const column of [
       "ssh_service TEXT",
+      "ssh_change TEXT",
+      "ssh_reason TEXT",
       "runner_data_dir TEXT",
       "harness_readiness TEXT",
       "legacy_adoption_epoch TEXT",
@@ -16581,11 +16590,24 @@ export class ControlPlaneDb {
     }
   }
 
+  queueSshChange(boxId: string, ticket: string | null): void {
+    this.stmt("UPDATE boxes SET ssh_change=? WHERE box_id=?").run(ticket, boxId);
+  }
+
+  sshChange(boxId: string): string | null {
+    return (this.stmt("SELECT ssh_change FROM boxes WHERE box_id=?").get(boxId) as
+      { ssh_change: string | null } | undefined)?.ssh_change ?? null;
+  }
+
+  setSshReason(boxId: string, reason: string | null): void {
+    this.stmt("UPDATE boxes SET ssh_reason=? WHERE box_id=?").run(reason, boxId);
+  }
+
   // Older control planes always pass ssh_port to ssh -p, even on forced reconnect.
   // Reserve invalid port 0 atomically with the service binding, before remote installation.
   bindBackgroundService(boxId: string, service: BackgroundService): void {
-    this.stmt("UPDATE boxes SET ssh_service=?, ssh_port=0, deployed_version=? WHERE box_id=?")
-      .run(JSON.stringify(service), service.sha256.slice(0, 16), boxId);
+    this.stmt("UPDATE boxes SET ssh_change=CASE WHEN ? THEN NULL ELSE ssh_change END, ssh_reason=NULL, ssh_service=?, ssh_port=0, deployed_version=? WHERE box_id=?")
+      .run(service.transition ? 1 : 0, JSON.stringify(service), service.sha256.slice(0, 16), boxId);
   }
 
   clearBackgroundService(boxId: string, port: number): void {
@@ -17297,6 +17319,9 @@ export class ControlPlaneDb {
     const accountAdoption = this.legacySshAccountAdoption(row.ssh_target, service?.port ?? row.ssh_port);
     return {
       boxId: row.box_id,
+      disconnectMode: service && !service.transition ? "service" : "supervised",
+      ...(row.ssh_reason ? { disconnectReason: row.ssh_reason } : {}),
+      ...(service?.transition ? { modeChange: "changing" as const } : row.ssh_change ? { modeChange: "waiting" as const } : {}),
       ...(service ? { background: true } : {}),
       ...(this.connectionNotices.has(row.box_id) ? { connectionNotice: this.connectionNotices.get(row.box_id) } : {}),
       displayName: this.machineDisplayName(row.runner_id),

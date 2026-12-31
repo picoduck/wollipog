@@ -38,7 +38,10 @@ export async function checkServiceBinary(cfg: BoxConfig, path: string) {
 }
 
 export async function checkServiceSupport(cfg: BoxConfig, path: string, cpPort: number) {
-  await checkServiceBinary(cfg, path);
+  // Builds with only the earlier opt-in service lack automatic migration and catch-up.
+  if (await remote(cfg, path + " --version --background-ssh --automatic") !== "ssh-auto-v1") {
+    throw new ServiceUnavailable("This runner lacks background SSH support. Update the runner first.");
+  }
   if ((await serviceState(cfg, path, "status")).installed) throw new Error("An existing SSH service already owns this machine ID.");
   // Exercise the real forwarding policy before binding the machine or enabling lingering.
   if (process.platform !== "linux" && process.platform !== "darwin") {
@@ -112,7 +115,8 @@ export function serviceCommand(cfg: BoxConfig, path: string, action: ServiceActi
   // Only launch coordinates cross SSH. Never serialize display names or project metadata.
   const workspaces = action === "install" && owner
     ? cfg.workspaces.map(({ id, path }) => " " + Buffer.from(id + ":" + path).toString("base64url")).join("") : "";
-  return command + (owner ? " " + owner : "") + workspaces + (instance ? " " + instance : "") +
+  const adopted = action === "install" && owner && cfg.runnerDataDir === null && cfg.legacyDataAccountStatus === "adopted";
+  return command + (owner ? " " + owner : "") + (adopted ? " --adopted" : "") + workspaces + (instance ? " " + instance : "") +
     (retiring ? " " + retiring : "");
 }
 

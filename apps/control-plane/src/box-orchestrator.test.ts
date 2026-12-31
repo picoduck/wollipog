@@ -315,6 +315,17 @@ function adoptionDb(): ControlPlaneDb {
   return db;
 }
 
+test("shared legacy data cannot be moved or queued before adoption", async () => {
+  const db = adoptionDb();
+  const orchestrator = adoptionOrchestrator(db);
+  for (const when of ["now", "idle"] as const) {
+    assert.match(await orchestrator.changeMode("box-0123abcd", true, when) ?? "", /Adopt/);
+    assert.equal(db.sshChange("box-0123abcd"), null);
+  }
+  await orchestrator.shutdown();
+  db.close();
+});
+
 function adoptionOrchestrator(
   db: ControlPlaneDb,
   stopManagedChild?: (child: ChildProcess) => Promise<void>,
@@ -1126,7 +1137,7 @@ test("background setup reserves ownership before install and only falls back on 
     writeFileSync(join(dir, "ssh"), `#!/bin/sh
 for arg do command=$arg; done
 case "$command" in
-  *--version*) echo ssh-tunnel-v2 ;;
+  *--version*) echo ssh-auto-v1 ;;
   *"--ssh-service status"*) echo '{"ok":true,"installed":false,"running":false}' ;;
   *"--ssh-service install"*)
     case ${outcome} in

@@ -121,7 +121,7 @@ test("Connect via SSH asks for the SSH target first, with the requirements folde
   try {
     const { dialog } = view;
     assert.equal(dialog.querySelector("h2")?.textContent, "Connect via SSH");
-    assert.equal(dialog.querySelector(".modal-desc")?.textContent, "Wollipog installs and starts a runner on the machine over SSH.");
+    assert.equal(dialog.querySelector(".modal-desc")?.textContent, "Wollipog installs and starts a runner over SSH. On supported Linux machines, work continues when you disconnect. Check When Disconnected on the machine page after setup.");
     const labels = [...dialog.querySelectorAll(".modal-body .field > .field-head > label, .modal-body .field > span:first-child")]
       .map((label) => label.textContent);
     assert.deepEqual(labels, ["SSH Target", "Choose from SSH Config", "Machine Name (Optional)", "Workspace Folder (Optional)", "Port"]);

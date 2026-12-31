@@ -41,6 +41,28 @@ const machineRow = (page: import("@playwright/test").Page, name = "Design Workst
 /** Design Workstation's own route, which wider than a phone opens it beside the list (#2985). */
 const DESIGN_WORKSTATION = "machine=native-t14s";
 
+for (const width of [320, 393, 1280]) test(`SSH disconnect settings are keyboard accessible at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 800 });
+  for (const [query, label, action] of [
+    ["supervised", "Stops With Control Plane", "Keep Running When Disconnected"],
+    ["background", "Keeps Running", "Stop With Control Plane"],
+    ["background&untilReboot", "Keeps Running Until Reboot", "Stop With Control Plane"],
+  ] as const) {
+    await page.goto(`/machine-management-e2e.html?ssh=online&${query}&${DESIGN_WORKSTATION}`);
+    const region = page.getByRole("region", { name: "When Disconnected" });
+    await expect(region.getByRole("status")).toContainText(label);
+    const button = region.getByRole("button", { name: action });
+    await button.press("Enter");
+    await expect(button).toHaveAttribute("aria-expanded", "true");
+    await page.keyboard.press("Tab");
+    await expect(region.getByRole("button", { name: "Change Now" })).toBeFocused();
+    await page.keyboard.press("Tab");
+    await expect(region.getByRole("button", { name: "When Idle" })).toBeFocused();
+    await expectNoHorizontalOverflow(region);
+    for (const control of await region.getByRole("button").all()) await expectFullyInViewport(control);
+  }
+});
+
 /**
  * Settings… (#2988): beside ⋯ in the detail's title row, and on a phone the first item of the
  * detail bar's ⋯.
