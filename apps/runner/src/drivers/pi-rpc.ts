@@ -34,6 +34,9 @@ import {
   PI_SECURITY_REQUEST_PREFIX,
   PI_SECURITY_REQUEST_TITLE,
   PI_SHELL_APPROVAL_ALLOW,
+  PI_SUGGESTION_PREFIX,
+  PI_SUGGESTION_STATUS_KEY,
+  PI_SUGGESTION_TITLE,
 } from "../pi-agent-control-extension.js";
 import {
   killTree,
@@ -49,6 +52,9 @@ import type {
   DriverOptions,
   DriverSteerInput,
   DriverSteerResult,
+  PromptSuggestionAnswer,
+  PromptSuggestionRequest,
+  PromptSuggestionUsage,
   StopReason,
 } from "./driver.js";
 
@@ -68,6 +74,16 @@ interface PendingAgentControlBridge {
   timer?: NodeJS.Timeout;
 }
 
+/** A suggested follow-up the extension was asked for (#5540), until it answers. */
+interface PendingPiSuggestion {
+  model: string;
+  /** The open dialog whose answer cancels the request; absent until the extension starts it. */
+  runningDialogId?: string;
+  cancelled: boolean;
+  resolve(answer: PromptSuggestionAnswer): void;
+  reject(error: Error): void;
+}
+
 /** Either answered back to the extension over RPC, or decided by the driver itself. */
 type PendingPiPermission =
   | { responses: ReadonlyMap<string, Json>; fallback: Json; decide?: undefined }
@@ -76,6 +92,8 @@ type PendingPiPermission =
 const MAX_PENDING_PI_QUESTIONS = 128;
 const PI_AGENT_CONTROL_READY_TIMEOUT_MS = 30_000;
 const PI_RELAUNCH_EXIT_TIMEOUT_MS = 10_000;
+/** The runner's own limit cancels a suggestion first. This only forgets one the extension never answers. */
+const PI_SUGGESTION_ABANDON_MS = 60_000;
 const PI_APPROVAL_INPUT_LIMIT = 16_000;
 const PI_APPROVAL_INPUT_TRUNCATED = "\n… [truncated by Wollipog]";
 
@@ -128,6 +146,30 @@ function piModelSelection(model: string): { provider: string; modelId: string } 
   const slash = model.indexOf("/");
   if (slash <= 0 || slash === model.length - 1) return null;
   return { provider: model.slice(0, slash), modelId: model.slice(slash + 1) };
+}
+
+/** The JSON the runner's own extension sent under this launch's nonce, or undefined when it is malformed. */
+function decodeEnvelope(encoded: string): Json | undefined {
+  try {
+    const bytes = Buffer.from(encoded, "base64url");
+    return encoded && encoded.length <= 64_000 && bytes.toString("base64url") === encoded
+      ? object(JSON.parse(bytes.toString("utf8"))) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Pi's usage under Wollipog's names, or undefined when it holds no number. */
+function piUsage(usage: Json | undefined): Omit<PromptSuggestionUsage, "model"> | undefined {
+  const number = (value: unknown) => typeof value === "number" ? value : undefined;
+  const counts = {
+    inputTokens: number(usage?.input),
+    outputTokens: number(usage?.output),
+    cachedInputTokens: number(usage?.cacheRead),
+    cacheCreationInputTokens: number(usage?.cacheWrite),
+    costUsd: number(object(usage?.cost)?.total),
+  };
+  return Object.values(counts).some((value) => value !== undefined) ? counts : undefined;
 }
 
 function promptImages(images: PromptImage[]): Json[] {
@@ -185,6 +227,9 @@ export class PiRpcDriver implements Driver {
   private readonly pendingQuestions = new Map<string, PendingPiQuestion>();
   private readonly pendingPermissions = new Map<string, PendingPiPermission>();
   private readonly forkedSessionFiles = new Map<string, string>();
+  /** The extension's open offer to suggest a follow-up to the run that settled last. */
+  private suggestionOffer: { dialogId: string; model: string } | null = null;
+  private readonly suggestions = new Map<string, PendingPiSuggestion>();
   /** Every process this instance starts; its owner is each spawn's descendantOwner. */
   private readonly processes: ProviderProcessLedger;
   private agentControlBridge: PendingAgentControlBridge | null = null;
@@ -324,6 +369,7 @@ export class PiRpcDriver implements Driver {
       peer.dispose(detail?.message ?? "Pi exited");
       if (this.retiredChildren.has(child)) return;
       this.dismissQuestions("provider_resolved");
+      this.abandonSuggestions();
       this.rejectAgentControlBridge(detail ?? new Error("Pi exited before Agent Control became ready"));
       this.reportExit(code);
       this.settleTurn(this.cancelled ? "cancelled" : "refusal");
@@ -530,6 +576,8 @@ export class PiRpcDriver implements Driver {
     this.toolCalls.clear();
     this.toolInputStreams.clear();
     this.streamedAgentResponse = false;
+    // The extension closes its own offer once this run starts.
+    this.suggestionOffer = null;
     const message = slashCommand ? `/${slashCommand}${text ? ` ${text}` : ""}`.trim() : text;
 
     return new Promise<StopReason>((resolve, reject) => {
@@ -648,6 +696,7 @@ export class PiRpcDriver implements Driver {
     this.disposed = true;
     this.cancelled = true;
     this.dismissQuestions("replaced");
+    this.abandonSuggestions();
     this.settleTurn("cancelled");
     this.rejectAgentControlBridge(new Error("Pi driver disposed before Agent Control became ready"));
     this.peer?.dispose("Pi driver disposed");
@@ -721,6 +770,7 @@ export class PiRpcDriver implements Driver {
         if (this.acceptAgentControlReady(event)) return;
         if (this.acceptProjectTrustStatus(event)) return;
         if (this.onSecurityApprovalRequest(event)) return;
+        if (this.onSuggestionEvent(event)) return;
         this.onExtensionUiRequest(event);
         return;
       case "extension_error":
@@ -901,23 +951,8 @@ export class PiRpcDriver implements Driver {
 
   private emitUsage(usage: Json | undefined, model?: string): void {
     if (!usage) return;
-    const cost = object(usage.cost);
-    const input = typeof usage.input === "number" ? usage.input : undefined;
-    const output = typeof usage.output === "number" ? usage.output : undefined;
-    const cacheRead = typeof usage.cacheRead === "number" ? usage.cacheRead : undefined;
-    const cacheWrite = typeof usage.cacheWrite === "number" ? usage.cacheWrite : undefined;
-    const totalCost = typeof cost?.total === "number" ? cost.total : undefined;
-    if (input != null || output != null || cacheRead != null || cacheWrite != null || totalCost != null) {
-      this.cb.onEvent({
-        kind: "token_usage",
-        inputTokens: input,
-        outputTokens: output,
-        cachedInputTokens: cacheRead,
-        cacheCreationInputTokens: cacheWrite,
-        costUsd: totalCost,
-        model,
-      });
-    }
+    const counts = piUsage(usage);
+    if (counts) this.cb.onEvent({ kind: "token_usage", ...counts, model });
   }
 
   private onExtensionUiRequest(event: Json): void {
@@ -1073,6 +1108,83 @@ export class PiRpcDriver implements Driver {
       ...(toolCallId ? { ownerToolUseId: toolCallId } : {}),
     });
     return true;
+  }
+
+  canRequestPromptSuggestion(): boolean {
+    return !this.disposed && !!this.peer &&
+      (!!this.suggestionOffer || [...this.suggestions.values()].some(({ cancelled }) => !cancelled));
+  }
+
+  promptSuggestionModel(): string | null {
+    return this.suggestionOffer?.model ?? null;
+  }
+
+  /** The runner's extension asks the session's own provider from inside Pi, and writes nothing to the
+   * session (#5540). It opens an offer once a run has settled; this accepts it. */
+  requestPromptSuggestion({ prompt, signal }: PromptSuggestionRequest): Promise<PromptSuggestionAnswer> {
+    const offer = this.suggestionOffer;
+    if (!offer || !this.peer || this.promptBusy || signal.aborted) return Promise.resolve({ text: null });
+    this.suggestionOffer = null;
+    const id = randomUUID();
+    let settled!: () => void;
+    const answer = new Promise<PromptSuggestionAnswer>((resolve, reject) => {
+      const suggestion: PendingPiSuggestion = { model: offer.model, cancelled: false, resolve, reject };
+      const cancel = () => {
+        suggestion.cancelled = true;
+        // Otherwise the extension has not started yet, and its dialog is answered as it opens.
+        if (suggestion.runningDialogId) this.dismissDialog(suggestion.runningDialogId);
+      };
+      const abandon = setTimeout(() => reject(new Error("Pi did not answer a suggestion request")), PI_SUGGESTION_ABANDON_MS);
+      abandon.unref();
+      settled = () => {
+        clearTimeout(abandon);
+        signal.removeEventListener("abort", cancel);
+        this.suggestions.delete(id);
+      };
+      this.suggestions.set(id, suggestion);
+      signal.addEventListener("abort", cancel, { once: true });
+      if (!this.peer!.send({ type: "extension_ui_response", id: offer.dialogId, value: JSON.stringify({ id, prompt }) })) {
+        reject(new Error("Pi is not running"));
+      }
+    });
+    return answer.finally(settled);
+  }
+
+  /** Recognize the runner extension's own nonce-bound messages. None is ever shown or logged. */
+  private onSuggestionEvent(event: Json): boolean {
+    const nonce = this.opts.env[PI_SECURITY_REQUEST_NONCE_ENV];
+    if (!nonce) return false;
+    if (event.method === "setStatus" && event.statusKey === PI_SUGGESTION_STATUS_KEY) {
+      const text = String(event.statusText);
+      const answer = text.startsWith(`${nonce}.`) ? decodeEnvelope(text.slice(nonce.length + 1)) : undefined;
+      const suggestion = this.suggestions.get(String(answer?.id));
+      const usage = piUsage(object(answer?.usage));
+      suggestion?.resolve({
+        text: typeof answer?.text === "string" ? answer.text : null,
+        // All zeros is a request that ended before its provider reported anything.
+        ...(usage && Object.values(usage).some(Boolean) ? { usage: { ...usage, model: string(answer?.model) ?? suggestion.model } } : {}),
+      });
+      return true;
+    }
+    const marker = `${PI_SUGGESTION_TITLE}\n${PI_SUGGESTION_PREFIX}${nonce}.`;
+    const dialogId = string(event.id);
+    if (event.method !== "input" || typeof event.title !== "string" || !event.title.startsWith(marker) || !dialogId) return false;
+    const payload = decodeEnvelope(event.title.slice(marker.length));
+    const model = string(payload?.offer);
+    const running = this.suggestions.get(String(payload?.running));
+    if (model) this.suggestionOffer = { dialogId, model };
+    else if (running && !running.cancelled) running.runningDialogId = dialogId;
+    else this.dismissDialog(dialogId);
+    return true;
+  }
+
+  private dismissDialog(id: string): void {
+    this.peer?.send({ type: "extension_ui_response", id, cancelled: true });
+  }
+
+  private abandonSuggestions(): void {
+    this.suggestionOffer = null;
+    for (const suggestion of this.suggestions.values()) suggestion.reject(new Error("Pi stopped before it answered a suggestion request"));
   }
 
   private pinnedWorktreeProtections() {

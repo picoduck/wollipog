@@ -149,6 +149,23 @@ reported leaf, and project trust from a declined first launch plus an `--approve
 Pi discovers extension files ending in `.ts` or `.js`, not `.mjs`. The probe's discovered-extension
 fixtures use `.js` for that reason.
 
+## Suggested Follow-Ups
+
+The `suggestions` group drives the runner extension's request for a [suggested
+follow-up](DRIVERS.md#suggested-follow-ups) in a real Pi. Its baseline is 1.10.0, measured on 2026-12-31:
+older releases are not offered suggestions.
+
+| Assumption | Observed on 1.10.0 |
+| --- | --- |
+| Discovery finds the public module and the methods a suggestion uses | `index.js` beside the executable exports `convertToLlm` and `VERSION`; `getSettings`, `buildSessionProjection`, `modelRegistry.streamSimple` and `modelRegistry.find` exist. |
+| A suggestion repeats the last request and stays out of the session | After a turn with a tool call and with thinking on, the two chat-completions bodies hold the same messages, tools and options; the suggestion's adds the reply and the prompt. Neither the next request, `get_entries` nor the session file holds the prompt or the answer. The offer comes before `agent_settled` and the request after it. |
+| A new message ends a running suggestion | The next turn finishes while the provider still holds the suggestion, and Pi closes that request. |
+| A tool call in the answer | It is discarded and never runs; its usage is returned. |
+| Another extension rewrites the conversation in a `context` hook | No suggestion request is made. |
+
+The scripted provider reports cached tokens itself, so this group shows that Pi relays them, not that a real
+provider's cache was read.
+
 ## Fixture Drift
 
 The `rpc-contract` group drives real Pi and `apps/runner/src/drivers/fixtures/fake-pi-rpc.mjs`

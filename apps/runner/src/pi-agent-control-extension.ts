@@ -6,11 +6,25 @@ export const PI_AGENT_CONTROL_STATUS_KEY = "wollipog-agent-control";
 export const PI_AGENT_CONTROL_EXTENSION_SUFFIX = ".pi-agent-control.mjs";
 export const PI_AGENT_CONTROL_PROBE_COMMAND = "wollipog-agent-control-probe";
 export const PI_AGENT_CONTROL_PROBE_STATUS_KEY = "wollipog-agent-control-probe";
+/** Reported after readiness, with the same nonce, when this Pi can also suggest follow-ups. */
+export const PI_SUGGESTION_PROBE_STATUS_KEY = "wollipog-suggestion-probe";
 export const PI_AGENT_CONTROL_PROBE_NONCE_ENV = "WOLLIPOG_PI_AGENT_CONTROL_PROBE_NONCE";
 export const PI_SECURITY_REQUEST_TITLE = "Wollipog Security Approval";
 export const PI_SECURITY_REQUEST_PREFIX = "wollipog-security-v1:";
 export const PI_SECURITY_REQUEST_NONCE_ENV = "WOLLIPOG_PI_SECURITY_REQUEST_NONCE";
 export const PI_SHELL_APPROVAL_ALLOW = "allow";
+/** Suggested follow-ups (#5540). Both dialogs are `input` requests titled
+ * `<title>\n<prefix><security nonce>.<base64url JSON>`:
+ * - `{offer: "<provider>/<model>"}` once a run has settled. The answer `{id, prompt}` as JSON means yes;
+ *   dismissing it means no.
+ * - `{running: id}` while that request runs. Any answer cancels it.
+ * The status is `<security nonce>.<base64url JSON>` of `{id, text, model?, usage?}`. */
+export const PI_SUGGESTION_TITLE = "Wollipog Suggested Follow-Up";
+export const PI_SUGGESTION_PREFIX = "wollipog-suggestion-v1:";
+export const PI_SUGGESTION_STATUS_KEY = "wollipog-suggestion";
+/** The oldest Pi whose requests were compared with a suggestion's. An older one may lack a method, or keep
+ * provider state that a request beside the conversation would replace. */
+export const MIN_VERIFIED_PI_SUGGESTION_VERSION = "1.10.0";
 /** Reported once per launch at session_start as `<launch nonce>.<state>.<base64url cwd>`, where the
  * nonce is minted by the driver for that one process. `declined` means Pi dispatched project_trust
  * for that canonical cwd and the extension declined it without remembering; `not_requested` means
@@ -38,7 +52,10 @@ export const PI_AGENT_CONTROL_ENV_KEYS = [
 ] as const;
 
 export function piAgentControlProbeSource(nonce: string): string {
-  return `export default function (pi) {
+  return `import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+${LOAD_CONVERT_TO_LLM}
+export default function (pi) {
   let projectTrustObserved = false;
   if (typeof pi.registerCommand !== "function" || typeof pi.registerTool !== "function" ||
       typeof pi.on !== "function" || typeof pi.getActiveTools !== "function" ||
@@ -67,15 +84,144 @@ export function piAgentControlProbeSource(nonce: string): string {
     if (!Array.isArray(active) || !active.includes(${JSON.stringify(PI_AGENT_CONTROL_PROBE_COMMAND)})) return;
     pi.setActiveTools(active);
     ctx.ui.setStatus(${JSON.stringify(PI_AGENT_CONTROL_PROBE_STATUS_KEY)}, ${JSON.stringify(nonce)});
+    if (await suggestionSupport(pi, ctx)) ctx.ui.setStatus(${JSON.stringify(PI_SUGGESTION_PROBE_STATUS_KEY)}, ${JSON.stringify(nonce)});
   });
 }\n`;
 }
 
-/** MCP-over-stdio adapter for Pi's dynamic extension tool API. The runner writes this exact source
- * to a session-private 0600 file and supplies the command, args, and one-use readiness nonce only
- * through ephemeral launch environment. */
+/** An `.mjs` extension runs outside Pi's own module aliases, so Pi's package name doesn't resolve in it. Pi's
+ * public module lies beside its executable instead, both as published and bundled. Neither lies beside a
+ * standalone binary or another program that starts Pi, so there this finds nothing. */
+const LOAD_CONVERT_TO_LLM = `
+/** Pi's own message conversion, or null when this Pi is not one suggestions were verified with. */
+async function loadConvertToLlm() {
+  try {
+    const executable = realpathSync(process.argv[1]);
+    if (!/[\\\\/]@earendil-works[\\\\/]pi-coding-agent[\\\\/]dist[\\\\/](bundle[\\\\/])?[\\w-]+\\.js$/.test(executable)) return null;
+    const { convertToLlm, VERSION } = await import(new URL("./index.js", pathToFileURL(executable)).href);
+    const wanted = ${JSON.stringify(MIN_VERIFIED_PI_SUGGESTION_VERSION.split(".").map(Number))};
+    const version = /^(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(String(VERSION))?.slice(1).map(Number);
+    const differs = version ? version.findIndex((part, index) => part !== wanted[index]) : -1;
+    if (!version || (differs >= 0 && version[differs] < wanted[differs])) return null;
+    return typeof convertToLlm === "function" ? convertToLlm : null;
+  } catch { return null; }
+}
+
+/** Whether this Pi has everything a suggested follow-up needs, as its message conversion or null. */
+async function suggestionSupport(pi, ctx) {
+  return typeof pi.getSettings === "function" && typeof ctx.sessionManager?.buildSessionProjection === "function" &&
+    typeof ctx.modelRegistry?.streamSimple === "function" && typeof ctx.modelRegistry.find === "function"
+    ? loadConvertToLlm() : null;
+}
+`;
+
+/** Asks for the person's likely next message beside the conversation (#5540): the session's own last request,
+ * its reply and Wollipog's prompt. Nothing is written to the session, and no tool runs. */
+const SUGGESTION_SOURCE = `
+const SUGGESTION_TITLE = ${JSON.stringify(PI_SUGGESTION_TITLE)};
+const SUGGESTION_PREFIX = ${JSON.stringify(PI_SUGGESTION_PREFIX)};
+const SUGGESTION_STATUS_KEY = ${JSON.stringify(PI_SUGGESTION_STATUS_KEY)};
+const SUGGESTION_ANSWER_LIMIT = 4000;
+
+${LOAD_CONVERT_TO_LLM}
+function suggestions(pi) {
+  let convertToLlm = null;
+  let lastRequest;
+  let current;
+
+  const stop = () => { current?.abort(); current = undefined; };
+  const encode = (value) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
+  const dialog = (ctx, nonce, value, signal) =>
+    ctx.ui.input(SUGGESTION_TITLE + "\\n" + SUGGESTION_PREFIX + nonce + "." + encode(value), undefined, { signal });
+  /** What a provider receives. Pi stores a message an extension added with a time of its own. */
+  const sentForm = (messages) => convertToLlm(messages).map(({ timestamp, ...message }) => message);
+
+  /** The session's last request continued by its reply and the prompt, or null when it can't be repeated. */
+  const nextRequest = (ctx, request, prompt) => {
+    const { messages } = ctx.sessionManager.buildSessionProjection();
+    const reply = messages[request.length];
+    if (messages.length !== request.length + 1 || reply?.role !== "assistant" || reply.stopReason !== "stop") return null;
+    // Another extension changed what Pi sent, or Pi compacted the conversation since. This request would miss
+    // the cache, and could send what that extension took out.
+    if (!isDeepStrictEqual(sentForm(messages.slice(0, -1)), sentForm(request))) return null;
+    const settings = pi.getSettings();
+    if (settings.images?.blockImages && messages.some((message) =>
+      Array.isArray(message.content) && message.content.some((part) => part?.type === "image"))) return null;
+    const model = ctx.model?.provider === reply.provider && ctx.model?.id === reply.model
+      ? ctx.model : ctx.modelRegistry.find(reply.provider, reply.model);
+    if (!model) return null;
+    const thinkingLevel = reply.thinkingLevel ?? ctx.thinkingLevel;
+    return {
+      model,
+      context: { messages: [...convertToLlm(messages),
+        { role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
+      options: {
+        reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+        sessionId: ctx.sessionManager.getSessionId(),
+        thinkingBudgets: settings.thinkingBudgets,
+        disableContinuation: true,
+        // The session's own WebSocket, and the response it continues from, stay as they are.
+        transport: "sse",
+        maxRetries: 0,
+      },
+    };
+  };
+
+  const offer = async (ctx, request) => {
+    const nonce = process.env.${PI_SECURITY_REQUEST_NONCE_ENV};
+    if (!nonce || !ctx.model || !ctx.hasUI) return;
+    const controller = current = new AbortController();
+    const { signal } = controller;
+    const answer = await dialog(ctx, nonce, { offer: ctx.model.provider + "/" + ctx.model.id }, signal);
+    if (typeof answer !== "string" || signal.aborted) return;
+    const { id, prompt } = JSON.parse(answer);
+    const result = { id, text: null };
+    try {
+      const next = nextRequest(ctx, request, prompt);
+      if (next) {
+        const finished = new AbortController();
+        void dialog(ctx, nonce, { running: id }, AbortSignal.any([signal, finished.signal]))
+          .then(() => { if (!finished.signal.aborted) controller.abort(); }, () => {});
+        try {
+          const message = await ctx.modelRegistry.streamSimple(next.model, next.context, { ...next.options, signal }).result();
+          result.model = message.model;
+          result.usage = message.usage;
+          const text = message.content.filter((part) => part.type === "text").map((part) => part.text).join("");
+          if (message.stopReason === "stop" && text.length <= SUGGESTION_ANSWER_LIMIT &&
+              !message.content.some((part) => part.type === "toolCall")) result.text = text;
+        } finally { finished.abort(); }
+      }
+    } finally {
+      ctx.ui.setStatus(SUGGESTION_STATUS_KEY, nonce + "." + encode(result));
+    }
+  };
+
+  // Runs after every \`context\` handler, whose changes are therefore in these messages. Pi made this copy for
+  // the request, so a later handler that edits it in place shows here too.
+  pi.on("context_with_system", (event) => { if (convertToLlm) lastRequest = event.messages; });
+  pi.on("agent_start", stop);
+  pi.on("agent_settled", (event, ctx) => {
+    const request = lastRequest;
+    lastRequest = undefined;
+    stop();
+    if (!convertToLlm || !request || event.aborted) return;
+    // Never awaited: Pi settles a run only after its handlers have finished. A failure is no suggestion.
+    void offer(ctx, request).catch(() => {});
+  });
+  pi.on("session_shutdown", stop);
+
+  return async (ctx) => { convertToLlm = await suggestionSupport(pi, ctx); };
+}
+`;
+
+/** MCP-over-stdio adapter for Pi's dynamic extension tool API, and suggested follow-ups. The runner writes
+ * this exact source to a session-private 0600 file and supplies the command, args, and one-use readiness
+ * nonce only through ephemeral launch environment. */
 export function piAgentControlExtensionSource(): string {
   return `import { spawn } from "node:child_process";
+import { realpathSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_TOOLS = 128;
@@ -153,6 +299,7 @@ function questionTool(pi) {
   });
 }
 
+${SUGGESTION_SOURCE}
 export default function (pi) {
   let child;
   let nextId = 1;
@@ -160,6 +307,7 @@ export default function (pi) {
   let starting;
   let declinedProjectCwd;
   const pending = new Map();
+  const enableSuggestions = suggestions(pi);
 
   // This CLI-supplied extension loads before project-local code. Pi resolves project_trust while it
   // builds the runtime, before RPC mode reads stdin, so no client UI can answer here. Always decline
@@ -319,6 +467,7 @@ export default function (pi) {
         Buffer.from(declinedProjectCwd ?? "", "utf8").toString("base64url"));
     }
     await start(ctx);
+    await enableSuggestions(ctx);
   });
   pi.on("session_shutdown", async () => {
     failPending(new Error("Pi session closed"));

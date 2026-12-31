@@ -52,6 +52,7 @@ test("Pi discovery derives models, thinking levels, images, commands, and skills
   assert.equal(result.capabilities.supportsImages, true);
   assert.equal(result.capabilities.supportsConversationFork, true);
   assert.deepEqual(result.piAgentControl, { protocolVersion: 1 });
+  assert.equal(result.capabilities.supportsPromptSuggestions, true);
   assert.deepEqual(result.capabilities.effortLevels, ["off", "low", "high"]);
   assert.deepEqual(result.capabilities.slashCommands, [
     { name: "skill:review", description: "Review code", source: "user" },
@@ -136,6 +137,14 @@ test("Pi discovery keeps RPC available without advertising an unproved extension
   assert.equal(result.piAgentControl, undefined);
   assert.equal(result.capabilities.supportsApprovals, false);
   assert.deepEqual(result.capabilities.permissionModes, []);
+});
+
+test("Pi discovery offers suggestions only with a verified bridge that reports them (#5540)", async () => {
+  for (const [scenario, bridge] of [["extension-no-suggestions", true], ["extension-unsupported", false], ["extension-no-readiness", false]] as const) {
+    const result = await probePiRpc({ command: process.execPath, args: [fixture] }, { kind: "native" },
+      { cwd: process.cwd(), timeoutMs: 2_000, env: { WOLLIPOG_FAKE_PI_SCENARIO: scenario } });
+    assert.deepEqual([!!result.piAgentControl, "supportsPromptSuggestions" in result.capabilities], [bridge, false], scenario);
+  }
 });
 
 test("Pi discovery requires the extension's session-start readiness proof", async () => {

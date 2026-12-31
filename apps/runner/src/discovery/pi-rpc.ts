@@ -16,6 +16,7 @@ import {
   PI_AGENT_CONTROL_PROBE_NONCE_ENV,
   PI_AGENT_CONTROL_PROBE_STATUS_KEY,
   PI_AGENT_CONTROL_PROTOCOL,
+  PI_SUGGESTION_PROBE_STATUS_KEY,
   piAgentControlProbeSource,
 } from "../pi-agent-control-extension.js";
 import { killTree, provenProcessTreeExit, type AgentProcess } from "../spawn.js";
@@ -123,6 +124,7 @@ export async function probePiRpcInThread(
   let probeRoot: string | undefined;
   let probeNonce: string | undefined;
   let probeReady = false;
+  let suggestionsReady = false;
   try {
     const extensionArgs: string[] = [];
     if (context.kind === "native") {
@@ -151,10 +153,10 @@ export async function probePiRpcInThread(
     });
     let transportError: Error | null = null;
     peer = new PiRpcPeer(child.stdin, child.stdout, (event) => {
-      if (probeNonce && event.type === "extension_ui_request" && event.method === "setStatus" &&
-          event.statusKey === PI_AGENT_CONTROL_PROBE_STATUS_KEY && event.statusText === probeNonce) {
-        probeReady = true;
-      }
+      if (!probeNonce || event.type !== "extension_ui_request" || event.method !== "setStatus" ||
+          event.statusText !== probeNonce) return;
+      if (event.statusKey === PI_AGENT_CONTROL_PROBE_STATUS_KEY) probeReady = true;
+      if (event.statusKey === PI_SUGGESTION_PROBE_STATUS_KEY) suggestionsReady = true;
     }, (error) => { transportError = error; });
     const initialRequestTimeoutMs = remaining();
     const [stateResponse, modelsResponse, commandsResponse] = await Promise.all([
@@ -241,6 +243,7 @@ export async function probePiRpcInThread(
           dontAsk: ["none"],
           bypassPermissions: ["none"],
         },
+        ...(suggestionsReady ? { supportsPromptSuggestions: true as const } : {}),
       } : {}),
     };
     if (!models.length) {

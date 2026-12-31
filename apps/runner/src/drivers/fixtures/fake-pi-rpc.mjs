@@ -88,6 +88,10 @@ if (agentControlProbe && agentControlProbeNonce && scenario !== "extension-unsup
     scenario !== "extension-no-readiness" && scenario !== "project-trust-unsupported") {
   send({ type: "extension_ui_request", method: "setStatus", statusKey: "wollipog-agent-control-probe",
     statusText: agentControlProbeNonce });
+  if (scenario !== "extension-no-suggestions") {
+    send({ type: "extension_ui_request", method: "setStatus", statusKey: "wollipog-suggestion-probe",
+      statusText: agentControlProbeNonce });
+  }
 }
 if (scenario === "user-extension-error") {
   send({ type: "extension_error", extensionPath: "/home/user/.pi/extensions/broken.mjs",
@@ -113,6 +117,36 @@ if (agentControlReadyNonce && scenario !== "agent-control-no-readiness" &&
     statusText: agentControlReadyNonce });
 }
 
+// The runner extension's suggested follow-ups (#5540): an offer just before a run settles, a dialog that can
+// cancel the accepted request, and its answer.
+const suggestionEnvelope = (value) =>
+  `${process.env.WOLLIPOG_PI_SECURITY_REQUEST_NONCE}.${Buffer.from(JSON.stringify(value)).toString("base64url")}`;
+const suggestionDialog = (id, value) => send({ type: "extension_ui_request", id, method: "input",
+  title: `Wollipog Suggested Follow-Up\nwollipog-suggestion-v1:${suggestionEnvelope(value)}` });
+let suggestionId;
+let suggestionRuns = 0;
+
+function answerSuggestion(text, usage) {
+  send({ type: "extension_ui_request", method: "setStatus", statusKey: "wollipog-suggestion",
+    statusText: suggestionEnvelope({ id: suggestionId, text, model: selected.id, usage }) });
+}
+
+function handleSuggestion(request) {
+  if (request.id.startsWith("offer-")) {
+    if (request.value === undefined) return;
+    const { id, prompt } = JSON.parse(request.value);
+    suggestionId = id;
+    if (scenario === "suggestion-exit") process.exit(9);
+    suggestionDialog("running", { running: id });
+    if (!scenario.startsWith("suggestion-held")) {
+      answerSuggestion(`Asked: ${prompt}`, { input: 5, output: 2, cacheRead: 100, cacheWrite: 1, cost: { total: 0.01 } });
+    }
+  } else if (request.cancelled) {
+    const counted = scenario === "suggestion-held" ? 5 : 0;
+    answerSuggestion(null, { input: counted, output: 0, cacheRead: 0, cacheWrite: 0, cost: { total: counted / 1000 } });
+  }
+}
+
 function settleNormal() {
   send({ type: "agent_start" });
   send({ type: "turn_start" });
@@ -131,6 +165,7 @@ function settleNormal() {
   send({ type: "agent_end", messages: [], willRetry: false });
   entries = turnEntries("Hello from Pi");
   leafId = "pi-entry-1";
+  if (scenario.startsWith("suggestion")) suggestionDialog(`offer-${++suggestionRuns}`, { offer: `${selected.provider}/${selected.id}` });
   send({ type: "agent_settled" });
 }
 
@@ -228,6 +263,7 @@ function handle(request) {
       send({ type: "agent_settled" });
       return;
     case "extension_ui_response":
+      if (scenario.startsWith("suggestion")) return handleSuggestion(request);
       send({ type: "message_start", message: { role: "assistant" } });
       send({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: `Selected ${request.value}` }], stopReason: "stop" } });
       send({ type: "agent_settled" });

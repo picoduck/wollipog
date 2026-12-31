@@ -14,6 +14,9 @@ import {
   PI_SECURITY_REQUEST_PREFIX,
   PI_SECURITY_REQUEST_TITLE,
   PI_SHELL_APPROVAL_ALLOW,
+  PI_SUGGESTION_PREFIX,
+  PI_SUGGESTION_STATUS_KEY,
+  PI_SUGGESTION_TITLE,
 } from "../pi-agent-control-extension.js";
 import { parsePiTranscript } from "../external/parse.js";
 import { PiRpcDriver } from "./pi-rpc.js";
@@ -1016,4 +1019,94 @@ test("Pi tool calls are stored without a signed link's query, however its argume
     assert.equal(streamed(events, "other"), "ok ".repeat(pieces.length / 2));
     assert.equal(statedTool(events, "call").title, 'curl "https://made-up-bucket.example/shot.png?[redacted]"');
   }
+});
+
+/* ---------------- Suggested follow-ups (#5540) ---------------- */
+
+async function suggesting(t: { after(fn: () => void): void }, scenario: string) {
+  const events: SessionEventPayload[] = [];
+  const stderr: string[] = [];
+  const base = options(scenario);
+  const driver = new PiRpcDriver({
+    ...base,
+    env: { ...base.env, WOLLIPOG_PI_AGENT_CONTROL_READY_NONCE: "ready", [PI_SECURITY_REQUEST_NONCE_ENV]: "security" },
+  }, callbacks(events, { onStderr: (text) => stderr.push(text) }));
+  t.after(() => driver.dispose());
+  await driver.initialize();
+  await driver.newSession(process.cwd());
+  assert.equal(driver.canRequestPromptSuggestion(), false, "nothing to follow yet");
+  assert.equal(await driver.prompt("hello"), "end_turn");
+  return { driver, events, stderr };
+}
+
+test("Pi RPC accepts the extension's offer and returns its answer and usage, showing neither", async (t) => {
+  const { driver, events, stderr } = await suggesting(t, "suggestion");
+  assert.equal(driver.canRequestPromptSuggestion(), true);
+  assert.equal(driver.promptSuggestionModel(), "anthropic/sonnet");
+  const before = events.length;
+  const answer = driver.requestPromptSuggestion({ prompt: "Suggest", signal: new AbortController().signal });
+  assert.equal(driver.canRequestPromptSuggestion(), true, "false would cancel the request");
+  assert.deepEqual(await answer, { text: "Asked: Suggest", usage: {
+    inputTokens: 5, outputTokens: 2, cachedInputTokens: 100, cacheCreationInputTokens: 1, costUsd: 0.01, model: "sonnet" } });
+  assert.deepEqual([events.slice(before), stderr], [[], []]);
+  assert.equal(events.some((event) => event.kind === "question_request"), false, "the offer is no question");
+  assert.equal(driver.canRequestPromptSuggestion(), false, "one offer, one request");
+  assert.deepEqual(await driver.requestPromptSuggestion({ prompt: "Again", signal: new AbortController().signal }), { text: null });
+});
+
+test("Pi RPC cancels a suggestion without delaying the next turn, and still returns what it used", async (t) => {
+  for (const when of ["before Pi started it", "while it runs"]) {
+    const { driver } = await suggesting(t, "suggestion-held");
+    const abort = new AbortController();
+    const answer = driver.requestPromptSuggestion({ prompt: "Suggest", signal: abort.signal });
+    if (when === "while it runs") await driver.setConfig({ model: "openai/mini" });
+    abort.abort();
+    assert.equal(driver.canRequestPromptSuggestion(), false);
+    assert.equal(await driver.prompt("next"), "end_turn");
+    assert.equal((await answer).text, null, when);
+    assert.deepEqual((await answer).usage?.inputTokens, 5);
+    assert.equal(driver.canRequestPromptSuggestion(), true, "the next turn has its own offer");
+  }
+  const { driver } = await suggesting(t, "suggestion-held-uncounted");
+  const abort = new AbortController();
+  const answer = driver.requestPromptSuggestion({ prompt: "Suggest", signal: abort.signal });
+  abort.abort();
+  assert.deepEqual(await answer, { text: null }, "no usage when Pi counted nothing");
+});
+
+test("Pi RPC drops an offer once another message is sent, and one it never got", async (t) => {
+  const { driver } = await suggesting(t, "suggestion");
+  const turn = driver.prompt("next");
+  assert.equal(driver.canRequestPromptSuggestion(), false);
+  await turn;
+  driver.dispose();
+  assert.equal(driver.canRequestPromptSuggestion(), false);
+  const plain = await suggesting(t, "normal");
+  assert.equal(plain.driver.canRequestPromptSuggestion(), false);
+  assert.equal(plain.driver.promptSuggestionModel(), null);
+});
+
+test("Pi RPC fails a suggestion when Pi exits before it answers", async (t) => {
+  const { driver } = await suggesting(t, "suggestion-exit");
+  await assert.rejects(driver.requestPromptSuggestion({ prompt: "Suggest", signal: new AbortController().signal }), /stopped before it answered/);
+});
+
+test("Pi RPC reads only its own extension's suggestion messages", () => {
+  const events: SessionEventPayload[] = [];
+  const driver = new PiRpcDriver({ ...options(), env: { [PI_SECURITY_REQUEST_NONCE_ENV]: "security" } }, callbacks(events));
+  const sent: unknown[] = [];
+  const state = driver as any;
+  state.peer = { send: (value: unknown) => { sent.push(value); return true; }, dispose: () => {} };
+  const encode = (value: unknown) => Buffer.from(JSON.stringify(value)).toString("base64url");
+  const dialog = (id: string, nonce: string, encoded: string) => state.onRpcEvent({ type: "extension_ui_request", id, method: "input",
+    title: `${PI_SUGGESTION_TITLE}\n${PI_SUGGESTION_PREFIX}${nonce}.${encoded}` });
+  dialog("forged", "other", encode({ offer: "a/b" }));
+  assert.equal(driver.canRequestPromptSuggestion(), false);
+  assert.deepEqual(events.map((event) => event.kind), ["question_request"], "another extension's dialog stays a question");
+  for (const encoded of ["", "%%%", encode([]), encode({ running: "unknown" })]) dialog("bad", "security", encoded);
+  assert.deepEqual([driver.canRequestPromptSuggestion(), events.length], [false, 1]);
+  assert.deepEqual(sent, Array(4).fill({ type: "extension_ui_response", id: "bad", cancelled: true }));
+  state.onRpcEvent({ type: "extension_ui_request", method: "setStatus", statusKey: PI_SUGGESTION_STATUS_KEY, statusText: `security.${encode({ id: "unknown", text: "x" })}` });
+  state.peer = null;
+  driver.dispose();
 });
