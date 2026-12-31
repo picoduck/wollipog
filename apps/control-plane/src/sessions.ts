@@ -25622,7 +25622,10 @@ export class SessionsService {
         ? "ask" as const
         : policyDecision.effect;
       // Ownership and reminder routing must see the same policy-enriched request that is stored.
-      if (effectiveEffect === "ask" && policyDecision.policy) {
+      // A fresh allow cannot settle an offline waiter. Stamping it as an ask would
+      // incorrectly make the request human-only under both campaign control modes.
+      const deferredAllow = disconnected === "awaiting" && policyDecision.effect === "allow";
+      if (effectiveEffect === "ask" && policyDecision.policy && !deferredAllow) {
         approval.governancePolicyId = policyDecision.policy.policyId;
         if (policyDecision.policy.builtin || policyDecision.policy.conditions?.humanRequired) approval.humanRequired = true;
       }

@@ -164,7 +164,8 @@ export class BackgroundPolicies {
     for (const [key, other] of this.waiting) {
       if (other.expiresAt !== undefined && other.expiresAt <= Date.now()) this.waiting.delete(key);
     }
-    if (request.approvalRequestId) this.activeChecks.add(sessionId);
+    // A slow probe on a live socket may recover without a new registration.
+    if (request.approvalRequestId && !this.online()) this.activeChecks.add(sessionId);
     const input = this.input(binding, request.context, true);
     if (!input) return deny("Session is no longer active.");
     const toolName = input.scope.toolName;

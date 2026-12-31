@@ -7428,6 +7428,27 @@ test("Guardian-direct merge receipts consume once and fail closed across every c
     return { db, hub, svc, parent: parent.data, child, createChild, arm, receipt, permission, runnerEvent };
   };
 
+  await t.test("a disconnected unarmed allow stays eligible for campaign approval", () => {
+    const { db, svc, child, permission } = setup();
+    try {
+      db.isBackgroundRunner = () => true;
+      assert.ok(svc.upsertGovernancePolicy({
+        policyId: "allow-command", name: "Allow Command", priority: 100, enabled: true,
+        effect: "allow", scope: { toolName: "commandExecution" },
+      }).ok);
+      svc.onSessionEvent(child.id, { ...permission("echo ready"), disconnectedPolicy: "awaiting" });
+      const approval = db.getSession(child.id)?.pendingApproval;
+      assert.ok(approval);
+      assert.equal(approval.governancePolicyId, undefined);
+      assert.equal(parentControlRequestEligible("questions_and_approvals", approval), true);
+      const full = db.campaignPolicyRequest(child.id, { mode: "full_control", boundary: {
+        version: 1, revision: 1, issueScopeRevision: 1, repository: "owner/repo", objective: "Test",
+        authorizedByUserId: "owner", authorizedAt: Date.now(), operations: ["tool_approval"], delegatablePolicyIds: [],
+      } }, approval);
+      assert.ok(!full.humanRequired);
+    } finally { db.close(); }
+  });
+
   for (const effect of ["ask", "deny"] as const) {
     await t.test("a disconnected armed command must still honor " + effect + " on replay", async () => {
       const { db, hub, svc, child, arm, permission } = setup();
@@ -17640,12 +17661,17 @@ test("background hook parity, disconnected asks and receipt idempotency across r
     for (let i = 0; i < 20; i++) assert.equal(engine.hook(id, request(effect + i)).decision, expected?.decision);
     assert.equal(engine.hook(id, { ...request("tampered"), policies: [] }).decision, "deny");
   }
+  let online = true;
   const slowProbe = new BackgroundPolicies(root, {
     readMeta: () => ({ status: "running", costUsd: 0 } as SessionMeta), toolCallIds: () => [],
-  }, () => true);
+  }, () => online);
   slowProbe.update({ sessionId: id, campaign: false, policies: [] });
-  assert.equal(slowProbe.hook(id, request("busy")).decision, "ask",
-    "an HTTP probe deadline alone does not authorize a local decision");
+  const busy = slowProbe.hook(id, request("busy"));
+  assert.equal(busy.decision, "ask", "an HTTP probe deadline alone does not authorize a local decision");
+  assert.equal(slowProbe.hook(id, { ...request("busy"), approvalRequestId: busy.approvalRequestId }).decision, "ask");
+  online = false;
+  assert.equal(slowProbe.hook(id, request("later")).decision, "defer",
+    "a slow online poll must not suppress local evaluation in a later outage");
   const ask = engine.hook(id, request("wait"));
   assert.equal(ask.decision, "ask");
   const poll = { ...request("wait"), approvalRequestId: ask.approvalRequestId };
