@@ -37,6 +37,8 @@ import { CampaignLaunchInspections } from "./campaign-launch-inspection.js";
 import WebSocket from "ws";
 import { ProcessingWindow } from "./processing-window.js";
 import { SessionPreferenceSyncQueue, flushPreferenceSyncBarrier } from "./preference-sync-queue.js";
+import { catchUpOrder, replayReconnectNotices, saveReconnectNotice, settleReconnectNotice } from "./reconnect-messages.js";
+import { pendingRequests } from "@wollipog/protocol";
 import { durableUpdateMessage, sessionCommandUpdateMessage, projectReconnectOutboxMessage, republishReconnectState } from "./reconnect-republish.js";
 import {
   parseMessage,
@@ -1067,6 +1069,7 @@ function sameAcpCapabilities(
 let ws: WebSocket | null = null;
 let controlPlanePeerRefused = false;
 let registered = false;
+let backgroundSessionCatchUp = false;
 let parkDisconnected: ReturnType<typeof setInterval> | undefined;
 let controlPlaneProtocolVersion: number | null = null;
 let republishWindow: ProcessingWindow | null = null;
@@ -2050,6 +2053,15 @@ function projectMessageForCurrentProtocol(msg: RunnerToControlPlane): RunnerToCo
 }
 
 function sendUp(msg: RunnerToControlPlane): void {
+  if (tunnel && (msg.type === "governance_tripped" || msg.type === "session_worktree_retirement_refused")) {
+    try {
+      const saved = saveReconnectNotice(store, msg);
+      if (backgroundSessionCatchUp) msg = saved;
+    } catch (error) {
+      // A disk error must never prevent a runner-side threshold cancellation.
+      log(`could not persist ${msg.type} for reconnect: ${errText(error)}`);
+    }
+  }
   // Registration precedes agent discovery, so the review-session capability it advertised can say
   // no reviewer is available. Every update recomputes it, including the existing five-minute
   // discovery pass, so repaired tools/agents recover without reconnecting.
@@ -3001,11 +3013,28 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }
       backoff = INITIAL_BACKOFF_MS;
       registered = true;
+      backgroundSessionCatchUp = !!tunnel && msg.backgroundSessionCatchUp === true &&
+        runnerSupportsProtocol(msg.protocolVersion, "backgroundSessionCatchUp");
       clearInterval(parkDisconnected);
       parkDisconnected = undefined;
       controlPlaneProtocolVersion = msg.protocolVersion ?? null;
       backgroundPolicies?.replace(runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundApprovalPolicies")
         ? msg.backgroundApprovalSnapshots : undefined);
+      // Before any live state, including restart recovery. v452–454 still consume
+      // buffered events, v455 holds the inventory until this FIFO fence.
+      try {
+        const sendReceipt = (message: RunnerToControlPlane) => ws!.send(JSON.stringify(message));
+        if (msg.backgroundApprovalSnapshots && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundApprovalPolicies")) {
+          backgroundPolicies?.replay(sendReceipt, log);
+        }
+        if (backgroundSessionCatchUp) sendReceipt({ type: "background_policy_replay_complete" });
+      } catch {
+        // A partial replay must restart on a fresh connection. Its completion
+        // frame must never land in an outbox for a different control plane version.
+        log("Policy replay interrupted during registration. Reconnecting.");
+        ws?.terminate();
+        break;
+      }
       // Before anything that can throw (session recovery writes metadata): a setup that changed
       // after the register frame was built must still reach this control plane.
       publishAntigravitySetupOnRegistration();
@@ -3021,6 +3050,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       // Share one session-store scan across the synchronous registration handlers instead of
       // re-reading every meta.json four separate times on reconnect.
       const registeredSessions = store.listSessions();
+      if (backgroundSessionCatchUp) registeredSessions.sort(catchUpOrder);
       // Every recorded review outcome goes up again; the control plane keeps the first (#3368).
       if (runnerSupportsProtocol(controlPlaneProtocolVersion, "reviewSession")) {
         for (const update of sessions.reviewSessionUpdates(registeredSessions)) sendUp(update);
@@ -3046,11 +3076,13 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         controlPlaneProtocolVersion, harnessInstallationChoices, automaticAccountSwitchConfigurationSynchronized));
       log(`registered (heartbeat every ${msg.heartbeatIntervalMs}ms)`);
       if (ws) startHeartbeat(ws, msg.heartbeatIntervalMs);
-      if (msg.backgroundApprovalSnapshots && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundApprovalPolicies")) {
-        // Dedicated durable receipts precede buffered provider permission events.
-        backgroundPolicies?.replay(message => ws!.send(JSON.stringify(message)), log);
-      }
-      flushOutbox();
+      if (backgroundSessionCatchUp) {
+        // Everything in this FIFO predates the negotiated inventory. Replaying even a suffix
+        // can erase an already visible approval, replay old usage or revive a completed turn.
+        outbox.drain();
+        replayReconnectNotices(registeredSessions, sendUp);
+        sendUp({ type: "provider_logins_updated", runnerId: config.runnerId, logins: metadata.providerLogins ?? [] });
+      } else flushOutbox();
       // Whatever registration the previous socket lost, this control plane has not seen (#1841).
       if (runnerSupportsProtocol(controlPlaneProtocolVersion, "agentControlRecovery")) {
         revalidateLiveAgentControl(sessions.liveSessionIds());
@@ -3094,7 +3126,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       // their immediate reconnect path, including authoritative empty projections.
       if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "runnerProcessingBarriers")) sessions.reportQueues(registeredSessions);
       sessions.reportCapacity(true, registeredSessions);
-      sessions.reportGovernanceTrips();
+      if (!backgroundSessionCatchUp) sessions.reportGovernanceTrips();
       sessions.recoverAllOrphanedWork(registeredSessions);
       if (!runnerSupportsProtocol(controlPlaneProtocolVersion, "runnerProcessingBarriers")) {
         for (const receipt of durableCommands.recentUpdates()) sendDurableUpdate(receipt);
@@ -3634,6 +3666,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       break;
     case "rearm_governance":
       sessions.rearmGovernance(msg.sessionId, msg.config, msg.holdFor, msg.campaignBudgetDispatch);
+      if (tunnel) settleReconnectNotice(store, msg);
       break;
     case "media_review_dispatch":
       runCommandTask("media_review_dispatch", mediaReviewers.dispatch(msg.dispatch));
@@ -3684,13 +3717,27 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     case "provider_baseline_authorization_result":
       sessions.resolveProviderBaselineAuthorization(msg.requestId, msg.allowed);
       break;
+    case "worktree_refusal_ack":
+      if (backgroundSessionCatchUp) settleReconnectNotice(store, msg);
+      break;
     case "resolve_permission":
+      if (msg.occurrenceId && !pendingRequests(store.readMeta(msg.sessionId)?.pendingApproval)
+        .some(item => item.requestId === msg.requestId && item.occurrenceId === msg.occurrenceId)) break;
       sessions.resolvePermission(msg.sessionId, msg.requestId, msg.optionId, msg.resolvedByParentSessionId, msg.resolvedBy,
         msg.automaticResponse, msg.providerBaselineOwnerUserId);
+      if (backgroundSessionCatchUp && msg.occurrenceId) {
+        sendUp({ type: "session_answer_received", sessionId: msg.sessionId, occurrenceId: msg.occurrenceId });
+      }
       break;
     case "answer_question":
+      if (backgroundSessionCatchUp && msg.occurrenceId && !pendingRequests(store.readMeta(msg.sessionId)?.pendingApproval)
+        .some(item => item.requestId === msg.requestId && (item.occurrenceId === msg.occurrenceId ||
+          (!item.occurrenceId && item.recoveryReason === "provider_restart")))) break;
       sessions.answerQuestion(msg.sessionId, msg.requestId, msg.answers, msg.action, msg.resolvedByParentSessionId,
         msg.occurrenceId, msg.answerSummary, msg.answeredByUserId, msg.automaticResponse);
+      if (backgroundSessionCatchUp && msg.occurrenceId) {
+        sendUp({ type: "session_answer_received", sessionId: msg.sessionId, occurrenceId: msg.occurrenceId });
+      }
       break;
     case "rewind_session": {
       // Serialize behind the same per-session queue as mutating git actions: a rewind

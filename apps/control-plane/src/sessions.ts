@@ -237,6 +237,7 @@ import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerG
   type SessionCommandInvocationUpdateMessage,
   type SessionCommandInvocationView,
   type PendingApproval,
+  type AnswerQuestionMessage, type ResolvePermissionMessage,
   type PermissionResolver,
   type ParentControlDecisionPolicy,
   type ParentControlMode,
@@ -372,6 +373,7 @@ import {
   FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS,
   WorkflowDecisionRevocationRolledBack,
 } from "./db.js";
+import { BackgroundAnswers, historyDismissalSubject, requireHistoryForPermission } from "./background-answers.js";
 import { questionPolicyAnswers } from "./question-policy.js";
 import type { SessionEvent } from "@wollipog/protocol";
 import type { UiEvidenceReviewDelivery, UiEvidenceReviewReceipt } from "@wollipog/protocol";
@@ -2682,6 +2684,13 @@ export class SessionsService {
   private readonly seedProposalsInFlight = new Set<string>();
   /** Generic request screens in flight, by session and occurrence, so a restored card never starts two. */
   private readonly credentialScreensInFlight = new Set<string>();
+  private readonly backgroundAnswers: BackgroundAnswers;
+  // Only a current inventory or a live frame can authorize a card. Pages can
+  // supply the missing usage and retire requests, never manufacture new ones.
+  private readonly deferredRequests = new Map<string, {
+    connection: WeakRef<object>; epoch: number | null; throughSeq: number; pending: PendingApproval;
+    live: Set<string>;
+  }>();
 
   constructor(
     private readonly db: ControlPlaneDb,
@@ -2712,6 +2721,7 @@ export class SessionsService {
     if (operatorValidationPermits && operatorValidationPermits.database !== db.raw()) throw new Error("Validation permits require the same durable database.");
     if (preparedMediaActiveStops && preparedMediaActiveStops.database !== db.raw()) throw new Error("Dedicated media Stop requires the same durable database.");
     this.mediaSessionPurposes = new MediaSessionPurposes(this.db.raw());
+    this.backgroundAnswers = new BackgroundAnswers(db, hub);
     this.decisionRuntime = new DecisionRuntime({ db, settings: new DecisionModelSettings(db), transport: hubDecisionTransport(hub) });
     this.promptOutbox = new SessionPromptOutbox(this.db, this.hub, this.log,
       (now) => this.expireWorkflowDecisions(now));
@@ -2797,7 +2807,10 @@ export class SessionsService {
     return [sessionSpawnSafetyPolicy(), ...this.db.listGovernancePolicies()];
   }
 
-  replayDisconnectedDecision(runnerId: string, receipt: import("@wollipog/protocol").DisconnectedPolicyDecision, waiting: boolean): boolean {
+  replayDisconnectedDecision(
+    runnerId: string, receipt: import("@wollipog/protocol").DisconnectedPolicyDecision, waiting: boolean,
+    joiningStatus?: SessionStatus,
+  ): boolean {
     if (!receipt || typeof receipt.id !== "string" || !/^[a-f0-9]{64}$/.test(receipt.id) ||
         typeof receipt.sessionId !== "string" || typeof receipt.requestId !== "string" ||
         !receipt.requestId || receipt.requestId.length > 1024 ||
@@ -2814,7 +2827,10 @@ export class SessionsService {
     const now = Date.now();
     const hookAsk = receipt.kind === "policy_hook" && receipt.outcome === "asked";
     const context = toolName ? { toolName } : undefined;
-    if (hookAsk && waiting && !isTerminal(session.status) && session.status !== "idle" &&
+    // v455 processes receipts before inventory. A queued turn may already be
+    // waiting on a hook while the last control-plane view still says idle.
+    const current = joiningStatus ?? session.status;
+    if (hookAsk && waiting && !isTerminal(session.status) && !isTerminal(current) && current !== "idle" &&
         (receipt.expiresAt === undefined || receipt.expiresAt > now)) {
       if (session.driver !== "claude-code" || !/^hook_[A-Za-z0-9_-]{32}$/.test(requestId) ||
           typeof receipt.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(receipt.fingerprint)) return false;
@@ -7217,9 +7233,10 @@ export class SessionsService {
     // session is parked with the card rather than silently refused.
     const turnError = this.budgetTurnError(session);
     if (turnError) return fail(turnError, 409);
+    const backgroundDelivery = delivery && this.backgroundCatchUp(session.runnerId);
     const backgroundPrompt = !delivery && this.db.isBackgroundRunner?.(session.runnerId) &&
       runnerSupportsProtocol(this.db.getRunner(session.runnerId)?.protocolVersion, "durablePromptQueueIdentity");
-    if (!pausedCampaign && !backgroundPrompt && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
+    if (!pausedCampaign && !backgroundPrompt && !backgroundDelivery && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     const admissionQueuedPrompt = !delivery &&
       (session.status === "queued" || session.status === "starting");
     if (admissionQueuedPrompt) {
@@ -7447,7 +7464,10 @@ export class SessionsService {
     // A prompt admitted behind authoritative input is runner-queued work, not a new turn. Keep the
     // input card intact; the runner advances status only after the input resolves and this dequeues.
     // Otherwise preserve runner-authoritative admission state while its provider slot is queued.
-    if ((!backgroundPrompt || this.hub.isRunnerOnline(session.runnerId)) && !pausedCampaign && !pendingInputBarrier && (!durablePrompt || (session.status !== "queued" && session.status !== "starting"))) {
+    // An offline outbox entry has not started a turn. A returning idle inventory
+    // must not announce that a scheduled or interactive message has finished.
+    const stagedOffline = (backgroundPrompt || backgroundDelivery) && !this.hub.isRunnerOnline(session.runnerId);
+    if (!stagedOffline && !pausedCampaign && !pendingInputBarrier && (!durablePrompt || (session.status !== "queued" && session.status !== "starting"))) {
       // The socket send below can still reject synchronously. Defer campaign-attestation
       // invalidation until its success boundary so an undelivered prompt is a true no-op.
       // A caller that knows the provider is idle and follows the durable receipts admits the
@@ -22935,7 +22955,7 @@ export class SessionsService {
     }
 
     const settle = sentAnswer && this.db.questionAnswerers.sendNow(sentAnswer);
-    const sent = this.hub.sendToRunner(session.runnerId, {
+    const sent = this.sendProviderAnswer(session, pending, {
       type: "answer_question", sessionId, requestId, answers, action,
       ...(pending.occurrenceId ? { occurrenceId: pending.occurrenceId } : {}),
       ...(answerSummary ? { answerSummary } : {}),
@@ -23396,8 +23416,8 @@ export class SessionsService {
     const attributed = automaticResponse && actor.kind === "system" && !resolvedBy && (pending.kind === "question" ||
       optionId === null || pending.options.find((option) => option.optionId === optionId)?.kind?.startsWith("reject"))
       ? { automaticResponse } : {};
-    const sent = this.hub.sendToRunner(
-      session.runnerId,
+    const sent = this.sendProviderAnswer(
+      session, pending,
       pending.kind === "question"
         ? {
             type: "answer_question", sessionId, requestId, answers: {}, action: "dismiss",
@@ -23484,6 +23504,7 @@ export class SessionsService {
    * disconnected (#5224). Active in-flight title generations keep their own controller/epoch until
    * settled or explicitly cancelled on delete. */
   private pruneSessionEphemeralState(sessionId: string, mode: "archive" | "delete" | "disconnect"): void {
+    this.deferredRequests.delete(sessionId);
     this.automaticQuestions.delete(sessionId);
     this.estimateInterruptedTurns.delete(sessionId);
     if (mode === "archive" || mode === "delete") {
@@ -24794,6 +24815,7 @@ export class SessionsService {
     // A runner too old to prove provider retirement serves this generation: neither its checkpoint
     // nor anything a later runner relays for it frees the slot (#3788).
     if (fromRunnerId) this.noteServingRunner(sessionId, fromRunnerId);
+    if (isTerminal(status)) this.deferredRequests.delete(sessionId);
     if (fromRunnerId && isTerminal(status) && budgetCheckpoint) {
       this.db.campaignBudgets.recordCheckpoint(sessionId, budgetCheckpoint);
       // History can arrive after terminal status. Its durable hydration completes settlement.
@@ -24994,6 +25016,7 @@ export class SessionsService {
             : { kind: "max_tool_calls", maxCalls: message.threshold },
         });
     }
+    if (this.backgroundCatchUp(runnerId)) this.notifyTransition(session, message.sessionId);
     this.hub.sessionChangedById(message.sessionId);
     return true;
   }
@@ -25010,6 +25033,11 @@ export class SessionsService {
   private dailyBudgetFor(sessionId: string): DailyBudget | null {
     const owner = this.db.sessionPersonalUser(sessionId);
     return owner ? this.dailyBudgetForOwner(owner.organizationId, owner.userId, owner.isOwner) : null;
+  }
+
+  private hasDailyBudget(sessionId: string): boolean {
+    const owner = this.db.sessionPersonalUser(sessionId);
+    return !!owner && (this.db.getUsageDailyBudget(owner.organizationId).perUserUsd ?? 0) > 0;
   }
 
   /** Admission must recheck other sessions' spend even when this session has been idle. */
@@ -25598,42 +25626,6 @@ export class SessionsService {
       payload.disconnectedPolicy && this.db.isBackgroundRunner?.(head.runnerId) &&
       runnerSupportsProtocol(this.db.getRunner(head.runnerId)?.protocolVersion, "backgroundApprovalPolicies")
       ? payload.disconnectedPolicy : undefined;
-    const permissionDecision = payload.kind === "permission_request" ? (() => {
-      const approval = incomingRequest!;
-      const escalatedBy = reviewerForAudit(payload.context?.escalatedBy);
-      // Awaiting requests are still undecided. Recheck deny and Human Required rules
-      // before any workflow admission or delegation can answer them.
-      const policyDecision = disconnected === "settled" || approval.kind === "authentication"
-        ? { effect: "ask" as const, policy: null, matchedPolicyIds: [] }
-        : evaluateApprovalPolicies(
-            {
-              scope: approvalScope(session(), approval),
-              status: session().status,
-              costUsd: session().costUsd,
-              toolCallCount: this.db.countToolCalls(sessionId),
-              escalated: Boolean(escalatedBy),
-            },
-            this.governancePolicies(),
-          );
-      const policyOption = policyDecision.effect === "ask"
-        ? undefined
-        : optionForPolicy(approval, policyDecision.effect);
-      const effectiveEffect = policyDecision.effect === "allow" && (!policyOption || disconnected === "awaiting")
-        ? "ask" as const
-        : policyDecision.effect;
-      // Ownership and reminder routing must see the same policy-enriched request that is stored.
-      // A fresh allow cannot settle an offline waiter. Stamping it as an ask would
-      // incorrectly make the request human-only under both campaign control modes.
-      const deferredAllow = disconnected === "awaiting" && policyDecision.effect === "allow";
-      if (effectiveEffect === "ask" && policyDecision.policy && !deferredAllow) {
-        approval.governancePolicyId = policyDecision.policy.policyId;
-        if (policyDecision.policy.builtin || policyDecision.policy.conditions?.humanRequired) approval.humanRequired = true;
-      }
-      return { escalatedBy, policyDecision, policyOption, effectiveEffect };
-    })() : null;
-    const suppressRequestReminder = Boolean(
-      incomingRequest && this.orchestratorOwnsGenericRequest(session(), incomingRequest),
-    );
     const isCompletedUserMessage = payload.kind === "user_message" &&
       payload.final !== false && !payload.commandInvocation;
     const generatedOwnership = (head.titleSource ?? "generated") === "generated";
@@ -25653,9 +25645,22 @@ export class SessionsService {
       this.runnerProtocolVersion(head.runnerId),
       "indexedHistory",
     );
+    if (payload.kind === "permission_resolved" || payload.kind === "question_resolved") {
+      this.retireDeferredRequest(sessionId, payload, runnerSeq);
+    }
     if (runnerSeq != null) {
       const cursor = this.db.getHydratedSeq(sessionId);
-      if (runnerSeq <= cursor) return; // already ingested (duplicate live frame / replay)
+      if (runnerSeq <= cursor) {
+        // A forced probe can have committed the event while this frame was
+        // queued. Apply the live request once, without appending it again.
+        if (incomingRequest && disconnected !== "settled" && this.backgroundCatchUp(head.runnerId) &&
+            this.backgroundAnswers.takeProbedRequest(head.runnerId, sessionId, incomingRequest, history?.historyEpoch ?? null, runnerSeq)) {
+          this.deferRequest(session(), incomingRequest, history?.historyEpoch ?? null, runnerSeq, !disconnected);
+          if (history?.complete) this.settleDeferredRequests(sessionId);
+          else void this.hydrateHistory(sessionId);
+        }
+        return;
+      }
       this.db.invalidateCampaignReportsForLiveEvent(sessionId, payload, now);
       if (runnerSeq !== cursor + 1) {
         this.db.observeSessionAttentionEvent(sessionId, payload, now, `runner:${history?.historyEpoch ?? "legacy"}:${runnerSeq}`);
@@ -25663,6 +25668,9 @@ export class SessionsService {
         // A runner without indexed history still proves how far its log goes, so nothing sent before the
         // gap is filled counts as sent into a complete history (#2605).
         this.db.reconcileRunnerHistory(sessionId, indexedHistory ? history.historyEpoch! : undefined, runnerSeq, now);
+        if (incomingRequest && disconnected !== "settled" && this.backgroundCatchUp(head.runnerId)) {
+          this.deferRequest(session(), incomingRequest, history?.historyEpoch ?? null, runnerSeq, !disconnected);
+        }
         this.noteLiveContinuationArm(sessionId, payload);
         this.rehydrate.add(sessionId);
         void this.hydrateHistory(sessionId);
@@ -25670,6 +25678,11 @@ export class SessionsService {
       }
     }
 
+    const permissionDecision = payload.kind === "permission_request"
+      ? this.evaluatePermission(session(), incomingRequest!, disconnected) : null;
+    const suppressRequestReminder = Boolean(
+      incomingRequest && this.orchestratorOwnsGenericRequest(session(), incomingRequest),
+    );
     // Persist the refusal before advancing the runner cursor. A crash before the cursor write
     // leaves a replayable event, and the campaign receipt deduplicates the notice on replay.
     if (fromRunnerId && payload.kind === "tool_call_update" && payload.providerForgeRefusal) {
@@ -25804,203 +25817,19 @@ export class SessionsService {
       const approval = incomingRequest!;
       // Already resolved by this provider occurrence. Never answer a reused request id.
       if (disconnected === "settled") return;
-      const { escalatedBy, policyDecision, policyOption, effectiveEffect } = permissionDecision!;
-      if (escalatedBy) {
-        this.recordGovernanceAudit(
-          session(),
-          approval,
-          "review",
-          "escalated",
-          escalatedBy,
-          now,
-        );
-      }
-      this.recordGovernanceAudit(
-        session(),
-        approval,
-        "request",
-        "pending",
-        { kind: "agent", id: session().agentId ?? session().driver },
-        now,
-      );
-
-      const occupiedHook = this.db.getSession(sessionId)?.pendingApproval;
-      if (occupiedHook?.kind === "policy_hook") {
-        const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
-        this.hub.sendToRunner(head.runnerId, {
-          type: "resolve_permission",
-          sessionId,
-          requestId: approval.requestId,
-          optionId,
-        });
-        this.recordGovernanceAudit(
-          session(),
-          approval,
-          "resolution",
-          "denied",
-          { kind: "system", id: "policy-hook-turn-barrier" },
-          now,
-          { optionId },
-        );
-        this.hub.sessionChangedById(sessionId);
-        return;
-      }
-
-      if (policyDecision.policy) {
-        this.recordGovernanceAudit(
-          session(),
-          approval,
-          "policy_decision",
-          effectiveEffect === "ask" ? "asked" : effectiveEffect === "allow" ? "allowed" : "denied",
-          { kind: "policy", id: policyDecision.policy.policyId },
-          now,
-          { governancePolicyId: policyDecision.policy.policyId },
-        );
-      }
-
-      // #4120: an armed merge that gained a hold since arming (a prerequisite PR not yet observed
-      // MERGED afresh) is refused here, at the last point the control plane sees the command, before
-      // automatic admission, a policy or a person could allow it: nobody may answer it with an allow.
-      // The approval stays armed; the requester is parked on the prerequisite and woken once it merges.
-      const heldArmed = this.heldArmedMerge(session(), approval);
-      if (heldArmed) {
-        const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
-        this.hub.sendToRunner(head.runnerId, { type: "resolve_permission", sessionId, requestId: approval.requestId, optionId });
-        this.recordGovernanceAudit(session(), approval, "resolution", "denied", { kind: "system", id: "campaign-merge-hold" }, now, {
-          optionId,
-          ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
-        });
-        this.mergeHeld(session(), heldArmed.decision.occurrenceId, heldArmed.held);
-        this.hub.sessionChangedById(sessionId);
-        return;
-      }
-      // #4319: an armed merge whose repository was left out after arming, the same way, before anyone can allow it.
-      if (this.excludedArmedMerge(session(), approval)) {
-        const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
-        this.hub.sendToRunner(head.runnerId, { type: "resolve_permission", sessionId, requestId: approval.requestId, optionId });
-        this.recordGovernanceAudit(session(), approval, "resolution", "denied", { kind: "system", id: "campaign-excluded-repository" }, now, {
-          optionId,
-          ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
-        });
-        this.hub.sessionChangedById(sessionId);
-        return;
-      }
-      const actionAdmission = effectiveEffect === "deny" || approval.humanRequired
-        ? null
-        : this.workflowDecisionActionForPermission(session(), approval);
-      if (actionAdmission) {
-        const actor: GovernanceActor = { kind: "system", id: "workflow-decision-action-admission" };
-        const sent = this.hub.sendToRunner(head.runnerId, {
-          type: "resolve_permission",
-          sessionId,
-          requestId: approval.requestId,
-          optionId: actionAdmission.optionId,
-        });
-        if (sent) {
-          const consumed = this.db.consumeWorkflowDecisionAction(
-            actionAdmission.decision.occurrenceId,
-            actionAdmission.commandDigest,
-            now,
-          );
-          if (!consumed) {
-            throw new Error("delivered workflow decision action admission could not be consumed");
-          }
-          const current = this.db.getSession(sessionId)?.pendingApproval;
-          const remaining = pendingRequests(current).some((request) =>
-            request.ownerToolUseId || request.kind === "workflow_decision")
-            ? removePendingRequest(current, approval.requestId) : null;
-          this.db.setPendingApproval(sessionId, remaining);
-          this.db.updateSessionStatus(sessionId, hasBlockingPendingRequest(remaining) ? "input_required" : "running", now);
-          this.recordWorkflowDecisionAudit(consumed, "consumed", actor, now);
-          this.retireResumeConsumedByRequester(consumed, now);
-          this.recordGovernanceAudit(session(), approval, "resolution", "allowed", actor, now, {
-            optionId: actionAdmission.optionId,
-            ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
-            workflowDecision: {
-              occurrenceId: consumed.occurrenceId,
-              parentSessionId: consumed.controllingSessionId,
-              childSessionId: consumed.sessionId,
-              category: consumed.category,
-              policyRevision: consumed.policyRevision,
-              resourceDigest: consumed.resourceDigest,
-            },
-          });
-          this.gateOnPolicy(sessionId, now);
-          this.hub.sessionChangedById(sessionId);
-          this.hub.sessionChangedById(consumed.controllingSessionId);
-          return;
-        }
-        this.recordGovernanceAudit(session(), approval, "resolution", "delivery_failed", actor, now, {
-          optionId: actionAdmission.optionId,
-          ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
-          workflowDecision: {
-            occurrenceId: actionAdmission.decision.occurrenceId,
-            parentSessionId: actionAdmission.decision.controllingSessionId,
-            childSessionId: actionAdmission.decision.sessionId,
-            category: actionAdmission.decision.category,
-            policyRevision: actionAdmission.decision.policyRevision,
-            resourceDigest: actionAdmission.decision.resourceDigest,
-          },
-        });
-        // A failed one-shot delivery is itself the admission outcome for this event. Do not fall
-        // through to an ordinary allow policy and send the same request a second time: retain both
-        // the armed decision and the human-visible card so a fresh runner request can retry it.
-        this.db.setPendingApproval(
-          sessionId,
-          addPendingRequestPreservingRunnerGuardrails(this.db.getSession(sessionId)?.pendingApproval, approval),
-        );
-        this.db.updateSessionStatus(sessionId, "input_required", now);
-        this.notifyTransition(session(), sessionId);
-        this.publishCampaignAttentionTransition(campaignBefore);
-        return;
-      }
-
-      if (effectiveEffect !== "ask") {
-        const actor: GovernanceActor = { kind: "policy", id: policyDecision.policy!.policyId };
-        const optionId = policyOption?.optionId ?? null;
-        const sent = this.hub.sendToRunner(head.runnerId, {
-          type: "resolve_permission",
-          sessionId,
-          requestId: approval.requestId,
-          optionId,
-          // The Decision Record names the policy that settled this occurrence (#2628).
-          resolvedBy: { kind: "policy", policyId: policyDecision.policy!.policyId },
-        });
-        if (sent) {
-          const current = this.db.getSession(sessionId)?.pendingApproval;
-          const remaining = pendingRequests(current).some((request) =>
-            request.ownerToolUseId || request.kind === "workflow_decision")
-            ? removePendingRequest(current, approval.requestId) : null;
-          this.db.setPendingApproval(sessionId, remaining);
-          // A deny (including null-option cancellation) returns control to the still-active agent
-          // turn just like a selected reject_once, so both auto effects remain running here.
-          this.db.updateSessionStatus(sessionId, hasBlockingPendingRequest(remaining) ? "input_required" : "running", now);
-          this.recordGovernanceAudit(
-            session(),
-            approval,
-            "resolution",
-            effectiveEffect === "allow" ? "allowed" : "denied",
-            actor,
-            now,
-            { optionId, governancePolicyId: policyDecision.policy!.policyId },
-          );
-          // The runner ask may have displaced an already-tripped cost/tool card. Re-derive it now,
-          // exactly like the manual resolution path, so auto-policy delivery cannot open a window.
-          this.gateOnPolicy(sessionId, now);
-          this.hub.sessionChangedById(sessionId);
-          return;
-        }
-        this.recordGovernanceAudit(session(), approval, "resolution", "delivery_failed", actor, now, {
-          optionId,
-          governancePolicyId: policyDecision.policy!.policyId,
-        });
-      }
+      const resolution = this.resolvePermissionPolicy(session(), approval, permissionDecision!, now);
+      if (resolution === "resolved") return;
 
       this.db.setPendingApproval(
         sessionId,
         addPendingRequestPreservingRunnerGuardrails(this.db.getSession(sessionId)?.pendingApproval, approval),
       );
       this.db.updateSessionStatus(sessionId, "input_required", now);
+      if (resolution === "admission_failed") {
+        this.notifyTransition(session(), sessionId);
+        this.publishCampaignAttentionTransition(campaignBefore);
+        return;
+      }
       // Push BEFORE any runner-side trailing status event (which would then be a non-transition).
       if (this.executeStandingRootRequest(sessionId, approval)) return;
       this.notifyTransition(session(), sessionId);
@@ -26209,6 +26038,238 @@ export class SessionsService {
 
     this.hub.sessionChangedById(sessionId);
     this.publishCampaignAttentionTransition(campaignBefore);
+  }
+
+  private evaluatePermission(session: SessionView, approval: PendingApproval, disconnected?: "settled" | "awaiting") {
+    const sessionId = session.id;
+    const escalatedBy = reviewerForAudit(approval.context?.escalatedBy);
+    // Awaiting requests are still undecided. Recheck deny and Human Required rules
+    // before any workflow admission or delegation can answer them.
+    const policyDecision = disconnected === "settled" || approval.kind === "authentication"
+      ? { effect: "ask" as const, policy: null, matchedPolicyIds: [] }
+      : evaluateApprovalPolicies(
+          {
+            scope: approvalScope(session, approval),
+            status: session.status,
+            costUsd: session.costUsd,
+            toolCallCount: this.db.countToolCalls(sessionId),
+            escalated: Boolean(escalatedBy),
+          },
+          this.governancePolicies(),
+        );
+    const policyOption = policyDecision.effect === "ask"
+      ? undefined
+      : optionForPolicy(approval, policyDecision.effect);
+    const effectiveEffect = policyDecision.effect === "allow" && (!policyOption || disconnected === "awaiting")
+      ? "ask" as const
+      : policyDecision.effect;
+    // Ownership and reminder routing must see the same policy-enriched request that is stored.
+    // A fresh allow cannot settle an offline waiter. Stamping it as an ask would
+    // incorrectly make the request human-only under both campaign control modes.
+    const deferredAllow = disconnected === "awaiting" && policyDecision.effect === "allow";
+    if (effectiveEffect === "ask" && policyDecision.policy && !deferredAllow) {
+      approval.governancePolicyId = policyDecision.policy.policyId;
+      if (policyDecision.policy.builtin || policyDecision.policy.conditions?.humanRequired) approval.humanRequired = true;
+    }
+    return { escalatedBy, policyDecision, policyOption, effectiveEffect };
+  }
+
+  /** Run the same admission, hook barrier and policy checks for a live request and
+   * an unanswered occurrence recovered from inventory. The caller owns card projection. */
+  private resolvePermissionPolicy(
+    session: SessionView, approval: PendingApproval,
+    permissionDecision: ReturnType<SessionsService["evaluatePermission"]>, now: number,
+  ): "resolved" | "admission_failed" | "pending" {
+    const sessionId = session.id;
+    const send = (message: ResolvePermissionMessage, retry = true) => this.backgroundCatchUp(session.runnerId)
+      ? this.backgroundAnswers.send(session, approval, message, retry)
+      : this.hub.sendToRunner(session.runnerId, message);
+    const { escalatedBy, policyDecision, policyOption, effectiveEffect } = permissionDecision;
+    if (escalatedBy) {
+      this.recordGovernanceAudit(
+        session,
+        approval,
+        "review",
+        "escalated",
+        escalatedBy,
+        now,
+      );
+    }
+    this.recordGovernanceAudit(
+      session,
+      approval,
+      "request",
+      "pending",
+      { kind: "agent", id: session.agentId ?? session.driver },
+      now,
+    );
+
+    const occupiedHook = this.db.getSession(sessionId)?.pendingApproval;
+    if (occupiedHook?.kind === "policy_hook") {
+      const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
+      send({
+        type: "resolve_permission",
+        sessionId,
+        requestId: approval.requestId,
+        optionId,
+      });
+      this.recordGovernanceAudit(
+        session,
+        approval,
+        "resolution",
+        "denied",
+        { kind: "system", id: "policy-hook-turn-barrier" },
+        now,
+        { optionId },
+      );
+      this.hub.sessionChangedById(sessionId);
+      return "resolved";
+    }
+
+    if (policyDecision.policy) {
+      this.recordGovernanceAudit(
+        session,
+        approval,
+        "policy_decision",
+        effectiveEffect === "ask" ? "asked" : effectiveEffect === "allow" ? "allowed" : "denied",
+        { kind: "policy", id: policyDecision.policy.policyId },
+        now,
+        { governancePolicyId: policyDecision.policy.policyId },
+      );
+    }
+
+    // #4120: an armed merge that gained a hold since arming (a prerequisite PR not yet observed
+    // MERGED afresh) is refused here, at the last point the control plane sees the command, before
+    // automatic admission, a policy or a person could allow it: nobody may answer it with an allow.
+    // The approval stays armed; the requester is parked on the prerequisite and woken once it merges.
+    const heldArmed = this.heldArmedMerge(session, approval);
+    if (heldArmed) {
+      const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
+      send({ type: "resolve_permission", sessionId, requestId: approval.requestId, optionId });
+      this.recordGovernanceAudit(session, approval, "resolution", "denied", { kind: "system", id: "campaign-merge-hold" }, now, {
+        optionId,
+        ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
+      });
+      this.mergeHeld(session, heldArmed.decision.occurrenceId, heldArmed.held);
+      this.hub.sessionChangedById(sessionId);
+      return "resolved";
+    }
+    // #4319: an armed merge whose repository was left out after arming, the same way, before anyone can allow it.
+    if (this.excludedArmedMerge(session, approval)) {
+      const optionId = approval.options.find((option) => option.kind === "reject_once")?.optionId ?? null;
+      send({ type: "resolve_permission", sessionId, requestId: approval.requestId, optionId });
+      this.recordGovernanceAudit(session, approval, "resolution", "denied", { kind: "system", id: "campaign-excluded-repository" }, now, {
+        optionId,
+        ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
+      });
+      this.hub.sessionChangedById(sessionId);
+      return "resolved";
+    }
+    const actionAdmission = effectiveEffect === "deny" || approval.humanRequired
+      ? null
+      : this.workflowDecisionActionForPermission(session, approval);
+    if (actionAdmission) {
+      const actor: GovernanceActor = { kind: "system", id: "workflow-decision-action-admission" };
+      const sent = send({
+        type: "resolve_permission",
+        sessionId,
+        requestId: approval.requestId,
+        optionId: actionAdmission.optionId,
+      }, false);
+      if (sent) {
+        const consumed = this.db.consumeWorkflowDecisionAction(
+          actionAdmission.decision.occurrenceId,
+          actionAdmission.commandDigest,
+          now,
+        );
+        if (!consumed) {
+          throw new Error("delivered workflow decision action admission could not be consumed");
+        }
+        const current = this.db.getSession(sessionId)?.pendingApproval;
+        const remaining = pendingRequests(current).some((request) =>
+          request.ownerToolUseId || request.kind === "workflow_decision")
+          ? removePendingRequest(current, approval.requestId) : null;
+        this.db.setPendingApproval(sessionId, remaining);
+        this.db.updateSessionStatus(sessionId, hasBlockingPendingRequest(remaining) ? "input_required" : "running", now);
+        this.recordWorkflowDecisionAudit(consumed, "consumed", actor, now);
+        this.retireResumeConsumedByRequester(consumed, now);
+        this.recordGovernanceAudit(session, approval, "resolution", "allowed", actor, now, {
+          optionId: actionAdmission.optionId,
+          ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
+          workflowDecision: {
+            occurrenceId: consumed.occurrenceId,
+            parentSessionId: consumed.controllingSessionId,
+            childSessionId: consumed.sessionId,
+            category: consumed.category,
+            policyRevision: consumed.policyRevision,
+            resourceDigest: consumed.resourceDigest,
+          },
+        });
+        this.gateOnPolicy(sessionId, now);
+        this.hub.sessionChangedById(sessionId);
+        this.hub.sessionChangedById(consumed.controllingSessionId);
+        return "resolved";
+      }
+      this.recordGovernanceAudit(session, approval, "resolution", "delivery_failed", actor, now, {
+        optionId: actionAdmission.optionId,
+        ...(policyDecision.policy ? { governancePolicyId: policyDecision.policy.policyId } : {}),
+        workflowDecision: {
+          occurrenceId: actionAdmission.decision.occurrenceId,
+          parentSessionId: actionAdmission.decision.controllingSessionId,
+          childSessionId: actionAdmission.decision.sessionId,
+          category: actionAdmission.decision.category,
+          policyRevision: actionAdmission.decision.policyRevision,
+          resourceDigest: actionAdmission.decision.resourceDigest,
+        },
+      });
+      // A failed one-shot delivery is itself the admission outcome for this event. Do not fall
+      // through to an ordinary allow policy and send the same request a second time: retain both
+      // the armed decision and the human-visible card so a fresh runner request can retry it.
+      return "admission_failed";
+    }
+
+    if (effectiveEffect !== "ask") {
+      const actor: GovernanceActor = { kind: "policy", id: policyDecision.policy!.policyId };
+      const optionId = policyOption?.optionId ?? null;
+      const sent = send({
+        type: "resolve_permission",
+        sessionId,
+        requestId: approval.requestId,
+        optionId,
+        // The Decision Record names the policy that settled this occurrence (#2628).
+        resolvedBy: { kind: "policy", policyId: policyDecision.policy!.policyId },
+      });
+      if (sent) {
+        const current = this.db.getSession(sessionId)?.pendingApproval;
+        const remaining = pendingRequests(current).some((request) =>
+          request.ownerToolUseId || request.kind === "workflow_decision")
+          ? removePendingRequest(current, approval.requestId) : null;
+        this.db.setPendingApproval(sessionId, remaining);
+        // A deny (including null-option cancellation) returns control to the still-active agent
+        // turn just like a selected reject_once, so both auto effects remain running here.
+        this.db.updateSessionStatus(sessionId, hasBlockingPendingRequest(remaining) ? "input_required" : "running", now);
+        this.recordGovernanceAudit(
+          session,
+          approval,
+          "resolution",
+          effectiveEffect === "allow" ? "allowed" : "denied",
+          actor,
+          now,
+          { optionId, governancePolicyId: policyDecision.policy!.policyId },
+        );
+        // The runner ask may have displaced an already-tripped cost/tool card. Re-derive it now,
+        // exactly like the manual resolution path, so auto-policy delivery cannot open a window.
+        this.gateOnPolicy(sessionId, now);
+        this.hub.sessionChangedById(sessionId);
+        return "resolved";
+      }
+      this.recordGovernanceAudit(session, approval, "resolution", "delivery_failed", actor, now, {
+        optionId,
+        governancePolicyId: policyDecision.policy!.policyId,
+      });
+    }
+
+    return "pending";
   }
 
   /** A runner went offline — interrupt its still-active sessions. */
@@ -26435,12 +26496,145 @@ export class SessionsService {
     this.registrationNotifiedHumanTokens.delete(campaignId);
   }
 
+  private backgroundCatchUp(runnerId: string): boolean {
+    return !!this.db.isBackgroundRunner?.(runnerId) &&
+      runnerSupportsProtocol(this.runnerProtocolVersion(runnerId), "backgroundSessionCatchUp");
+  }
+
+  private sendProviderAnswer(session: SessionView, pending: PendingApproval, message: ResolvePermissionMessage | AnswerQuestionMessage): boolean {
+    return this.backgroundCatchUp(session.runnerId)
+      ? this.backgroundAnswers.send(session, pending, message)
+      : this.hub.sendToRunner(session.runnerId, message);
+  }
+
+  private deferRequest(
+    session: SessionView, request: PendingApproval, epoch: number | null, throughSeq: number, live = false,
+  ): void {
+    const connection = this.hub.runnerConnection(session.runnerId);
+    if (!connection) return;
+    const prior = this.deferredRequests.get(session.id);
+    const same = prior?.connection.deref() === connection && prior.epoch === epoch ? prior : undefined;
+    const pending = addPendingRequest(same?.pending, request);
+    const liveIds = new Set(pendingRequests(pending).flatMap(p =>
+      p.occurrenceId && (same?.live.has(p.occurrenceId) || live && p.occurrenceId === request.occurrenceId)
+        ? [p.occurrenceId] : []));
+    this.deferredRequests.set(session.id, { connection: new WeakRef(connection), epoch, throughSeq, pending, live: liveIds });
+  }
+
+  private retireDeferredRequest(sessionId: string, payload: SessionEventPayload, seq?: number): void {
+    const deferred = this.deferredRequests.get(sessionId);
+    if (!deferred || (seq != null && seq <= deferred.throughSeq)) return;
+    const pending = this.updateTrailingAsk(deferred.pending, payload);
+    if (pending) deferred.pending = pending;
+    else this.deferredRequests.delete(sessionId);
+  }
+
+  private permissionNeedsHistory(source: "snapshot" | "gap"): boolean {
+    // The snapshot includes the current cost. A live frame after a gap can
+    // also be missing usage events, so check cost conditions there too.
+    return this.governancePolicies().some(({ enabled, conditions }) => enabled && (
+      conditions?.minToolCalls != null || conditions?.maxToolCalls != null ||
+      (source === "gap" && (conditions?.minCostUsd != null || conditions?.maxCostUsd != null))
+    ));
+  }
+
+  private settleDeferredRequests(sessionId: string): void {
+    const deferred = this.deferredRequests.get(sessionId);
+    if (!deferred) return;
+    const history = this.db.getRunnerHistoryState(sessionId);
+    if (!history) return;
+    const unavailable = !history.complete || history.hydratedSeq < deferred.throughSeq;
+    this.deferredRequests.delete(sessionId);
+    const session = this.db.getSession(sessionId);
+    const connection = deferred.connection.deref();
+    if (!session || !connection || connection !== this.hub.runnerConnection(session.runnerId) ||
+        (deferred.epoch != null && history.historyEpoch !== deferred.epoch) ||
+        isTerminal(session.status) || session.archived || this.db.hasSessionStopIntent(sessionId) ||
+        this.db.isTombstoned(sessionId)) return;
+    const campaignBefore = this.campaignAttentionController(session);
+    const now = Date.now();
+    for (const request of pendingRequests(deferred.pending)) {
+      const current = this.db.getSession(sessionId)!;
+      if (pendingRequests(current.pendingApproval).some(p => p.requestId === request.requestId)) continue;
+      if (request.kind === "question") {
+        if (current.pendingApproval?.kind === "policy_hook" && !request.async) {
+          this.sendProviderAnswer(current, request, { type: "answer_question", sessionId,
+            requestId: request.requestId, answers: {}, action: "dismiss" });
+          continue;
+        }
+      } else if (unavailable && request.kind !== "authentication" && current.pendingApproval?.kind !== "policy_hook" &&
+          this.permissionNeedsHistory("gap")) {
+        // The provider is parked. Never infer an allow (even a human one) or
+        // spend a one-shot admission against unknown usage. Dismissal is safe.
+        requireHistoryForPermission(request);
+      } else {
+        const turn: SessionView = { ...current, status: "running" };
+        // Live allows still apply. A later allow must never authorize an
+        // occurrence that waited for a decision during the outage.
+        const live = request.occurrenceId && deferred.live.has(request.occurrenceId);
+        const decision = this.evaluatePermission(turn, request, live ? undefined : "awaiting");
+        if (this.resolvePermissionPolicy(turn, request, decision, now) === "resolved") continue;
+      }
+      this.db.setPendingApproval(sessionId, addPendingRequestPreservingRunnerGuardrails(current.pendingApproval, request));
+      if (!request.async) this.db.updateSessionStatus(sessionId, "input_required", now);
+    }
+    this.applyStandingCampaignResponses(sessionId);
+    this.notifyTransition(session, sessionId);
+    this.hub.sessionChangedById(sessionId);
+    this.publishCampaignAttentionTransition(campaignBefore);
+  }
+
+  /** Only current, unanswered occurrences can need policy processing. History
+   * can contain settled requests with the same provider id and is never actionable. */
+  private recoverBackgroundPermissions(
+    session: SessionView, snapshot: SessionSnapshot, now: number, liveOccurrences?: ReadonlySet<string>,
+  ): SessionSnapshot {
+    if (!snapshot.pendingApproval || session.archived || isTerminal(snapshot.status)) return snapshot;
+    // Disconnect can leave the cached row stopped or idle. The provider was
+    // running when it asked, before its own request parked the turn.
+    const turn: SessionView = { ...session, costUsd: Math.max(session.costUsd, snapshot.costUsd),
+      status: snapshot.status === "input_required" ? "running" : snapshot.status };
+    const prior = pendingRequests(session.pendingApproval);
+    const [first, ...rest] = pendingRequests(snapshot.pendingApproval).filter(request => {
+      if (!request.occurrenceId || request.recoveryReason || (request.kind && request.kind !== "permission")) return true;
+      const existing = prior.find(p => p.requestId === request.requestId && p.occurrenceId === request.occurrenceId);
+      if (existing) {
+        if (existing.governancePolicyId) request.governancePolicyId = existing.governancePolicyId;
+        if (existing.humanRequired) request.humanRequired = true;
+        if (historyDismissalSubject(existing)) requireHistoryForPermission(request);
+        return true;
+      }
+      const live = liveOccurrences?.has(request.occurrenceId);
+      if (this.permissionNeedsHistory("snapshot")) {
+        // Registration's neutral cursor cannot establish a count. The negotiated
+        // snapshot follows, naming the precise epoch and tail we have to read.
+        if (snapshot.historyEpoch == null) return false;
+        const history = this.db.getRunnerHistoryState(session.id);
+        if (history?.historyEpoch !== snapshot.historyEpoch || history.hydratedSeq < snapshot.seq) {
+          this.deferRequest(session, request, snapshot.historyEpoch, snapshot.seq, live);
+          return false;
+        }
+      }
+      const decision = this.evaluatePermission(turn, request, live ? undefined : "awaiting");
+      this.resolvePermissionPolicy(turn, request, decision, now);
+      return true;
+    });
+    const pendingApproval = first ? { ...first, ...(rest.length ? { additionalRequests: rest } : {}) } : null;
+    return this.backgroundAnswers.project(session.runnerId, { ...snapshot,
+      status: snapshot.status === "input_required" && !hasBlockingPendingRequest(pendingApproval) ? "running" : snapshot.status,
+      pendingApproval });
+  }
+
+  pendingBackgroundAnswers(runnerId: string): ReadonlySet<string> {
+    return this.backgroundAnswers.pending(runnerId);
+  }
+
   /** Socket registration uses this bounded drain; a superseded connection cannot finish an
    * inventory or write its remaining snapshots. No transaction is held across an event-loop yield. */
   async hydrateRunnerSessionsCooperatively(
     runnerId: string,
     snapshots: SessionSnapshot[],
-    options: { isCurrent: () => boolean; yieldToLoop?: () => Promise<void> },
+    options: { isCurrent: () => boolean; yieldToLoop?: () => Promise<void>; priorAnswers?: ReadonlySet<string> },
   ): Promise<boolean> {
     const started = performance.now();
     let batches = 0;
@@ -26453,7 +26647,7 @@ export class SessionsService {
       durationMs: Math.round(performance.now() - started),
     }));
     const steps = this.runnerSessionHydrationSteps(runnerId, snapshots, (count) => { affectedCampaigns = count; }, reconciliationId,
-      (event) => diagnostic(event));
+      (event) => diagnostic(event), options.priorAnswers);
     diagnostic("runner_reconciliation_started");
     const deferProjectRefreshes = typeof this.hub.beginDeferredProjectRefreshes === "function" &&
       typeof this.hub.endDeferredProjectRefreshes === "function";
@@ -26485,9 +26679,15 @@ export class SessionsService {
 
   private *runnerSessionHydrationSteps(
     runnerId: string, snapshots: SessionSnapshot[], onCampaignCount?: (count: number) => void,
-    reconciliationId = randomUUID(), onProgress?: (event: string) => void,
+    reconciliationId = randomUUID(), onProgress?: (event: string) => void, priorAnswers?: ReadonlySet<string>,
   ): Generator<void, void> {
     const now = Date.now();
+    const catchUp = this.backgroundCatchUp(runnerId);
+    if (catchUp) {
+      this.backgroundAnswers.rejoin(runnerId, snapshots, priorAnswers);
+      const rank = (s: SessionSnapshot) => isTerminal(s.status) ? 2 : s.status === "idle" ? 1 : 0;
+      snapshots = [...snapshots].sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt);
+    }
     const byId = new Set(snapshots.map((s) => s.id));
     const versions = this.db.runnerSessionReconciliationVersions(runnerId);
     const absentIds = [...versions.keys()].filter((id) => !byId.has(id));
@@ -26534,19 +26734,32 @@ export class SessionsService {
     // and ownership checks are refreshed after yielding, so UI actions remain authoritative.
     for (let offset = 0; offset < snapshots.length; offset += 32) {
       if (offset === 0) onProgress?.("runner_reconciliation_first_batch_started");
-      const chunk = snapshots.slice(offset, offset + 32);
+      const chunk = snapshots.slice(offset, offset + 32).map(s =>
+        catchUp && s.pendingApproval ? this.backgroundAnswers.project(runnerId, s) : s);
       const existingById = new Map<string, SessionView | null>();
+      // Applying usage can create a control-plane card even when the incoming
+      // snapshot has no request and its busy status has not changed.
+      const parked = new Set<string>();
       const supportsRetirementProof = runnerSupportsProtocol(
         this.runnerProtocolVersion(runnerId),
         "campaignProviderRetirementProof",
       );
-      for (const snap of chunk) {
+      for (const [index, snap] of chunk.entries()) {
         let owner = existingById.get(snap.id);
         if (owner === undefined) {
           owner = this.db.getSession(snap.id);
           existingById.set(snap.id, owner);
         }
         if (owner?.runnerId !== runnerId) continue;
+        // A cancelled turn can look idle before its runner-owned limit card
+        // arrives. Keep the busy status until the negotiated runtime inventory
+        // (ordered after the limit notices) can announce the actual outcome.
+        // A daily allowance also needs the negotiated cursor to book today's usage.
+        if (catchUp && snap.status === "idle" && !snap.pendingApproval && snap.historyEpoch == null &&
+            (owner.status === "running" || owner.status === "starting" || owner.status === "queued") &&
+            (snap.config?.maxToolCalls || snap.config?.costBudgetUsd || this.hasDailyBudget(snap.id))) {
+          chunk[index] = { ...snap, status: owner.status };
+        }
         // A runner too old to prove provider retirement keeps the generation's slot held (#3788).
         if (!supportsRetirementProof) this.db.campaignBudgets.noteServingRunner(snap.id, runnerId);
         this.db.campaignBudgets.noteRetirementHold(snap.id, runnerId, snap.campaignRetirementHold);
@@ -26617,7 +26830,7 @@ export class SessionsService {
                   this.hub.sessionEventsReset(snap.id, this.db.listEvents(snap.id), reset.eventEpoch ?? 0);
                   if (snap.seq > 0) this.rehydrate.add(snap.id);
                 }
-                this.gateOnPolicy(snap.id, now);
+                if (this.gateOnPolicy(snap.id, now)) parked.add(snap.id);
                 this.restorePendingWorkflowDecisionCards(snap.id);
                 // Policy evaluation can create new work after admission. Keep the original
                 // post-update delivery path, with its own FULL writes, for that fresh work.
@@ -26697,20 +26910,28 @@ export class SessionsService {
           } else if (snap.status !== "idle") {
             this.db.clearPolicyResumeStatus(snap.id);
           }
-          const history = this.db.updateSessionFromSnapshot(snap.id, snap, now);
+          // Registration has no negotiated cursor. A probe on this socket can
+          // already have read a later request. Only a runtime cursor can retire it.
+          this.deferredRequests.delete(snap.id);
+          const current = catchUp ? this.recoverBackgroundPermissions(existing, snap, now) : snap;
+          const history = this.db.updateSessionFromSnapshot(snap.id, current, now);
           if (history?.reset) {
             const reset = this.db.getSession(snap.id)!;
             this.hub.sessionEventsReset(snap.id, this.db.listEvents(snap.id), reset.eventEpoch ?? 0);
             if (snap.seq > 0) this.rehydrate.add(snap.id);
           }
         } else {
-          this.db.createSessionFromSnapshot(snap, runnerId, now);
+          if (catchUp && snap.pendingApproval && !isTerminal(snap.status)) {
+            this.db.createSessionFromSnapshot({ ...snap, pendingApproval: null }, runnerId, now);
+            const current = this.recoverBackgroundPermissions(this.db.getSession(snap.id)!, snap, now);
+            this.db.updateSessionFromSnapshot(snap.id, current, now);
+          } else this.db.createSessionFromSnapshot(snap, runnerId, now);
         }
         this.synchronizeCostReconciliation(snap.id, snap.costReconciliationRevision ?? 0);
         // A provisional disconnect clears projected cards while durable policy state survives.
         // Hydration is the settle-like moment that re-derives guardrails and restores typed cards.
         // gateOnPolicy is idempotent and no-ops when a runner card holds the slot or nothing is tripped.
-        this.gateOnPolicy(snap.id, now);
+        if (this.gateOnPolicy(snap.id, now)) parked.add(snap.id);
         this.restorePendingWorkflowDecisionCards(snap.id);
         this.deliverHeldWorkflowDecisionResumes(snap.id, now);
         this.deliverHeldRestartNotices(snap.id, now);
@@ -26721,7 +26942,15 @@ export class SessionsService {
         this.hub.sessionChangedById(snap.id);
         recordAppliedVersion(snap.id);
       }
-      for(const snap of chunk) this.settleCampaignUsage(snap.id);
+      for (const snap of chunk) {
+        this.settleCampaignUsage(snap.id);
+        const before = existingById.get(snap.id);
+        if (catchUp && before?.runnerId === runnerId && !before.archived && !this.db.isTombstoned(snap.id) &&
+            (parked.has(snap.id) || before.status !== snap.status ||
+              before.pendingApproval?.occurrenceId !== snap.pendingApproval?.occurrenceId)) {
+          this.notifyTransition(before, snap.id);
+        }
+      }
       if (offset === 0) onProgress?.("runner_reconciliation_first_batch_completed");
       yield;
     }
@@ -26821,6 +27050,9 @@ export class SessionsService {
   applySessionRuntimeUpdate(runnerId: string, snapshot: SessionSnapshot, batch?: RunnerAttentionBatch): void {
     const existing = this.db.getSession(snapshot.id);
     if (!existing || existing.runnerId !== runnerId || this.db.isTombstoned(snapshot.id)) return;
+    if (snapshot.pendingApproval && this.backgroundCatchUp(runnerId)) {
+      snapshot = this.backgroundAnswers.project(runnerId, snapshot);
+    }
     // A runner too old to prove provider retirement keeps the generation's slot held (#3788).
     this.noteServingRunner(snapshot.id, runnerId);
     this.db.campaignBudgets.noteRetirementHold(snapshot.id, runnerId, snapshot.campaignRetirementHold);
@@ -26864,8 +27096,16 @@ export class SessionsService {
     } else {
       this.db.clearPolicyResumeStatus(snapshot.id);
     }
-    const history = this.db.updateSessionFromSnapshot(snapshot.id, runtimeSnapshot, now);
-    this.finishSessionRuntimeUpdate({ existing, runtimeSnapshot, unacknowledgedRevision, campaignBefore }, history, now, batch);
+    const prior = this.deferredRequests.get(snapshot.id);
+    const connection = prior?.connection.deref();
+    const live = prior && connection && (prior.epoch == null || prior.epoch === runtimeSnapshot.historyEpoch) &&
+      connection === this.hub.runnerConnection(runnerId) ? prior.live : undefined;
+    if (this.backgroundCatchUp(runnerId)) this.backgroundAnswers.forgetProbe(runnerId, snapshot.id, snapshot);
+    this.deferredRequests.delete(snapshot.id);
+    const current = runtimeSnapshot.pendingApproval && this.backgroundCatchUp(runnerId)
+      ? this.recoverBackgroundPermissions(existing, runtimeSnapshot, now, live) : runtimeSnapshot;
+    const history = this.db.updateSessionFromSnapshot(snapshot.id, current, now);
+    this.finishSessionRuntimeUpdate({ existing, runtimeSnapshot: current, unacknowledgedRevision, campaignBefore }, history, now, batch);
   }
 
   /** Apply consecutive live snapshots from one runner in arrival order (#2601). Each run of up to
@@ -26912,6 +27152,11 @@ export class SessionsService {
     batch?: RunnerAttentionBatch,
   ): (CommittedRuntimeUpdate & { before: () => void }) | null {
     const sessionId = snapshot.id;
+    if (this.deferredRequests.has(sessionId) || (snapshot.pendingApproval && this.backgroundCatchUp(runnerId))) return null;
+    // Charging one session can park its siblings. Apply that charge and the
+    // resulting cards before another snapshot captures its notification baseline.
+    if (snapshot.seq > 0 && this.backgroundCatchUp(runnerId) && this.hasDailyBudget(sessionId) &&
+        snapshot.seq > this.db.getHydratedSeq(sessionId)) return null;
     const existing = this.db.getSession(sessionId);
     if (!existing || existing.runnerId !== runnerId || this.db.isTombstoned(sessionId) ||
         this.pendingMediaLifecycle(existing) || this.db.hasSessionStopIntent(sessionId) ||
@@ -27003,12 +27248,21 @@ export class SessionsService {
       this.hub.sessionEventsReset(sessionId, this.db.listEvents(sessionId), reset.eventEpoch ?? 0);
       this.rehydrate.add(sessionId);
       void this.hydrateHistory(sessionId);
+    } else if (history && history.tailSeq > history.hydratedSeq && this.backgroundCatchUp(existing.runnerId)) {
+      // Registration has a neutral cursor. The negotiated inventory is the first
+      // authoritative tail, including events produced during the handshake.
+      if (this.hydrating.has(sessionId)) this.rehydrate.add(sessionId);
+      void this.hydrateHistory(sessionId, { priority: "background" });
     }
     // The ledger may price a token residual the runner reported at zero cost (Codex), so the
     // settled session total, not the runner's figure, decides whether a budget gate re-evaluates.
     if (runtimeSnapshot.status === "idle" || runtimeSnapshot.costUsd > existing.costUsd ||
+        (history && history.tailSeq > history.hydratedSeq && this.backgroundCatchUp(existing.runnerId) && this.hasDailyBudget(sessionId)) ||
         this.db.sessionCostUsd(sessionId) > existing.costUsd) {
       this.gateOnPolicy(sessionId, now);
+      this.notifyTransition(existing, sessionId);
+    } else if (runtimeSnapshot.pendingApproval && this.backgroundCatchUp(existing.runnerId)) {
+      // The agent may have asked while the registration acknowledgement was in flight.
       this.notifyTransition(existing, sessionId);
     }
     this.restorePendingWorkflowDecisionCards(sessionId);
@@ -27094,6 +27348,7 @@ export class SessionsService {
     force = false,
     priority: "interactive" | "background" = "interactive",
   ): Promise<void> {
+    let retried = false;
     try {
       do {
         this.rehydrate.delete(sessionId);
@@ -27103,7 +27358,15 @@ export class SessionsService {
         } else {
           await this.fetchHistoryOnce(sessionId);
         }
+        // Requeue behind other sessions once on failure. If history is still
+        // unavailable, surface the parked request without granting permission.
+        if (!retried && !this.rehydrate.has(sessionId) && this.deferredRequests.has(sessionId) &&
+            !this.db.getRunnerHistoryState(sessionId)?.complete) {
+          retried = true;
+          this.rehydrate.add(sessionId);
+        }
       } while (this.rehydrate.has(sessionId) && this.hub.isRunnerOnline(runnerId));
+      this.settleDeferredRequests(sessionId);
     } finally {
       this.hydrating.delete(sessionId);
       this.rehydrate.delete(sessionId);
@@ -27218,6 +27481,9 @@ export class SessionsService {
   private settleHydratedAsk(sessionId: string, trailingAsk: PendingApproval | null): void {
     if (!trailingAsk) return;
     const cur = this.db.getSession(sessionId);
+    // This peer publishes the complete current request set. A frozen history page
+    // can end before a resolution that already reached the live session.
+    if (cur && this.backgroundCatchUp(cur.runnerId)) return;
     if (cur && !isTerminal(cur.status) &&
         (cur.status === "input_required" || trailingAsk.async) && !cur.pendingApproval) {
       this.db.setPendingApproval(sessionId, trailingAsk);
@@ -27260,6 +27526,13 @@ export class SessionsService {
     if (!session || !initial) return;
     if (initial.complete && !force) return;
     let afterSeq = initial.hydratedSeq;
+    // A page reply bypasses the socket's stateful frame queue. Freeze ordinary
+    // catch-up at the last processed frame so a page cannot overtake a new live
+    // request and make it look like a duplicate. Forced probes still discover
+    // the runner's own boundary, including a history replacement.
+    const boundary = !force && initial.historyEpoch != null && this.backgroundCatchUp(session.runnerId)
+      ? { logEpoch: initial.historyEpoch, throughSeq: initial.tailSeq } : undefined;
+    const probe = !boundary && this.backgroundCatchUp(session.runnerId) ? this.hub.runnerConnection(session.runnerId) : undefined;
     let logEpoch: number | undefined;
     let throughSeq: number | undefined;
     let eventEpoch = initial.eventEpoch;
@@ -27291,7 +27564,7 @@ export class SessionsService {
             sessionId,
             afterSeq,
             limit,
-            ...(logEpoch !== undefined ? { logEpoch, throughSeq } : {}),
+            ...(logEpoch !== undefined ? { logEpoch, throughSeq } : boundary),
           },
           10_000,
         );
@@ -27392,6 +27665,13 @@ export class SessionsService {
           this.hub.sessionEvent(event, { suppressReminderWake: answered });
           trailingAsk = this.updateTrailingAsk(trailingAsk, applied.events[i]!.payload);
           const payload = applied.events[i]!.payload;
+          if (probe && afterSeq + i + 1 > initial.tailSeq &&
+              afterSeq + i + 1 > (this.deferredRequests.get(sessionId)?.throughSeq ?? 0)) {
+            this.backgroundAnswers.noteProbeEvent(probe, sessionId, payload, activeLogEpoch, afterSeq + i + 1);
+          }
+          if (payload.kind === "permission_resolved" || payload.kind === "question_resolved") {
+            this.retireDeferredRequest(sessionId, payload, afterSeq + i + 1);
+          }
           this.settleHydratedQuestionResolution(sessionId, payload);
           if (this.reconcileSteeringFromUserMessage(sessionId, payload, event.ts)) projectedSteering = true;
           if (payload.kind === "background_continuation_delivered") projectedBackgroundDelivery = true;

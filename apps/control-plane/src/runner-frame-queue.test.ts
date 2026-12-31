@@ -115,7 +115,7 @@ test("a frame arriving while attention flush yields is not stranded", async () =
 });
 
 test("only liveness, credential handshakes, and correlated replies bypass inventory ordering", () => {
-  for (const type of ["heartbeat", "agent_control_credential", "git_result", "session_history_page_result"])
+  for (const type of ["heartbeat", "agent_control_credential", "git_result", "session_history_page_result", "ssh_work_result"])
     assert.equal(runnerFrameBypassesInventory(type), true);
   for (const type of ["register", "session_runtime_updated", "session_event", "session_status",
     "durable_session_command_result", "stop_session_result", "unknown_result"])

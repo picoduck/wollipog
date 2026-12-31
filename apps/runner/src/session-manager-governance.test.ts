@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { ANTIGRAVITY_AGENT_ID, PROTOCOL_VERSION, type RunnerToControlPlane, type SessionConfig, type SessionEventPayload } from "@wollipog/protocol";
 import { BackgroundPolicies } from "./background-policies.js";
 import { SessionManager } from "./session-manager.js";
+import { replayReconnectNotices, saveReconnectNotice, settleReconnectNotice } from "./reconnect-messages.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 import { claudeProjectPathKey } from "./claude-background-work.js";
 
@@ -37,7 +38,7 @@ function meta(config: SessionConfig, appServer = false): SessionMeta {
   };
 }
 
-function harness(config: SessionConfig, appServer = false) {
+function harness(config: SessionConfig, appServer = false, disconnected = false) {
   const root = mkdtempSync(join(tmpdir(), "wollipog-sm-governance-"));
   const store = new SessionStore(root);
   store.create(meta(config, appServer));
@@ -57,7 +58,10 @@ function harness(config: SessionConfig, appServer = false) {
     workflowActionAdmissionRefusal: () => null,
   };
   const logs: string[] = [];
-  const sm = new SessionManager((message) => sent.push(message), (message) => logs.push(message), store, "test-runner");
+  const sm = new SessionManager((message) => {
+    if (disconnected) saveReconnectNotice(store, message);
+    else sent.push(message);
+  }, (message) => logs.push(message), store, "test-runner");
   const entry: any = {
     sessionId: "s_governance",
     client,
@@ -993,6 +997,43 @@ test("runner cancels once at the distinct tool threshold and ignores duplicate f
     assert.equal(h.cancels(), 1, "a tripped turn is cancelled only once");
   } finally {
     h.cleanup();
+  }
+});
+
+test("offline limits and archive refusals survive restart until their matching re-arm or receipt", () => {
+  const sessionId = "s_governance";
+  for (const kind of ["cost_budget", "max_tool_calls"] as const) {
+    const h = harness({ maxToolCalls: 1, costBudgetUsd: 1 }, false, true);
+    try {
+      (h.sm as any).onDriverEvent(sessionId, kind === "cost_budget"
+        ? { kind: "token_usage", inputTokens: 50, outputTokens: 1, costUsd: 2 }
+        : { kind: "tool_call", toolCallId: "one", title: "Tool", status: "pending" });
+      assert.equal(h.cancels(), 1);
+      assert.equal(h.sent.length, 0);
+      const trip = h.store.readMeta(sessionId)?.pendingGovernanceTrip;
+      assert.equal(trip?.kind, kind);
+      const refusal = { type: "session_worktree_retirement_refused" as const, sessionId,
+        worktreeId: "worktree", path: "/repo/topic", reason: "uncommitted changes" };
+      const previous = saveReconnectNotice(h.store, refusal);
+      const saved = saveReconnectNotice(h.store, refusal);
+      assert.ok(previous.type === refusal.type && previous.refusalId && saved.type === refusal.type && saved.refusalId);
+      h.store.flush(sessionId);
+      const restarted = new SessionStore(h.root);
+      const replay = () => {
+        const sent: RunnerToControlPlane[] = [];
+        replayReconnectNotices(restarted.listSessions(), msg => sent.push(msg));
+        return sent;
+      };
+      assert.deepEqual(replay(), [saved, trip]);
+      settleReconnectNotice(restarted, { type: "worktree_refusal_ack", sessionId, refusalId: previous.refusalId });
+      settleReconnectNotice(restarted, { type: "rearm_governance", sessionId, config: {} });
+      assert.deepEqual(replay(), [saved, trip]);
+      settleReconnectNotice(restarted, { type: "worktree_refusal_ack", sessionId, refusalId: saved.refusalId });
+      assert.deepEqual(replay(), [trip]);
+      settleReconnectNotice(restarted, { type: "rearm_governance", sessionId,
+        config: kind === "cost_budget" ? { costBudgetUsd: 3 } : { maxToolCalls: 3 } });
+      replayReconnectNotices(new SessionStore(h.root).listSessions(), () => assert.fail("settled notice replayed"));
+    } finally { h.cleanup(); }
   }
 });
 

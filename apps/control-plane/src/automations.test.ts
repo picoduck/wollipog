@@ -500,6 +500,36 @@ test("uncorrelated reconnect trips retain ordinary terminal-first settlement", (
   }
 });
 
+test("a background SSH automation prompt waits durably for reconnect under one command identity", () => {
+  const { db, service, online, delivered, restartService } = harness(PROTOCOL_VERSION, []);
+  try {
+    db.createBox({ boxId: "box", runnerId: "runner-1", sshTarget: "fixture", sshPort: 22, runnerDataDir: "fixture",
+      workspaces: [], autoReconnect: true, now: 1 });
+    db.bindBackgroundService("box", { port: 22, sha256: "a".repeat(64), credentialId: "fixture" });
+    db.registerRunner(runner("runner-1"), 1, PROTOCOL_VERSION);
+    db.createSession({ id: "target", runnerId: "runner-1", workspaceId: "ws-1", agentId: "agent-1",
+      title: "Target", useWorktree: false, driver: "acp", config: {}, now: 0 });
+    db.updateSessionStatus("target", "idle", 1);
+    const automation = service.create(baseSpec({ action: { kind: "prompt_session", sessionId: "target",
+      request: { text: "Continue" } } }), { kind: "human", id: "device" }, 0).data!;
+    online.delete("runner-1");
+    service.tick(60_000);
+    const execution = db.listAutomationExecutions(automation.automationId)[0]!;
+    const command = execution.commands![0]!;
+    assert.equal(delivered.length, 0);
+    online.add("runner-1");
+    const restarted = restartService();
+    restarted.tick(60_001);
+    assert.equal(delivered.length, 1);
+    restarted.onDurableCommandReceipt("runner-1", { type: "durable_session_command_update",
+      commandId: command.commandId, sessionId: "target", state: "completed", revision: 3 }, 60_002);
+    db.updateSessionStatus("target", "idle", 60_003);
+    restarted.tick(70_000);
+    assert.equal(delivered.length, 1);
+    assert.equal(db.getAutomationExecution(execution.executionId)?.status, "succeeded");
+  } finally { db.close(); }
+});
+
 test("a previous command's correlated trip cannot mark a later execution or rewrite settled receipts", () => {
   const { db, service } = harness();
   try {

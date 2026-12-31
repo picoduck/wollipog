@@ -846,6 +846,11 @@ export class Hub {
     return this.runnerSockets.get(runnerId) === socket;
   }
 
+  /** Opaque identity for work that may finish after the runner reconnects. */
+  runnerConnection(runnerId: string): object | undefined {
+    return this.runnerSockets.get(runnerId);
+  }
+
   /** Arrival and application of frames on the current authenticated connection keep replay live
    * when a heartbeat is behind inventory traffic or reads are paused. Avoid a durable write
    * for every replay frame. A replaced socket must never refresh its replacement's deadline. */

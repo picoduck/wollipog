@@ -1698,6 +1698,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 454: Background SSH work probe and explicit machine removal (#5568).
   454,
   // v455 slot
+  // 455: background SSH catch-up from session history and current inventories (#5570).
+  455,
   // v456 slot
   // v457 slot
   // v458 slot

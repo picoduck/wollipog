@@ -59,7 +59,9 @@ export function pushDecision(prev: PushDecisionPrev, next: SessionView): PushMes
       next.pendingRequestOwners.orchestrator > 0) return null;
   if (next.status === "input_required") {
     // Same status AND same ask → the trailing duplicate; anything else is a fresh ask.
-    if (prev.status === "input_required" && prev.pendingApproval?.requestId === next.pendingApproval?.requestId) {
+    if (prev.status === "input_required" && prev.pendingApproval?.requestId === next.pendingApproval?.requestId &&
+        (!prev.pendingApproval?.occurrenceId || !next.pendingApproval?.occurrenceId ||
+          prev.pendingApproval.occurrenceId === next.pendingApproval.occurrenceId)) {
       return null;
     }
     const what = next.pendingApproval?.title ? `: ${next.pendingApproval.title}` : "";

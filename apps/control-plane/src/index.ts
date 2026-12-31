@@ -1434,6 +1434,81 @@ app.register(async (instance) => {
     await svc.flushRunnerAttention(runnerId, currentSocket);
     runtimeAttentionBatch = undefined;
   };
+  type Inventory = Pick<Extract<RunnerToControlPlane, { type: "register" }>,
+    "runner" | "sessionSnapshots" | "liveSessions" | "protocolVersion"> & { priorAnswers?: ReadonlySet<string> };
+  let afterPolicies: Inventory | undefined;
+  const finishRegistration = async (runnerId: string, credentialId: string, msg: Inventory) => {
+    const { priorAnswers } = msg;
+    // Close/forget requests made while this runner was offline are durable. The registered
+    // frame is ordered first, so the runner can safely process these immediately afterward.
+    for (const shellId of shellRegistry.pendingCloseIds(runnerId)) {
+      hub.sendToRunner(runnerId, { type: "shell_close", shellId });
+    }
+    for (const snapshot of msg.sessionSnapshots ?? []) roleConversions.reconcile(runnerId, snapshot);
+    svc.recoverPendingSteeringResolutions(runnerId);
+    svc.recoverPendingSessionCommands(runnerId);
+    svc.retryDuePrompts(Date.now(), runnerId);
+    // A pre-v57 runner cannot emit the inventory fence that normally settles startup's
+    // reconnecting rows. Its old transport already kills shells on disconnect, so resolve
+    // those durable rows now; any queued legacy shell_exit frames remain idempotent.
+    for (const shell of shellRegistry.reconcileRegistration(runnerId, msg.protocolVersion, Date.now())) {
+      hub.shellExit(shell.sessionId, shell.shellId, null, shell.outputEndSeq);
+    }
+    // Phase 2: hydrate from the box's session snapshots (the source of truth) when present —
+    // this subsumes reconcile and lets a dashboard see sessions it didn't create. Fall back to
+    // reconcile for pre-Phase-2 runners. Keep reconcilingInventory active across both snapshot
+    // hydration and cooperative preference replay so no yield precedes the credential deferral
+    // guard and newly-materialized sessions receive their preferences in the same pass (#5219).
+    reconcilingInventory = Boolean(msg.sessionSnapshots);
+    try {
+      if (msg.sessionSnapshots) {
+        const completed = await svc.hydrateRunnerSessionsCooperatively(runnerId, msg.sessionSnapshots, {
+          isCurrent: currentSocket, priorAnswers,
+        });
+        if (!completed) return;
+      } else {
+        svc.reconcileRunnerSessions(runnerId, msg.liveSessions ?? []);
+      }
+      const preferencesSynced = await hub.syncRunnerPreferencesCooperatively(runnerId, {
+        isCurrent: currentSocket,
+      });
+      if (!preferencesSynced) return;
+    } finally {
+      reconcilingInventory = false;
+    }
+    svc.reconcileArchivedCampaignWorktrees(runnerId);
+    svc.recoverCampaignBudgetAllocations(runnerId);
+    svc.recoverCampaignReviewJobs(runnerId);
+    svc.recoverSessionReviewJobs(runnerId);
+    svc.recoverReviewSessions(runnerId);
+    // Every merge-queue watch on this runner resumes, or is reported lost to its session (#4071).
+    svc.recoverPullRequestWatches(runnerId);
+    // Media reviewers live outside the Session inventory; read back their durable outcomes.
+    videoEvidence.delegated.readback(runnerId);
+    automations.tick(Date.now());
+    automations.commandOutbox.flush(Date.now(), runnerId);
+    hub.runnerChanged(runnerId);
+    for (const projectId of db.projectIdsForRunner(runnerId)) hub.projectChangedById(projectId);
+    // If this runner is a box's runner (connected through the SSH tunnel), flip it online.
+    orchestrator.onRunnerRegistered(runnerId, credentialId);
+    // Campaign Locations excluded only while this runner was away are inspected again (#4117).
+    void campaignLocations.runnerReconnected(runnerId);
+    if (runnerSupportsProtocol(msg.protocolVersion, "campaignIssueScopeChanges")) {
+      for (const campaign of db.campaignIssueScopeRootsForRunner(runnerId)) {
+        void svc.synchronizeCampaignIssueScope(campaign.id);
+      }
+    }
+    // Registration completes with the machine's authoritative desired skill set so a fresh
+    // (or reconnected) runner converges without waiting for the next library mutation.
+    pushSkillsSync(runnerId);
+    // Heartbeats bypass the bounded FIFO during cooperative registration. Refresh once more
+    // at completion; live frames following the inventory are applied afterward, in order.
+    db.touch(runnerId, Date.now());
+    app.log.info(
+      `runner online: ${runnerId} (${msg.runner.hostname}, ${msg.runner.os}) ` +
+        `agents=[${msg.runner.agents.map((a) => a.id).join(", ")}]`,
+    );
+  };
   const handleRunnerFrame = (msg: RunnerToControlPlane, prepared?: PreparedLiveSessionEvent) =>
     withRunnerPersistenceRetry(() => applyRunnerFrame(msg, prepared), (retries, exhausted) => {
       app.log.warn({ event: "runner_persistence_contention", entryPoint: "runner_socket", runnerId,
@@ -1558,6 +1633,7 @@ app.register(async (instance) => {
           reconcileProviderProfileGrants(db, runnerId, db.getRunner(runnerId)?.providerAccounts, Date.now());
         }
         if (Array.isArray(msg.sessionSnapshots)) frameQueue.reserveInventory(msg.sessionSnapshots.length);
+        const catchUp = db.isBackgroundRunner(runnerId) && runnerSupportsProtocol(msg.protocolVersion, "backgroundSessionCatchUp");
         const backgroundApprovalSnapshots = hub.backgroundApprovalSnapshots(runnerId);
         if (backgroundApprovalSnapshots) db.resumeBackgroundHookPolling(runnerId, Date.now());
         send(socket, {
@@ -1566,6 +1642,7 @@ app.register(async (instance) => {
           ok: true,
           serverTime: Date.now(),
           heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
+          ...(catchUp ? { backgroundSessionCatchUp: true as const } : {}),
           protocolVersion: PROTOCOL_VERSION,
           ...(runnerSupportsProtocol(msg.protocolVersion, "runnerRestartRecovery")
             ? { rootOrchestratorSessionIds: db.runnerRootOrchestratorIds(runnerId) } : {}),
@@ -1595,79 +1672,31 @@ app.register(async (instance) => {
               })) ?? [] }
             : {}),
         });
-        // Close/forget requests made while this runner was offline are durable. The registered
-        // frame is ordered first, so the runner can safely process these immediately afterward.
-        for (const shellId of shellRegistry.pendingCloseIds(runnerId)) {
-          hub.sendToRunner(runnerId, { type: "shell_close", shellId });
+        if (catchUp) {
+          // The runner emits receipts, then the fence, then all ordinary state.
+          // Keep the inventory on this socket only. A replacement starts afresh.
+          const { runner, sessionSnapshots, liveSessions, protocolVersion } = msg;
+          afterPolicies = { runner, sessionSnapshots, liveSessions, protocolVersion,
+            priorAnswers: svc.pendingBackgroundAnswers(runnerId) };
+        } else {
+          await finishRegistration(runnerId, credential.credentialId, msg);
         }
-        for (const snapshot of msg.sessionSnapshots ?? []) roleConversions.reconcile(runnerId, snapshot);
-        svc.recoverPendingSteeringResolutions(runnerId);
-        svc.recoverPendingSessionCommands(runnerId);
-        svc.retryDuePrompts(Date.now(), runnerId);
-        // A pre-v57 runner cannot emit the inventory fence that normally settles startup's
-        // reconnecting rows. Its old transport already kills shells on disconnect, so resolve
-        // those durable rows now; any queued legacy shell_exit frames remain idempotent.
-        for (const shell of shellRegistry.reconcileRegistration(runnerId, msg.protocolVersion, Date.now())) {
-          hub.shellExit(shell.sessionId, shell.shellId, null, shell.outputEndSeq);
-        }
-        // Phase 2: hydrate from the box's session snapshots (the source of truth) when present —
-        // this subsumes reconcile and lets a dashboard see sessions it didn't create. Fall back to
-        // reconcile for pre-Phase-2 runners. Keep reconcilingInventory active across both snapshot
-        // hydration and cooperative preference replay so no yield precedes the credential deferral
-        // guard and newly-materialized sessions receive their preferences in the same pass (#5219).
-        reconcilingInventory = Boolean(msg.sessionSnapshots);
-        try {
-          if (msg.sessionSnapshots) {
-            const completed = await svc.hydrateRunnerSessionsCooperatively(runnerId, msg.sessionSnapshots, {
-              isCurrent: currentSocket,
-            });
-            if (!completed) return;
-          } else {
-            svc.reconcileRunnerSessions(runnerId, msg.liveSessions ?? []);
-          }
-          const preferencesSynced = await hub.syncRunnerPreferencesCooperatively(runnerId, {
-            isCurrent: currentSocket,
-          });
-          if (!preferencesSynced) return;
-        } finally {
-          reconcilingInventory = false;
-        }
-        svc.reconcileArchivedCampaignWorktrees(runnerId);
-        svc.recoverCampaignBudgetAllocations(runnerId);
-        svc.recoverCampaignReviewJobs(runnerId);
-        svc.recoverSessionReviewJobs(runnerId);
-        svc.recoverReviewSessions(runnerId);
-        // Every merge-queue watch on this runner resumes, or is reported lost to its session (#4071).
-        svc.recoverPullRequestWatches(runnerId);
-        // Media reviewers live outside the Session inventory; read back their durable outcomes.
-        videoEvidence.delegated.readback(runnerId);
-        automations.tick(Date.now());
-        automations.commandOutbox.flush(Date.now(), runnerId);
-        hub.runnerChanged(runnerId);
-        for (const projectId of db.projectIdsForRunner(runnerId)) hub.projectChangedById(projectId);
-        // If this runner is a box's runner (connected through the SSH tunnel), flip it online.
-        orchestrator.onRunnerRegistered(runnerId, credential.credentialId);
-        // Campaign Locations excluded only while this runner was away are inspected again (#4117).
-        void campaignLocations.runnerReconnected(runnerId);
-        if (runnerSupportsProtocol(msg.protocolVersion, "campaignIssueScopeChanges")) {
-          for (const campaign of db.campaignIssueScopeRootsForRunner(runnerId)) {
-            void svc.synchronizeCampaignIssueScope(campaign.id);
-          }
-        }
-        // Registration completes with the machine's authoritative desired skill set so a fresh
-        // (or reconnected) runner converges without waiting for the next library mutation.
-        pushSkillsSync(runnerId);
-        // Heartbeats bypass the bounded FIFO during cooperative registration. Refresh once more
-        // at completion; live frames following the inventory are applied afterward, in order.
-        db.touch(runnerId, Date.now());
-        app.log.info(
-          `runner online: ${runnerId} (${msg.runner.hostname}, ${msg.runner.os}) ` +
-            `agents=[${msg.runner.agents.map((a) => a.id).join(", ")}]`,
-        );
+        break;
+      }
+      case "background_policy_replay_complete": {
+        if (!afterPolicies || !runnerId || !credentialId) break;
+        await finishRegistration(runnerId, credentialId, afterPolicies);
+        afterPolicies = undefined;
         break;
       }
       case "heartbeat":
         if (runnerId) db.touch(runnerId, Date.now());
+        break;
+      case "session_answer_received":
+        if (runnerId && typeof msg.sessionId === "string" && typeof msg.occurrenceId === "string") {
+          db.raw().prepare("DELETE FROM background_answers WHERE runner_id=? AND session_id=? AND occurrence_id=?")
+            .run(runnerId, msg.sessionId, msg.occurrenceId);
+        }
         break;
       case "session_status":
         svc.onSessionStatus(
@@ -1712,7 +1741,8 @@ app.register(async (instance) => {
       case "disconnected_policy_decision":
         if (runnerId && db.isBackgroundRunner(runnerId) &&
             runnerSupportsProtocol(hub.runnerProtocolVersion(runnerId), "backgroundApprovalPolicies") &&
-            svc.replayDisconnectedDecision(runnerId, msg.decision, msg.waiting === true)) {
+            svc.replayDisconnectedDecision(runnerId, msg.decision, msg.waiting === true,
+              msg.waiting ? afterPolicies?.sessionSnapshots?.find(s => s.id === msg.decision.sessionId)?.status : undefined)) {
           send(socket, { type: "disconnected_policy_ack", id: msg.decision.id });
         }
         break;
@@ -1829,6 +1859,9 @@ app.register(async (instance) => {
       case "session_worktree_retirement_refused":
         if (runnerSupportsProtocol(db.getRunner(runnerId!)?.protocolVersion, "archiveWorktreeRetirement")) {
           svc.onCampaignWorktreeRetirementRefused(runnerId!, msg);
+          if (msg.refusalId && runnerSupportsProtocol(db.getRunner(runnerId!)?.protocolVersion, "backgroundSessionCatchUp")) {
+            send(socket, { type: "worktree_refusal_ack", sessionId: msg.sessionId, refusalId: msg.refusalId });
+          }
         }
         break;
       case "governance_tripped":
@@ -2367,6 +2400,7 @@ app.register(async (instance) => {
 
   const onGone = () => {
     frameQueue.close();
+    afterPolicies = undefined;
     if (authenticationTimer) {
       clearTimeout(authenticationTimer);
       authenticationTimer = undefined;

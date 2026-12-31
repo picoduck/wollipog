@@ -666,6 +666,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * older peer, which would count that usage as part of a turn. */
   promptSuggestionRequests: 450,
   backgroundSshLifecycle: 454,
+  backgroundSessionCatchUp: 455,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -10440,6 +10441,7 @@ export interface SessionRuntimeUpdatedMessage {
 
 /** Protocol v193: a deferred archive retirement reached a terminal safety refusal. */
 export interface SessionWorktreeRetirementRefusedMessage {
+  refusalId?: string;
   type: "session_worktree_retirement_refused";
   sessionId: string;
   worktreeId: string;
@@ -10969,6 +10971,7 @@ export interface RunnerProcessingAckMessage {
 }
 
 export type RunnerToControlPlane =
+  | { type: "session_answer_received"; sessionId: string; occurrenceId: string }
   | { type: "provider_baseline_authorization"; requestId: string; sessionId: string; recoveryRequestId: string; optionId: string; ownerUserId: string }
   | RunnerProcessingBarrierMessage
   // Ephemeral reply to one live request. An absent answer blocks interruption.
@@ -10989,6 +10992,8 @@ export type RunnerToControlPlane =
   | HeartbeatMessage
   | SessionStatusMessage
   | StopSessionResultMessage
+  /** v455. All saved policy and hook receipts precede recovery of the session inventory. */
+  | { type: "background_policy_replay_complete" }
   | { type: "disconnected_policy_decision"; decision: DisconnectedPolicyDecision; waiting?: true }
   | PolicyHookCredentialMessage
   | PolicyHookDecisionRecordedMessage
@@ -11117,6 +11122,8 @@ export interface DisconnectedPolicyDecision {
 }
 
 export interface RegisteredMessage {
+  /** Only the control plane that owns this background SSH service enables catch-up. */
+  backgroundSessionCatchUp?: true;
   backgroundApprovalSnapshots?: BackgroundApprovalSnapshot[];
   type: "registered";
   ok: true;
@@ -11633,6 +11640,8 @@ export type PermissionResolver =
   | { kind: "policy"; policyId: string };
 
 export interface ResolvePermissionMessage {
+  /** v455: deliver only to the same runner-stamped request. */
+  occurrenceId?: string;
   /** v425: stamped only after the control plane verifies current session ownership. */
   providerBaselineOwnerUserId?: string;
   type: "resolve_permission";
@@ -13296,6 +13305,7 @@ export interface GitActionResultMessage {
 }
 
 export type ControlPlaneToRunner =
+  | { type: "worktree_refusal_ack"; sessionId: string; refusalId: string }
   | { type: "provider_baseline_authorization_result"; requestId: string; allowed: boolean }
   | RunnerProcessingAckMessage
   | { type: "ssh_work_probe"; requestId: string }
