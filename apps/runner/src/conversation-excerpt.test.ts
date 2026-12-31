@@ -115,6 +115,21 @@ test("the last reply is found behind any number of tool events or unanswered mes
   assert.equal(messages.length, 2 + EXCERPT_MAX_MESSAGES, "messages the excerpt can't use are not kept meanwhile");
   assert.deepEqual(decode(encodedExcerpt(messages)).map(({ text }) => text),
     ["Fixed. LAST REPLY END", ...Array.from({ length: EXCERPT_MAX_MESSAGES - 1 }, (_, i) => `later ${i + 2_992}`)]);
+  for (const blank of [{ text: "" }, { text: " \n" }, { text: "", final: true }]) {
+    const blankly = unanswered.flatMap((message) => [message, { kind: "agent_message", ...blank }, { kind: "agent_response_completed" }]);
+    assert.deepEqual(await recentConversation(history([...REPLY, ...blankly]), "s"), messages, "an update without text is no reply");
+  }
+});
+
+test("messages without text, such as images, take no other message's place", async () => {
+  const images = Array.from({ length: EXCERPT_MAX_MESSAGES }, () => ({ kind: "user_message", text: "" }));
+  for (const perPage of [1, 200]) {
+    // Also when the search's own steps, of 200 events, fall between the images and the reply.
+    for (const between of [0, 195, 200]) {
+      const messages = await recentConversation(history([REPLY[0], ...images, ...tools(between), REPLY[1], { kind: "user_message", text: "Like this" }, ...images], perPage), "s");
+      assert.deepEqual(messages, [user("Fix it"), agent("Fixed. LAST REPLY END"), user("Like this")], `${perPage} a read, ${between} between`);
+    }
+  }
 });
 
 test("a conversation reads the same however its events are divided into reads", async () => {
@@ -124,10 +139,19 @@ test("a conversation reads the same however its events are divided into reads", 
     { kind: "agent_message", text: "Done.", final: true }, { kind: "user_message", text: "and then" }, { kind: "agent_message", text: "That " }, { kind: "agent_message", text: "too." },
     { kind: "agent_response_completed" }, { kind: "user_message", text: "thanks" },
   ];
+  const spaced = ["Two", " ", "words", ""].map((text) => ({ kind: "agent_message", text }));
   for (const perPage of [1, 2, 3, 200]) {
     assert.deepEqual(await recentConversation(history(events, perPage), "s"),
       [user("ask"), agent("Looking.\n\nDone."), user("and then"), agent("That too."), user("thanks")], `${perPage} a read`);
+    // The search's first step begins at each of these events in turn.
+    for (let after = 196; after <= 200; after++) {
+      assert.deepEqual(await recentConversation(history([REPLY[0], ...spaced, ...tools(after)], perPage), "s"), [user("Fix it"), agent("Two words")]);
+    }
   }
+});
+
+test("a conversation that begins with an empty final update is still read", () => {
+  assert.deepEqual(conversationMessages([{ payload: { kind: "agent_message", text: "", final: true } as SessionEventPayload }]), []);
 });
 
 test("other work runs between any two reads, and a cancel or replaced history ends them", async () => {

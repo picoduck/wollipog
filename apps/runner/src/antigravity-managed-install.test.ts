@@ -835,7 +835,7 @@ test("a session launch waits for a running install to verify before reading its 
   assert.ok((target?.accessObservedAt ?? 0) > 0);
 });
 
-test("a signed-out release runs no cleanup before its activation is committed, or after it is undone (#5541)", async () => {
+test("a signed-out release runs no cleanup before its activation is committed, or after it is undone (#5541)", async (t) => {
   rmSync(join(state, "signed-in"));
   const server = new FakeReleaseServer();
   const during: Array<string | undefined> = [];
@@ -862,6 +862,7 @@ test("a signed-out release runs no cleanup before its activation is committed, o
   // Every turn of the event loop from here on, the undoing's own file operations included.
   const seen = new Set<string | undefined>();
   let watching = true;
+  t.after(() => { watching = false; });
   const watch = () => { if (watching) { seen.add(cleanup()); setImmediate(watch); } };
   watch();
   server.publish({ platform: PLATFORM, version: "1.6.0", archive: release("1.6.0", "session_error") });
