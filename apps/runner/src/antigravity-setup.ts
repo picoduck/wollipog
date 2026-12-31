@@ -53,7 +53,7 @@ import { normalizeAcpConfigOptions, optionForCategory } from "./acp-session-stat
 import { executableTargetIdentity, resolveNativeCandidates } from "./discovery/resolve.js";
 import { JsonRpcPeer } from "./jsonrpc.js";
 import { killTreeAndWait, spawnAgent, trackPendingKill, type AgentProcess } from "./spawn.js";
-import { AntigravityLaunchLedger, type VerifiedAntigravityLaunch } from "./antigravity-launch-ledger.js";
+import { AntigravityLaunchLedger, insideDirectory, type VerifiedAntigravityLaunch } from "./antigravity-launch-ledger.js";
 
 /** Ambient settings that would let the CLI pick another account or billing route than the
  * runner's own Google sign-in: an API key (with `modelProvider: gemini`), a custom endpoint, or
@@ -694,10 +694,20 @@ export class AntigravitySetupSupervisor {
   }
 
   /** What may run a command that needs no sign-in, held like `acquireLaunchTarget` (#5541): what a
-   * session would launch, or else the executable whose version the last check read. */
+   * session would launch, or else the executable whose version the last check read. A managed release
+   * whose activation is not committed is neither. */
   acquireCleanupTarget(): ReturnType<AntigravitySetupSupervisor["acquireLaunchTarget"]> {
-    return this.holdTarget(this.launchableTarget() ??
-      (this.versionChecked && { ...this.versionChecked, context: this.credentialContext(this.versionChecked.managed) }));
+    const launchable = this.launchableTarget();
+    const checked = this.versionChecked;
+    if (launchable || !checked) return this.holdTarget(launchable);
+    const uncommitted = checked.managed ? this.uncommittedGeneration() : null;
+    if (uncommitted && insideDirectory(checked.command, uncommitted)) return null;
+    return this.holdTarget({ ...checked, context: this.credentialContext(checked.managed) });
+  }
+
+  /** The folder of a managed release whose activation is not committed yet, if any. */
+  private uncommittedGeneration(): string | null {
+    return antigravitySetupPlatformSupported(this.platform) && this.releasePlatform() ? this.store.pendingGeneration() : null;
   }
 
   private holdTarget(target: {
@@ -1373,8 +1383,7 @@ export class AntigravitySetupSupervisor {
   ): AntigravitySetupView {
     // Only a ready check verifies what a session may launch (#4779); any other result withdraws it.
     // A ready candidate whose activation is uncommitted is held until the install commits it.
-    this.launches.settle(view.status === "ready" && verified ? verified : null,
-      antigravitySetupPlatformSupported(this.platform) && this.releasePlatform() ? this.store.pendingGeneration() : null);
+    this.launches.settle(view.status === "ready" && verified ? verified : null, this.uncommittedGeneration());
     // A sign-in's progress during the check is newer than the check's copy of it.
     const { signIn: _stale, ...rest } = view;
     this.view = { ...rest, ...(this.view.signIn ? { signIn: this.view.signIn } : {}) };

@@ -79,7 +79,7 @@ const MAX_PENDING = 20;
 export interface AntigravitySuggestionTarget {
   command: string;
   version?: string;
-  /** The file whose version was checked. */
+  /** The file whose version was checked. Nothing runs without it. */
   targetIdentity?: string;
   context: AntigravityCredentialContext;
   release: () => void;
@@ -304,9 +304,10 @@ export class AntigravitySuggestions {
     return folder;
   }
 
-  /** An update can replace the file at the same path, and another version may give the agent tools. */
+  /** Whether this is the file that was checked. An update can replace it at the same path, and another
+   * version may give the agent tools. */
   private unchanged({ command, targetIdentity }: AntigravitySuggestionTarget): boolean {
-    if (!targetIdentity || launchTargetStillMatches({ command, args: [] }, { kind: "native" }, targetIdentity)) return true;
+    if (targetIdentity && launchTargetStillMatches({ command, args: [] }, { kind: "native" }, targetIdentity)) return true;
     this.options.onTargetChanged();
     return false;
   }

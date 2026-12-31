@@ -835,6 +835,37 @@ test("a session launch waits for a running install to verify before reading its 
   assert.ok((target?.accessObservedAt ?? 0) > 0);
 });
 
+test("a signed-out release runs no cleanup before its activation is committed, or after it is undone (#5541)", async () => {
+  rmSync(join(state, "signed-in"));
+  const server = new FakeReleaseServer();
+  const during: Array<string | undefined> = [];
+  const { setup, managedRoot } = supervisor(server, {
+    // The access check of a release that is in place starts right after its version check passed.
+    spawn: (options) => {
+      if (setup.current().managedInstall?.operation?.stage === "activating" && options.args[0] === "acp") {
+        const target = setup.acquireCleanupTarget();
+        during.push(target?.command);
+        target?.release();
+      }
+      return spawnAgent(options);
+    },
+  });
+  const cleanup = () => {
+    const target = setup.acquireCleanupTarget();
+    target?.release();
+    return target?.command;
+  };
+  server.publish({ platform: PLATFORM, version: "1.5.14", archive: release("1.5.14") });
+  assert.equal((await install(setup)).status, "sign_in_required");
+  const committed = realpathSync(join(managedRoot, "current", "agy"));
+  assert.deepEqual([during, cleanup(), setup.launchableTarget()], [[undefined], committed, null]);
+  server.publish({ platform: PLATFORM, version: "1.6.0", archive: release("1.6.0", "session_error") });
+  const rejected = await install(setup);
+  assert.equal(rejected.managedInstall?.operation?.failure, "access_check_failed");
+  assert.equal(during[1], undefined, "the rejected release");
+  assert.deepEqual([during[2], cleanup()], [committed, committed], "the version it replaced is in use again");
+});
+
 test("a launch resolves its executable when it spawns, so two updates after its preparation can't remove it (#4779)", async () => {
   const server = new FakeReleaseServer();
   server.publish({ platform: PLATFORM, version: "1.5.14", archive: release("1.5.14") });

@@ -87,25 +87,45 @@ test("the recent conversation is read from the end of a long history", async (t)
   assert.doesNotMatch(JSON.stringify(messages), /SECRET/);
 });
 
-test("the last reply is found behind any number of tool events, and a cancelled request stops looking", async () => {
-  const events = [{ kind: "user_message", text: "Fix it" }, { kind: "agent_message", text: "Fixed. LAST REPLY END" },
-    ...Array.from({ length: 9_000 }, () => ({ kind: "tool_call_update", toolCallId: "t", content: "SECRET" }))]
-    .map((payload, index) => ({ seq: index + 1, ts: 1, payload })) as never[];
+/** `perPage` is how many events fit in one read, which is bounded in bytes too. */
+function history(payloads: unknown[], perPage = 200) {
+  const events = payloads.map((payload, index) => ({ seq: index + 1, ts: 1, payload })) as never[];
   let reads = 0;
-  const store = {
+  return {
+    reads: () => reads,
+    epoch: 1,
     usageHistoryTail: () => ({ seq: events.length }),
-    readEventPage: (_id: string, { afterSeq, limit }: { afterSeq: number; limit: number }) => {
+    readEventPage(_id: string, { afterSeq, limit, logEpoch }: { afterSeq: number; limit: number; logEpoch?: number }) {
       reads++;
-      const nextAfterSeq = Math.min(afterSeq + limit, events.length);
-      return { ok: true, events: events.slice(afterSeq, nextAfterSeq), page: { nextAfterSeq, hasMore: nextAfterSeq < events.length } } as never;
+      if (logEpoch !== undefined && logEpoch !== this.epoch) return { ok: false, code: "history_epoch_changed", error: "" } as never;
+      const nextAfterSeq = Math.min(afterSeq + Math.min(limit, perPage), events.length);
+      return { ok: true, events: events.slice(afterSeq, nextAfterSeq),
+        page: { nextAfterSeq, hasMore: nextAfterSeq < events.length, logEpoch: this.epoch, throughSeq: events.length } } as never;
     },
   };
-  assert.deepEqual(decode(encodedExcerpt(await recentConversation(store, "s"))),
+}
+const tools = (length: number) => Array.from({ length }, () => ({ kind: "tool_call_update", toolCallId: "t", content: "SECRET" }));
+const REPLY = [{ kind: "user_message", text: "Fix it" }, { kind: "agent_message", text: "Fixed. LAST REPLY END" }];
+
+test("the last reply is found behind any number of tool events or unanswered messages", async () => {
+  assert.deepEqual(decode(encodedExcerpt(await recentConversation(history([...REPLY, ...tools(9_000)]), "s"))),
     [{ from: "person", text: "Fix it" }, { from: "agent", text: "Fixed. LAST REPLY END" }]);
-  reads = 0;
+  const unanswered = Array.from({ length: 30 }, (_, i) => ({ kind: "user_message", text: `later ${i}` }));
+  const excerpt = encodedExcerpt(await recentConversation(history([...REPLY, ...tools(400), ...unanswered]), "s"));
+  assert.deepEqual(decode(excerpt).map(({ text }) => text),
+    ["Fixed. LAST REPLY END", ...Array.from({ length: EXCERPT_MAX_MESSAGES - 1 }, (_, i) => `later ${i + 22}`)]);
+});
+
+test("other work runs between any two reads, and a cancel or replaced history ends them", async () => {
+  // Large events: every read returns one.
+  const cancelled = history([...REPLY, ...tools(400)], 1);
   const abort = new AbortController();
-  const looking = recentConversation(store, "s", abort.signal);
-  abort.abort();
+  const looking = recentConversation(cancelled, "s", abort.signal);
+  setImmediate(() => abort.abort());
   assert.deepEqual(await looking, []);
-  assert.equal(reads, 1);
+  assert.ok(cancelled.reads() <= 2, `${cancelled.reads()} reads`);
+  const replaced = history([...REPLY, ...tools(400)]);
+  const reading = recentConversation(replaced, "s");
+  replaced.epoch++;
+  await assert.rejects(reading, /history_epoch_changed/);
 });

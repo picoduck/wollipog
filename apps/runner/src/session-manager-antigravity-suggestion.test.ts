@@ -11,6 +11,7 @@ import { PROMPT_SUGGESTION_USAGE_PARENT, PROTOCOL_VERSION, type RunnerToControlP
 import { ANTIGRAVITY_AGENT_ID, antigravitySessionLaunch } from "./antigravity-session.js";
 import { antigravityCredentialContext } from "./antigravity-setup.js";
 import { AntigravitySuggestions } from "./antigravity-suggestion.js";
+import { executableTargetIdentity } from "./discovery/resolve.js";
 import { AcpDriver } from "./drivers/acp-driver.js";
 import type { DriverCallbacks, DriverOptions } from "./drivers/driver.js";
 import { waitForPendingKills } from "./spawn.js";
@@ -37,7 +38,8 @@ function harness() {
   const log = (message: string) => { logs.push(message); };
   const mode = { value: "" };
   const env = (modes = "") => ({ FAKE_AGY_STATE: state, FAKE_AGY_MODE: modes });
-  const target = () => ({ command: agy, version: "1.6.7", release: () => {}, context: { ...antigravityCredentialContext({}), env: env(mode.value) } });
+  const targetIdentity = executableTargetIdentity(agy)!;
+  const target = () => ({ command: agy, version: "1.6.7", targetIdentity, release: () => {}, context: { ...antigravityCredentialContext({}), env: env(mode.value) } });
   const suggestions = new AntigravitySuggestions({ dataDir, available: () => true, log, retryDelaysMs: [20],
     acquireLaunchTarget: target, acquireCleanupTarget: target, onTargetChanged: () => {} });
   const context = { ...antigravityCredentialContext({}), env: env() };

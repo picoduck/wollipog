@@ -36,7 +36,7 @@ function fixture(modes: string) {
   const mode = { value: modes };
   const logs: string[] = [];
   const held = { now: 0 };
-  const target = { version: "1.6.7" as string | undefined, runnable: true, signedIn: true, identity: undefined as string | undefined, changes: 0 };
+  const target = { version: "1.6.7" as string | undefined, runnable: true, signedIn: true, identity: executableTargetIdentity(agy) ?? undefined, changes: 0 };
   const started: AntigravitySuggestions[] = [];
   const acquire = () => {
     held.now++;
@@ -246,7 +246,6 @@ check("nothing is sent until every folder that leads to the id is on disk too", 
 });
 
 check("an executable that changed since its check is not launched, for a request or a deletion", "", async (f) => {
-  f.target.identity = executableTargetIdentity(f.agy)!;
   const suggestions = f.start();
   assert.equal((await ask(suggestions)).text, ANSWER);
   await suggestions.settled();
@@ -256,11 +255,14 @@ check("an executable that changed since its check is not launched, for a request
   assert.deepEqual(await ask(suggestions), { text: null });
   await suggestions.settled();
   assert.deepEqual([f.calls().length, f.target.changes], [calls, 1], "it is checked again instead");
+  f.target.identity = undefined;
+  assert.deepEqual(await ask(suggestions), { text: null });
+  assert.deepEqual([f.calls().length, f.target.changes], [calls, 2], "as is one whose check saw no file");
   const id = randomUUID();
   writeFileSync(join(f.state, "sessions", id), "");
   writeFileSync(join(f.own, "cleanup", id), "");
   const next = f.start();
-  await f.until(() => f.target.changes > 1, "the deletion waits for that check");
+  await f.until(() => f.target.changes > 2, "the deletion waits for that check");
   assert.deepEqual([f.calls().length, f.records()], [calls, [id]]);
   f.target.identity = executableTargetIdentity(f.agy)!;
   await f.until(() => !f.records().length, "and then happens");

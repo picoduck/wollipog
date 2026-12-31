@@ -42,24 +42,30 @@ const MESSAGE_KINDS = new Set(["user_message", "agent_message", "agent_response_
 
 interface ConversationHistory {
   usageHistoryTail(id: string): { seq: number };
-  readEventPage(id: string, request: { afterSeq: number; limit: number }): HistoryPageResult;
+  readEventPage(id: string, request: { afterSeq: number; limit: number; logEpoch?: number; throughSeq?: number }): HistoryPageResult;
 }
 
 /** The end of a session's conversation, read backwards so a long history costs no more than a short one.
- * Other sessions get their turn between two reads. */
+ * The runner's other work gets its turn between two reads. */
 export async function recentConversation(store: ConversationHistory, sessionId: string, signal?: AbortSignal): Promise<ConversationMessage[]> {
   let end = store.usageHistoryTail(sessionId).seq;
   let events: StoredEvent[] = [];
   let messages: ConversationMessage[] = [];
-  for (let scanned = 0; end > 0 && (scanned < SCAN_PAGES || !messages.some(({ role }) => role === "assistant")); scanned++) {
-    if (scanned) await new Promise((resolve) => { setImmediate(resolve); });
-    if (signal?.aborted) return [];
+  /** From the first read on, so that history replaced between two of them fails the next. */
+  let frozen: { logEpoch: number; throughSeq: number } | undefined;
+  // One message more than is used, since the oldest may have begun before what was read.
+  const enough = (scanned: number) => messages.some(({ role }) => role === "assistant") &&
+    (scanned >= SCAN_PAGES || messages.length > EXCERPT_MAX_MESSAGES);
+  for (let scanned = 0; end > 0 && !enough(scanned); scanned++) {
     const start = Math.max(0, end - SCAN_PAGE_EVENTS);
     const window: StoredEvent[] = [];
     // A page is also bounded in bytes, so one window can take several.
     for (let afterSeq = start; afterSeq < end;) {
-      const page = store.readEventPage(sessionId, { afterSeq, limit: end - afterSeq });
+      if (frozen) await new Promise((resolve) => { setImmediate(resolve); });
+      if (signal?.aborted) return [];
+      const page = store.readEventPage(sessionId, { afterSeq, limit: end - afterSeq, ...frozen });
       if (!page.ok) throw new Error(`conversation history could not be read: ${page.code}`);
+      frozen ??= { logEpoch: page.page.logEpoch, throughSeq: page.page.throughSeq };
       window.push(...page.events.filter(({ seq, payload }) => seq <= end && MESSAGE_KINDS.has(payload.kind)));
       if (!page.page.hasMore || page.page.nextAfterSeq <= afterSeq) break;
       afterSeq = page.page.nextAfterSeq;
@@ -67,8 +73,6 @@ export async function recentConversation(store: ConversationHistory, sessionId: 
     events = [...window, ...events];
     end = start;
     messages = joinReplies(conversationMessages(events));
-    // One more than is used, since the oldest may have begun before this window.
-    if (messages.length > EXCERPT_MAX_MESSAGES) break;
   }
   return messages;
 }
