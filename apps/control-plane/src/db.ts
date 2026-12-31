@@ -3029,11 +3029,13 @@ CREATE INDEX IF NOT EXISTS idx_usage_session_suggestions_spent ON usage_session_
 
 -- While a replaced history is read again: what the ledger has of the session's turns and the new log has not shown yet
 -- (#5539). Up to where that log went when it came, its turns are that usage until it is used up, and new from there.
+-- Cache tokens are those of records priced by rate: a snapshot tells no others. NULL if they are not all known.
 CREATE TABLE IF NOT EXISTS usage_session_replay (
   session_id    TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   through_seq   INTEGER NOT NULL,
   input_tokens  INTEGER NOT NULL,
-  output_tokens INTEGER NOT NULL
+  output_tokens INTEGER NOT NULL,
+  cache_tokens  INTEGER
 ) WITHOUT ROWID;
 
 -- A deleted session's cost stays in its person's day and its campaign, so what those may not raise a card for, and
@@ -5165,6 +5167,8 @@ const USAGE_LEDGER_V103_COLUMNS = [
 ] as const;
 const USAGE_LEDGER_ACCUMULATE_SQL = USAGE_LEDGER_V103_COLUMNS
   .map((column) => `${column}=${column}+excluded.${column}`).join(",\n                     ");
+/** Turn tokens a replaced history has not shown again yet (#5539). */
+type ReplayedUsage = { input: number; output: number; cache: number | null };
 /** `usage_session_rate_priced` columns, in `RATE_PRICED_USAGE_BUCKETS` order. */
 const RATE_PRICED_COLUMNS = [
   "input_tokens", "net_input_tokens", "output_tokens", "cached_input_tokens", "cache_creation_tokens", "reasoning_tokens",
@@ -18514,21 +18518,32 @@ export class ControlPlaneDb {
    * so it goes at least to `receivedSeq`. */
   private replayUsageInTransaction(sessionId: string, historyEpoch: number, now: number, receivedSeq = 0): void {
     const suggestions = this.sessionSuggestionUsage(sessionId);
-    this.stmt(`INSERT OR REPLACE INTO usage_session_replay SELECT u.session_id, MAX(?, s.runner_history_tail_seq), MAX(0, u.input_tokens-?), MAX(0, u.output_tokens-?)
-      FROM usage_session_state u JOIN sessions s ON s.id=u.session_id WHERE u.session_id=?`).run(receivedSeq, suggestions.tokensIn, suggestions.tokensOut, sessionId);
+    this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
+    this.compareReplayInTransaction(sessionId, receivedSeq, { inputTokens: suggestions.tokensIn, outputTokens: suggestions.tokensOut, cacheTokens: 0 });
     this.stmt("UPDATE usage_session_state SET runner_history_epoch=?, covered_through_seq=0, updated_at=? WHERE session_id=?").run(historyEpoch, now, sessionId);
     // The replaced history may have closed a live Claude window that is not charged again (#3086),
     // and a stale estimate would keep tripping cost guardrails (#3112).
     this.clearLiveUsageInTransaction(sessionId);
   }
 
+  /** What the ledger has beyond `shown` is still to be shown again, unless it was already (#5539). */
+  private compareReplayInTransaction(sessionId: string, receivedSeq: number, shown: { inputTokens: number; outputTokens: number; cacheTokens: number | null }): void {
+    this.stmt(`INSERT INTO usage_session_replay SELECT u.session_id, MAX(?, s.runner_history_tail_seq), MAX(0, u.input_tokens-?), MAX(0, u.output_tokens-?),
+        CASE u.rate_priced_status WHEN 0 THEN MAX(0, (SELECT COALESCE(SUM(cached_input_tokens+cache_creation_tokens), 0) FROM usage_session_rate_priced WHERE session_id=u.session_id)-?) END
+      FROM usage_session_state u JOIN sessions s ON s.id=u.session_id WHERE u.session_id=?
+      ON CONFLICT(session_id) DO UPDATE SET input_tokens=MIN(input_tokens, excluded.input_tokens),
+        output_tokens=MIN(output_tokens, excluded.output_tokens), cache_tokens=MIN(cache_tokens, excluded.cache_tokens)`)
+      .run(receivedSeq, shown.inputTokens, shown.outputTokens, shown.cacheTokens, sessionId);
+  }
+
   /** Whether a replaced history shows this usage only again (#5539). In doubt it does: the next cumulative snapshot
    * adds what is missing. */
-  private readAgainInTransaction(sessionId: string, payload: TokenUsagePayload, left: { input: number; output: number }): boolean {
+  private readAgainInTransaction(sessionId: string, payload: TokenUsagePayload, left: ReplayedUsage): boolean {
     const inputTokens = ControlPlaneDb.usageToken(payload.inputTokens), outputTokens = ControlPlaneDb.usageToken(payload.outputTokens);
-    if (!left.input && !left.output && (inputTokens || outputTokens)) return false;
-    this.stmt("UPDATE usage_session_replay SET input_tokens=MAX(0, input_tokens-?), output_tokens=MAX(0, output_tokens-?) WHERE session_id=?")
-      .run(inputTokens, outputTokens, sessionId);
+    const rated = ratePricedUsageRecord(payload), cacheTokens = rated ? rated.cachedInputTokens + rated.cacheCreationInputTokens : 0;
+    if (!left.input && !left.output && !left.cache && (inputTokens || outputTokens || (cacheTokens && left.cache !== null))) return false;
+    this.stmt(`UPDATE usage_session_replay SET input_tokens=MAX(0, input_tokens-?), output_tokens=MAX(0, output_tokens-?),
+      cache_tokens=MAX(0, cache_tokens-?) WHERE session_id=?`).run(inputTokens, outputTokens, cacheTokens, sessionId);
     return true;
   }
 
@@ -18583,8 +18598,8 @@ export class ControlPlaneDb {
     let real = false;
     const closesLiveUsage = payload.kind === "token_usage" && payload.liveUsage === "settled";
     const replay = source && payload.kind === "token_usage"
-      ? this.stmt("SELECT input_tokens AS input, output_tokens AS output FROM usage_session_replay WHERE session_id=? AND through_seq>=?")
-        .get(sessionId, source.runnerSeq) as { input: number; output: number } | undefined
+      ? this.stmt("SELECT input_tokens AS input, output_tokens AS output, cache_tokens AS cache FROM usage_session_replay WHERE session_id=? AND through_seq>=?")
+        .get(sessionId, source.runnerSeq) as ReplayedUsage | undefined
       : undefined;
     const accrues = payload.kind === "token_usage" && ControlPlaneDb.accruesUsage(payload);
     const readAgain = replay !== undefined && accrues && this.readAgainInTransaction(sessionId, payload, replay);
@@ -18593,7 +18608,7 @@ export class ControlPlaneDb {
       // Live Claude usage (#3086). A provisional request is shown, rate-priced, but never accrued:
       // the checkpoint or republished record that closes its window accounts the same request. One read again
       // may be accounted already: show too little rather than count it twice (#5539).
-      if (payload.liveUsage === "provisional" && !replay?.input && !replay?.output) {
+      if (payload.liveUsage === "provisional" && !replay?.input && !replay?.output && !replay?.cache) {
         const dimensions = this.usageDimensions(sessionId);
         const model = typeof payload.model === "string" ? payload.model.trim().slice(0, 128) : "";
         const inputTokens = ControlPlaneDb.usageToken(payload.inputTokens);
@@ -18956,7 +18971,14 @@ export class ControlPlaneDb {
     // Tokens beyond the known ones are a turn's, counted now: a snapshot never has a suggestion's. Cost alone is
     // only a price for what was counted before (#5539).
     if (residualTokens || ratePricedResiduals.length > 0) this.noteRealUsageInTransaction(sessionId, now);
-    this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
+    // What a replaced history still has to show again is what the ledger has beyond its snapshot.
+    const replaced = row !== undefined && row.runner_history_epoch !== null && row.runner_history_epoch !== snapshot.historyEpoch;
+    if (replaced) this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
+    if (snapshot.historyEpoch !== undefined && (replaced || this.stmt("SELECT 1 FROM usage_session_replay WHERE session_id=?").get(sessionId))) {
+      this.compareReplayInTransaction(sessionId, 0, { ...target,
+        cacheTokens: entries?.reduce((sum, entry) => sum + entry.cachedInputTokens + entry.cacheCreationInputTokens, 0) ?? null });
+      this.stmt("DELETE FROM usage_session_replay WHERE session_id=? AND through_seq<=?").run(sessionId, nextCovered);
+    }
     if (costUnnamed && flatCostMicrousd > 0 && dimensions) {
       // Claude Code's own suggestions are in no price.
       this.noteUnnamedBookingInTransaction(sessionId, flatCostMicrousd, nextCovered, now, dimensions,

@@ -2162,6 +2162,63 @@ test("while a replaced history is read again, an open request is no new usage, a
   }
 });
 
+test("a snapshot of any part of a replaced history leaves what the ledger has beyond it to be read again", () => {
+  const turn = (tokens: number) => ({ kind: "token_usage", inputTokens: tokens, outputTokens: 0, costUsd: tokens / 1_000 }) as SessionEventPayload;
+  const log = [turn(10), turn(20), turn(30), turn(5)], sums = [0, 10, 30, 60];
+  // How many turns are read when the snapshot comes, and how many it has: behind, level and ahead of the reading.
+  for (const [read, told] of [[0, 0], [0, 1], [1, 1], [1, 2], [2, 1], [2, 0], [1, 3]] as const) {
+    const { h, page, look, clear, close } = sharedDay();
+    try {
+      const label = `${read} read, ${told} in the snapshot`;
+      const snapshot = (seq: number, historyEpoch = 21) => h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", status: "running", historyEpoch, seq,
+        tokensIn: sums[seq]!, costUsd: sums[seq]! / 1_000 }, NOW);
+      snapshot(0, 20);
+      [1, 2, 3].forEach((seq) => page("t", seq, log[seq - 1]!));
+      h.svc.onSessionEvent("s", ratedSuggestion(990, NOW), 1, NOW, "r");
+      assert.equal(h.db.reconcileRunnerHistory("t", 21, 4)!.reset, true);
+      for (let seq = 1; seq <= 3; seq++) {
+        if (seq === read + 1) snapshot(told);
+        page("t", seq, log[seq - 1]!, NOW, 21);
+      }
+      assert.deepEqual([near9(h.db.getSession("t")!.costUsd), ...look()], [0.06, 1.05, 0.99, null], label);
+      clear();
+      page("t", 4, log[3]!, NOW, 21);
+      assert.deepEqual([near9(h.db.getSession("t")!.costUsd), ...look()], [0.065, 1.055, 0, "daily_budget"], `${label}: a new turn`);
+    } finally { close(); }
+  }
+});
+
+test("a replaced history's new record with cache tokens only is charged at its exact price, a known one is not again", () => {
+  const rate = { inputCostPerToken: 0.000003, outputCostPerToken: 0.000015, cacheReadCostPerToken: 0.0000003, cacheCreationCostPerToken: 0.00000375 };
+  const record = (inputTokens: number, outputTokens: number, cachedInputTokens: number) => ({ kind: "token_usage", model: "tiered", liveUsage: "settled", inputTokens, outputTokens, cachedInputTokens,
+    pricingContext: { serviceTier: "standard", requestInputTokens: inputTokens + cachedInputTokens } }) as SessionEventPayload;
+  const log = [record(10, 5, 1_000), record(0, 0, 240_000)];
+  // How many of them were counted, whether a snapshot of the first comes between, and whether every price key was.
+  for (const [known, between, complete] of [[1, false, true], [2, false, true], [1, true, true], [2, true, true], [1, false, false], [2, false, false]] as const) {
+    const { h, page, look, close } = sharedDay();
+    try {
+      const label = `${known} known${between ? ", a snapshot between" : ""}${complete ? "" : ", keys incomplete"}`;
+      h.db.setUsageRateTable(new Map([["tiered", { ...rate, requestRates: [{ serviceTier: "default", inputThreshold: 200_000, rate: { ...rate, cacheReadCostPerToken: 0.0000006 } }] }],
+        ["rated", { ...rate, inputCostPerToken: 0.001 }]]));
+      h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
+      const snapshot = (seq: number, historyEpoch = 21) => h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running", config: { model: "tiered" }, historyEpoch, seq,
+        tokensIn: seq ? 10 : 0, tokensOut: seq ? 5 : 0, ratePricedUsage: [...log.slice(0, seq).reduce((all: ReturnType<typeof accrueRatePricedUsage>, one) => accrueRatePricedUsage(all!, one), [])!] }, NOW);
+      snapshot(0, 20);
+      log.slice(0, known).forEach((payload, index) => page("t", index + 1, payload));
+      h.svc.onSessionEvent("s", ratedSuggestion(100, NOW), 1, NOW, "r");
+      if (!complete) h.db.raw().prepare("UPDATE usage_session_state SET rate_priced_status=1 WHERE session_id='t'").run();
+      assert.equal(h.db.reconcileRunnerHistory("t", 21, 2)!.reset, true);
+      page("t", 1, log[0]!, NOW, 21);
+      if (between) snapshot(1);
+      page("t", 2, log[1]!, NOW, 21);
+      const all = known === 2 || complete;
+      assert.deepEqual([near9(h.db.getSession("t")!.costUsd), look()[1]], [all ? 0.144405 : 0.000405, known === 1 && all ? 0 : 0.1], label);
+      if (complete) snapshot(2);
+      if (complete) assert.equal(near9(h.db.getSession("t")!.costUsd), 0.144405, `${label}: its snapshot adds nothing`);
+    } finally { close(); }
+  }
+});
+
 test("an event that tells of a replaced history before its tail is known is not charged again", () => {
   for (const [seq, inputTokens] of [[3, 10], [3, 400], [5, 10]] as const) {
     const { h, look, close } = sharedDay();
