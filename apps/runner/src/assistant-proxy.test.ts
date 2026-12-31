@@ -157,6 +157,44 @@ test("the proxy registers a fresh short-lived credential before half its lifetim
   } finally { await h.close(); }
 });
 
+test("an Assistant call cannot wait for a new tunnel to refresh its thread credential", async t => {
+  const cp = fakeControlPlane();
+  let connection = new AbortController();
+  const outage = new Error("The control plane is unreachable through the SSH tunnel.");
+  let registrations = 0;
+  const proxies = new AssistantProxies({
+    fetch: cp.fetch,
+    connectionSignal: () => connection.signal,
+    register(id, hash) {
+      if (++registrations === 1) proxies.acknowledge(id, hash, true, Date.now() + 60_000);
+      else queueMicrotask(() => {
+        // Drop this connection during refresh. The replacement confirms the same hash.
+        connection.abort(outage);
+        connection = new AbortController();
+        proxies.acknowledge(id, hash, true, Date.now() + ASSISTANT_THREAD_CREDENTIAL_TTL_MS);
+      });
+    },
+  });
+  t.after(() => proxies.closeAll());
+  const { endpoint, relayKey } = await proxies.provision("s_assistant", "http://127.0.0.1:4317");
+  const call = () => callThroughAdapter({
+    WOLLIPOG_ASSISTANT_RELAY_ENDPOINT: endpoint, WOLLIPOG_ASSISTANT_RELAY_KEY: relayKey,
+  }, [JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "test" } })]);
+  connection.abort(outage);
+  const [reply] = await call();
+  assert.equal(cp.bodies.length, 0);
+  assert.match(JSON.parse(reply!).error.message, /unreachable through the SSH tunnel/u);
+  assert.equal(registrations, 1, "offline calls never begin credential rotation");
+  connection = new AbortController();
+  const [interrupted] = await call();
+  assert.match(JSON.parse(interrupted!).error.message, /unreachable through the SSH tunnel/u);
+  assert.equal(registrations, 2);
+  assert.equal(cp.bodies.length, 0);
+  const [restored] = await call();
+  assert.ok(JSON.parse(restored!).result);
+  assert.equal(cp.bodies.length, 1);
+});
+
 test("Assistant tools recover when the same credential succeeds after a rejected retry", async () => {
   const h = harness("accept", [401, 401, 200]);
   try {

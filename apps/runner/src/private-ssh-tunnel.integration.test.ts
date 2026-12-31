@@ -179,6 +179,37 @@ test("real SSH reconnects one runner and the same direct and relayed agents with
   assert.equal(new Set([...output.matchAll(/connecting to (ws:\/\/\S+)/gu)].map(match => match[1])).size, 1);
 });
 
+test("a slow control plane does not cancel healthy SSH requests", {
+  skip: skipLoopbackSsh, timeout: 20_000,
+}, async t => {
+  const ssh = await startLoopbackSsh(t);
+  const { boxId, socket } = machine(t);
+  let mutations = 0;
+  let probes = 0;
+  const cp = await startFakeControlPlane({ onRequest(req, res) {
+    if (req.url === "/healthz") {
+      probes++;
+      // An in-flight upload could starve any subsequent probes indefinitely.
+      if (!mutations) setTimeout(() => res.end("{}"), 2_000);
+    } else {
+      if (req.method === "POST") mutations++;
+      setTimeout(() => res.end("complete"), 5_000);
+    }
+  } });
+  const proxy = await startPrivateSshTunnel(boxId);
+  t.after(async () => { proxy.close(); await cp.close(); });
+  const tunnel = open(ssh, boxId, cp.port);
+  await until(() => existsSync(socket), tunnel.error);
+  const url = new URL(proxy.controlPlaneUrl.replace("ws:", "http:")).origin + "/api/sessions";
+  const replies = await Promise.all(["POST", "GET"].map(async method => {
+    const response = await fetch(url, { method, headers });
+    return [response.status, await response.text()];
+  }));
+  assert.deepEqual(replies, [[200, "complete"], [200, "complete"]]);
+  assert.equal(mutations, 1);
+  assert.ok(probes > 0);
+});
+
 test("two setups on the same SSH account stay separate and recheck privacy on every call", {
   skip: skipLoopbackSsh, timeout: 30_000,
 }, async t => {

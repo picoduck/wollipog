@@ -95,14 +95,15 @@ export async function startPrivateSshTunnel(boxId: string) {
     return next;
   }
 
-  // A silent network partition can leave the Unix listener accepting connections. Probe
-  // before sending a mutation and while waiting for a slow response. Bound the probe, never
-  // the duration of a healthy tool call (some waits last hours).
+  // A silent partition can leave the Unix listener accepting connections. Only probe
+  // BEFORE dispatch. During uploads and reconciliation a separate ping can queue behind
+  // healthy traffic. Once sent, rely on channel closure, listener replacement and the
+  // caller's own deadline (some waits last hours).
   function reachable(): Promise<boolean> {
     if (!current()) return Promise.resolve(false);
     if (probe) return probe;
     const result = new Promise<boolean>(resolve => {
-      const ping = request({ socketPath, path: "/healthz", agent: false, signal: AbortSignal.timeout(1_500) }, response => {
+      const ping = request({ socketPath, path: "/healthz", agent: false, signal: AbortSignal.timeout(2_750) }, response => {
         response.resume();
         resolve(response.statusCode === 200);
       });
@@ -122,7 +123,6 @@ export async function startPrivateSshTunnel(boxId: string) {
     let upstream: ReturnType<typeof request> | undefined;
     const finish = () => {
       if (!pending.delete(cancel)) return false;
-      clearInterval(check);
       upstream?.destroy();
       return true;
     };
@@ -132,7 +132,6 @@ export async function startPrivateSshTunnel(boxId: string) {
         ? TUNNEL_UNREACHABLE + " The request may have been applied. Check its result before retrying."
         : TUNNEL_UNREACHABLE);
     };
-    const check = setInterval(() => { void reachable().then(ok => { if (!ok) cancel(); }); }, 1_000);
     pending.add(cancel);
     res.once("close", finish);
     const send = (ok: boolean) => {
@@ -146,8 +145,7 @@ export async function startPrivateSshTunnel(boxId: string) {
       upstream.on("error", cancel);
       req.pipe(upstream);
     };
-    if (req.method === "GET") send(true);
-    else void reachable().then(send);
+    void reachable().then(send);
   });
 
   server.on("upgrade", (req, client, head) => {

@@ -123,9 +123,11 @@ For a background connection, serialize these steps per Machine.
    its SSH process is still alive. Startup and WebSocket retry intervals cap at one second.
 
 Agent calls fail during an outage. A failed mutation can already have reached the control plane,
-so check its result before retrying. The forwarder never retries a request. A short health probe
-before each mutation and during long requests detects a silent SSH connection without imposing a
-short timeout on healthy tools.
+so check its result before retrying. The forwarder never retries a request. Before dispatch, a
+health probe with a 2.75-second deadline detects a silent SSH connection. A busy control plane
+that cannot answer in time can also refuse a new call. Once dispatched, requests keep their own
+deadlines and are interrupted by channel closure or listener replacement. A network stall that
+starts mid-request can therefore take longer to report than one already present at dispatch.
 
 Run `node --import tsx --test apps/runner/src/private-ssh-tunnel.integration.test.ts apps/control-plane/src/ssh-runner-launch.test.ts`
 as an unprivileged Linux account with OpenSSH client and server installed. These tests use only

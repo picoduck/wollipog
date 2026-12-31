@@ -800,19 +800,16 @@ function staleAnswerHarness(sessionId: string) {
 
 test("a pending relay mutation cannot wait across a tunnel replacement", async () => {
   const harness = staleAnswerHarness("s_interrupted_relay");
-  let connected = true;
+  const connection = new AbortController();
   let sent = 0;
   try {
     harness.provision();
     harness.wire();
     const pending = relayAgentControlRequest(harness.launch.sessionId, {
       key: harness.launch.env[AGENT_CONTROL_RELAY_KEY_ENV]!, method: "POST", path: "/api/sessions/s_child/stop",
-    }, AbortSignal.timeout(2_000), async () => { sent++; return new Response("{}"); }, () => {
-      if (!connected) throw new Error("The control plane is unreachable through the SSH tunnel.");
-    });
-    connected = false;
+    }, AbortSignal.timeout(2_000), async () => { sent++; return new Response("{}"); }, connection.signal);
+    connection.abort(new Error("The control plane is unreachable through the SSH tunnel."));
     await assert.rejects(pending, /unreachable through the SSH tunnel/u);
-    connected = true;
     harness.answer();
     assert.equal(sent, 0);
     assert.equal((await harness.relay()).status, 200);

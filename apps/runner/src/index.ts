@@ -569,19 +569,18 @@ const claudeHookHost = {
 };
 const agentControlHost = defaultAgentControlHost(config.dataDir);
 // A pending credential must never hold an outage-time mutation for a future connection.
-const relay: import("./agent-control-relay.js").AgentControlRelayHandler = tunnel
-  ? (id, request, signal) => {
-      const connection = ws;
-      return relayAgentControlRequest(id, request, signal, fetch, () => {
-        if (!registered || !connection || connection !== ws || connection.readyState !== WebSocket.OPEN) {
-          throw new Error(TUNNEL_UNREACHABLE);
-        }
-      });
-    }
+let tunnelConnection: AbortController | undefined;
+const connectionSignal = tunnel ? () => {
+  if (registered && ws?.readyState === WebSocket.OPEN && tunnelConnection) return tunnelConnection.signal;
+  return AbortSignal.abort(new Error(TUNNEL_UNREACHABLE));
+} : undefined;
+const relay: import("./agent-control-relay.js").AgentControlRelayHandler = connectionSignal
+  ? (id, request, signal) => relayAgentControlRequest(id, request, signal, fetch, connectionSignal())
   : relayAgentControlRequest;
 const agentControlRelays = new AgentControlRelaySockets(relay);
 /** Assistant thread proxies (#4663): each holds its thread credential in this process only. */
 const assistantProxies = new AssistantProxies({
+  connectionSignal,
   // Kept in the hook state directory, which every sandboxed launch hides from other sessions.
   configDir: claudeHookHost.configDir,
   credentialRejected: (sessionId, rejected) => sessions.setAssistantToolsUnavailable(sessionId, rejected),
@@ -5162,6 +5161,11 @@ function connect(): void {
   chunkedSkillsSync.reset();
   skillStateReporter.beginConnection();
   const socket = new WebSocket(validateControlPlaneUrl(config.controlPlaneUrl, allowInsecureTransport));
+  if (tunnel) {
+    const connection = new AbortController();
+    tunnelConnection = connection;
+    socket.once("close", () => connection.abort(new Error(TUNNEL_UNREACHABLE)));
+  }
   ws = socket;
 
   socket.on("open", () => {
