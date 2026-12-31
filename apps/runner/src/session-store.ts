@@ -303,6 +303,8 @@ export interface SessionMeta {
   /** #5539: what suggestions used since a turn last used anything. The next record of a turn's own usage
    * carries it, or one at the session's end, so a suggestion never raises a budget card by itself. */
   promptSuggestionUsage?: import("@wollipog/protocol").PromptSuggestionUsageRecord[];
+  /** #5540: how many suggestions in a row this model answered without cached input. */
+  uncachedPromptSuggestions?: { model: string; count: number };
   /** #5197: a question guidance block reached this session's provider conversation, so a resumed or
    * handed-off conversation without a block is told the earlier one no longer applies. */
   questionGuidanceDelivered?: boolean;

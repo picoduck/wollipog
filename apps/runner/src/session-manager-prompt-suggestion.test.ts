@@ -435,9 +435,10 @@ const answered = (text: string | null = `{"suggestion":"${TEXT}"}`): PromptSugge
 /** A provider Wollipog asks for suggestions, on a control plane that answers when told to. */
 function asking(overrides?: Partial<SessionMeta>) {
   const asked: Asked[] = [];
-  const provider: { supported: boolean; working: boolean | Promise<boolean> | ((signal?: AbortSignal) => Promise<boolean>) } = { supported: true, working: false };
+  const provider: { supported: boolean; model?: string; working: boolean | Promise<boolean> | ((signal?: AbortSignal) => Promise<boolean>) } = { supported: true, working: false };
   const h = harness(overrides, {
     canRequestPromptSuggestion: () => provider.supported,
+    promptSuggestionModel: () => provider.model ?? null,
     requestPromptSuggestion: (request) => new Promise<PromptSuggestionAnswer>((answer, fail) => { asked.push({ ...request, answer, fail }); }),
     providerActivitySettled: async (signal?: AbortSignal) => typeof provider.working === "function" ? provider.working(signal) : provider.working,
   });
@@ -1188,4 +1189,62 @@ asks("a report that was written but could not be sent is made again under the sa
   await h.begin("third");
   h.spend();
   assert.deepEqual([usageRecords(h.store), h.store.readMeta(ID)!.promptSuggestionUsage], [[[5, ["a"]], [5, ["a"]]], undefined]);
+});
+
+/** One turn, and the request after it if one is offered, answered with this usage. */
+async function suggestedTurn(h: ReturnType<typeof asking>, usage?: PromptSuggestionAnswer["usage"]) {
+  const before = h.ready().length;
+  const turn = await h.begin("next");
+  h.spend();
+  turn.settle("end_turn");
+  await h.until(h.idle, "the turn finishes");
+  await h.settled();
+  if (h.ready().length === before) return false;
+  await h.allow();
+  h.asked.at(-1)!.answer({ text: null, ...(usage ? { usage } : {}) });
+  await h.settled();
+  return true;
+}
+const UNCACHED = { inputTokens: 1_000, cachedInputTokens: 0, outputTokens: 20 };
+
+asks("two requests in a row without cached input are a model's last, also after a relaunch (#5540)", async (h) => {
+  h.provider.model = "a";
+  assert.equal(await suggestedTurn(h, UNCACHED), true);
+  assert.equal(await suggestedTurn(h, UNCACHED), true);
+  assert.equal(await suggestedTurn(h), false);
+  h.manager.stop(ID);
+  await h.until(() => !h.internals.active.get(ID), "the provider stops");
+  const launches = h.launches.length;
+  assert.equal(await suggestedTurn(h), false, "kept with the session");
+  assert.equal(h.launches.length, launches + 1);
+  h.provider.model = "b";
+  assert.equal(await suggestedTurn(h, UNCACHED), true, "another model starts over");
+  assert.equal(await suggestedTurn(h, UNCACHED), true);
+  assert.equal(await suggestedTurn(h), false);
+});
+
+asks("cached input, and a request that counted no input, never add up to the cutoff", async (h) => {
+  h.provider.model = "a";
+  for (const usage of [UNCACHED, { ...UNCACHED, cachedInputTokens: 1 }, UNCACHED, undefined, { inputTokens: 0, cachedInputTokens: 0, outputTokens: 0 }]) {
+    assert.equal(await suggestedTurn(h, usage), true);
+  }
+  assert.equal(await suggestedTurn(h, { inputTokens: 0, cacheCreationInputTokens: 5 }), true, "the second in a row");
+  assert.equal(await suggestedTurn(h), false);
+});
+
+asks("the count and the usage it came from are saved together or not at all", async (h) => {
+  h.provider.model = "a";
+  const patch = h.store.patchMeta.bind(h.store);
+  h.store.patchMeta = (id, change) => {
+    if ("promptSuggestionUsage" in change) throw new Error("disk full");
+    return patch(id, change);
+  };
+  assert.equal(await suggestedTurn(h, UNCACHED), true);
+  h.store.patchMeta = patch;
+  const meta = h.store.readMeta(ID)!;
+  assert.deepEqual([meta.promptSuggestionUsage, meta.uncachedPromptSuggestions], [undefined, undefined]);
+});
+
+asks("a provider that names no model has no cutoff", async (h) => {
+  for (let i = 0; i < 4; i++) assert.equal(await suggestedTurn(h, UNCACHED), true);
 });
