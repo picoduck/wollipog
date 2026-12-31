@@ -282,10 +282,6 @@ for (const sourceDriver of ["codex-app-server", "claude-code"] as const) {
       forkPoints: { "1": { tree, baseCommit, agentTurnId: "private-turn-id", eventSeq: 3 } },
       claudeUsageCheckpoint: { sessionId: "source-conversation", totalCostUsd: 0.5, models: {}, accountingScope: "process" },
       claudeUsageCheckpointSeq: 99,
-      pendingGovernanceTrip: { type: "governance_tripped", sessionId: "s_handoff_source",
-        tripId: "trip", kind: "cost_budget", threshold: 1, observed: 9 },
-      pendingRetirementRefusals: [{ type: "session_worktree_retirement_refused", sessionId: "s_handoff_source",
-        refusalId: "refusal", worktreeId: "legacy", path: worktree.path, reason: "uncommitted changes" }],
       uncachedPromptSuggestions: { model: "test-model", count: 2 },
     };
     store.create(source);
@@ -334,8 +330,6 @@ for (const sourceDriver of ["codex-app-server", "claude-code"] as const) {
       assert.equal(result.ok, true, result.error);
       assert.equal(launches, 0); assert.equal(prompts, 0);
       const child = store.readMeta("s_handoff_child")!;
-      assert.equal(child.pendingGovernanceTrip, undefined);
-      assert.equal(child.pendingRetirementRefusals, undefined);
       assert.equal(child.worktrees?.[0]?.setup?.status, "completed");
       assert.equal(readFileSync(join(child.worktreePath!, ".fork-setup"), "utf8"), "from-checkpoint");
       assert.equal(setupTrustRequests, 1);
@@ -433,6 +427,10 @@ test("provider fork preserves exact post-turn files, commit base, and target cwd
       costUsd: 0,
       ratePricedUsage: [{ inputTokens: 1, netInputTokens: 1, outputTokens: 2, cachedInputTokens: 0, cacheCreationInputTokens: 0, reasoningOutputTokens: 0 }],
       uncachedPromptSuggestions: { model: "openai/large", count: 2 },
+      pendingGovernanceTrip: { type: "governance_tripped", sessionId: "s_source",
+        tripId: "trip", kind: "max_tool_calls", threshold: 1, observed: 1 },
+      pendingRetirementRefusals: [{ type: "session_worktree_retirement_refused", sessionId: "s_source",
+        refusalId: "refusal", worktreeId: "legacy", path: sourceWorktree.path, reason: "uncommitted changes" }],
       preview: null,
       pendingApproval: null,
       worktreeHooks: {
@@ -588,6 +586,10 @@ test("provider fork preserves exact post-turn files, commit base, and target cwd
     assert.equal(guard.length, 1);
     assert.ok(guard[0]!.includes(target.worktreePath!), "the Orchestrator guard protects the fork");
     assert.equal(target.agentSessionId, "thread-forked");
+    assert.deepEqual([target.pendingGovernanceTrip, target.pendingRetirementRefusals], [undefined, undefined]);
+    const original = store.readMeta("s_source")!;
+    assert.deepEqual(original.pendingGovernanceTrip, source.pendingGovernanceTrip);
+    assert.deepEqual(original.pendingRetirementRefusals, source.pendingRetirementRefusals);
     assert.equal(target.costReconciliationRevision, undefined, "a fork has its own accounting ledger");
     assert.deepEqual([target.uncachedPromptSuggestions, store.readMeta("s_source")!.uncachedPromptSuggestions?.count], [undefined, 2],
       "a fork has made no suggestion request of its own, and its source keeps its cutoff");
