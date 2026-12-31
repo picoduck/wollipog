@@ -1543,6 +1543,15 @@ CREATE TABLE IF NOT EXISTS session_system_notice_commands (
   command_id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
 );
+CREATE TABLE IF NOT EXISTS background_answers (
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  runner_id TEXT NOT NULL,
+  occurrence_id TEXT NOT NULL,
+  request_id TEXT NOT NULL,
+  subject TEXT NOT NULL,
+  payload TEXT,
+  PRIMARY KEY(session_id, occurrence_id)
+);
 CREATE TABLE IF NOT EXISTS session_prompt_commands (
   command_id       TEXT PRIMARY KEY,
   session_id       TEXT NOT NULL,

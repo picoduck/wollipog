@@ -248,6 +248,10 @@ export interface SessionMeta {
   launchWorktreeProof?: { sessionId: string; repoPath: string; path: string; branch: string };
   /** Every attributed worktree; worktreePath/worktreeBranch select the active member. */
   worktrees?: SessionWorktreeView[];
+  /** Last undelivered archive refusal per linked worktree, removed on receipt or deletion. */
+  pendingRetirementRefusals?: import("@wollipog/protocol").SessionWorktreeRetirementRefusedMessage[];
+  /** Retain the original crossing and command identity even if the process exits offline. */
+  pendingGovernanceTrip?: import("@wollipog/protocol").GovernanceTrippedMessage;
   /** Runner-private exact approved teardown/environment snapshots keyed by stable worktree id. */
   worktreeHooks?: Record<string, WorktreeHookSnapshot>;
   /** Runner-private durable POSIX descendant markers keyed by stable worktree id. */

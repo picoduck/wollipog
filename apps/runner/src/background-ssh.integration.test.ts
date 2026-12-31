@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { createHash, randomBytes } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
@@ -114,6 +115,13 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   }
   fs.appendFileSync("${turns}", promptText.split(" [Wollipog")[0] + "\\n");
   while (fs.existsSync("${gate}")) await sleep(20);
+  if (promptText.startsWith("burst-")) {
+    for (let i = 0; i < 750; i++) {
+      u({ sessionUpdate: "plan", entries: [{ content: "item-" + i, status: "completed", priority: "high" }] });
+    }
+    u({ sessionUpdate: "agent_message_chunk", content: { type: "text", text: "End of burst" } });
+    return "end_turn";
+  }
 `).replace('"Done. I wrote MOCK_NOTES.md in the workspace."', '"Done with " + promptText')
     .replace('  plan[2].status = "completed";', `
   fs.appendFileSync("${dir}/finished", promptText + "\\n");
@@ -121,19 +129,21 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   const workspace = join(dir, "workspace");
   mkdirSync(workspace);
   const config = join(dir, "runner.config.json");
+  const runnerEnv = transportRunnerEnvironment(dir);
+  const dataDir = runnerEnv.RUNNER_DATA_DIR!;
   writeFileSync(config, JSON.stringify({ runnerId: id, token, controlPlaneUrl: "ssh-tunnel",
-    dataDir: join(dir, "data"), workspaces: [{ id: "home", name: "home", path: workspace }],
+    dataDir, workspaces: [{ id: "home", name: "home", path: workspace }],
     maxConcurrentSessions: 2, admission: { idleProcessPolicy: "park_when_needed" },
     agents: [{ id: "mock", name: "Mock", driver: "acp", command: process.execPath, args: [mock],
       context: { kind: "native" }, env: { WOLLIPOG_MOCK_SESSION_LIFECYCLE: "resume" } }] }));
   let output = "";
   const launch = () => {
     const child = spawn(process.execPath, ["--import", "tsx", "apps/runner/src/cli.ts", "--config", config],
-      { cwd, env: transportRunnerEnvironment(dir) });
+      { cwd, env: runnerEnv });
     for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output += chunk; });
     return child;
   };
-  const runner = launch();
+  let runner = launch();
   let cp: Awaited<ReturnType<typeof start>> | undefined;
   cleanup = async () => {
     rmSync(gate, { force: true });
@@ -206,14 +216,15 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
     if (cold) await until("cold launch during outage", () => read(turns).includes("cold permission"));
     await delay(800);
     if (mode !== "tunnel") cp = await start();
-    // Registration first exposes a snapshot, then the runner flushes earlier runtime
-    // updates before republishing discovery. Wait for that per-connection marker
-    // before answering an approval that those earlier updates predate.
-    await until("rejoined and refreshed", async () => await online() && (await api("runners")).runners[0].agentsRefreshed);
+    await until("rejoined", online);
     if (cold) {
-      await until("offline agent kept permission checks", async () => (await api(cold!)).session.status === "input_required");
-      const approval = (await api(cold)).session.pendingApproval;
-      await api(cold + "/approve", { requestId: approval.requestId, optionId: "allow" });
+      // Answer the first visible card without waiting for agentsRefreshed (#5579).
+      await until("offline agent kept permission checks", async () => {
+        const approval = (await api(cold!)).session.pendingApproval;
+        if (!approval) return false;
+        await api(cold + "/approve", { requestId: approval.requestId, optionId: "allow" });
+        return true;
+      });
       await until("cold turn finished", async () => (await api(cold!)).session.status === "idle");
     }
     if (mode === "tunnel") await until("offline delivery", () => read(turns).includes("offline-message"));
@@ -264,12 +275,50 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   await until("resumed", () => read(turns).includes("resume"));
   await until("resumed turn finished", idle);
 
+  // Two simultaneous providers produce more frames than the entire disconnected
+  // FIFO. Observe the CP cache directly so an interactive history fetch cannot repair it.
+  const bursts: string[][] = [];
+  for (const mode of ["online", "offline", "restart"]) {
+    writeFileSync(gate, "");
+    const paths = await Promise.all([create("burst-a"), create("burst-b")]);
+    const ids = paths.map(path => path.split("/")[1]!);
+    bursts.push(ids);
+    await until("both burst turns started", () => read(turns).split("burst-").length === 2 * bursts.length + 1);
+    if (mode !== "online") await cp.stop();
+    rmSync(gate);
+    await until("both transcripts committed", () => ids.every(sessionId => {
+      const meta = JSON.parse(read(join(dataDir, "sessions", sessionId, "meta.json")) || "{}");
+      return meta.status === "idle" && meta.seq > 750;
+    }));
+    if (mode === "restart") {
+      await stopProcess(runner);
+      runner = launch();
+    }
+    if (mode !== "online") cp = await start();
+    await until("burst runner online", online);
+    const cache = new DatabaseSync(databasePath, { readOnly: true });
+    try {
+      const synced = cache.prepare("SELECT 1 FROM sessions WHERE id=? AND hydrated_seq>750 AND hydrated_seq=runner_history_tail_seq AND status='idle'");
+      await until("background catch-up " + mode, () => ids.every(id => !!synced.get(id)));
+    } finally { cache.close(); }
+    t.diagnostic(mode + " burst rejoined PID " + runner.pid);
+  }
+  assert.equal(read(turns).split("burst-").length, 7);
   await cp.stop();
   // ControlPlaneDb.open writes startup metadata. Inspect all rejoins, including
   // the one after parking, only once the test control plane has exited.
   assert.ok(cp.child.exitCode !== null || cp.child.signalCode !== null);
   const offline = ControlPlaneDb.open(databasePath);
   try {
+    const results = bursts.map(ids => ids.map(id => {
+      const view = offline.getSession(id)!;
+      const plans = offline.listEvents(id).flatMap(e => e.payload.kind === "plan" ? e.payload.entries : []);
+      assert.equal(plans.length, 750);
+      return { plans, title: view.title, status: view.status, cost: view.costUsd, tokensIn: view.tokensIn,
+        tokensOut: view.tokensOut, calls: offline.countToolCalls(id), approval: view.pendingApproval };
+    }));
+    assert.deepEqual(results[1], results[0]);
+    assert.deepEqual(results[2], results[0]);
     assert.equal(offline.raw().prepare("SELECT count(*) AS n FROM runner_credentials").get()?.n, 1);
     assert.equal(offline.revokeRunnerCredential(id, PERSONAL_ORGANIZATION_ID, Date.now()), true);
   } finally {

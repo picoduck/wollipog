@@ -236,6 +236,7 @@ import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerG
   type SessionCommandInvocationUpdateMessage,
   type SessionCommandInvocationView,
   type PendingApproval,
+  type AnswerQuestionMessage, type ResolvePermissionMessage,
   type PermissionResolver,
   type ParentControlDecisionPolicy,
   type ParentControlMode,
@@ -371,6 +372,7 @@ import {
   FORGE_RECOVERABLE_ACTION_REVOCATION_ACTORS,
   WorkflowDecisionRevocationRolledBack,
 } from "./db.js";
+import { BackgroundAnswers } from "./background-answers.js";
 import { questionPolicyAnswers } from "./question-policy.js";
 import type { SessionEvent } from "@wollipog/protocol";
 import type { UiEvidenceReviewDelivery, UiEvidenceReviewReceipt } from "@wollipog/protocol";
@@ -2699,6 +2701,7 @@ export class SessionsService {
   private readonly seedProposalsInFlight = new Set<string>();
   /** Generic request screens in flight, by session and occurrence, so a restored card never starts two. */
   private readonly credentialScreensInFlight = new Set<string>();
+  private readonly backgroundAnswers: BackgroundAnswers;
 
   constructor(
     private readonly db: ControlPlaneDb,
@@ -2729,6 +2732,7 @@ export class SessionsService {
     if (operatorValidationPermits && operatorValidationPermits.database !== db.raw()) throw new Error("Validation permits require the same durable database.");
     if (preparedMediaActiveStops && preparedMediaActiveStops.database !== db.raw()) throw new Error("Dedicated media Stop requires the same durable database.");
     this.mediaSessionPurposes = new MediaSessionPurposes(this.db.raw());
+    this.backgroundAnswers = new BackgroundAnswers(db, hub);
     this.decisionRuntime = new DecisionRuntime({ db, settings: new DecisionModelSettings(db), transport: hubDecisionTransport(hub) });
     this.promptOutbox = new SessionPromptOutbox(this.db, this.hub, this.log,
       (now) => this.expireWorkflowDecisions(now));
@@ -7181,9 +7185,10 @@ export class SessionsService {
     // session is parked with the card rather than silently refused.
     const turnError = this.budgetTurnError(session);
     if (turnError) return fail(turnError, 409);
+    const backgroundDelivery = delivery && this.backgroundCatchUp(session.runnerId);
     const backgroundPrompt = !delivery && this.db.isBackgroundRunner?.(session.runnerId) &&
       runnerSupportsProtocol(this.db.getRunner(session.runnerId)?.protocolVersion, "durablePromptQueueIdentity");
-    if (!pausedCampaign && !backgroundPrompt && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
+    if (!pausedCampaign && !backgroundPrompt && !backgroundDelivery && !this.hub.isRunnerOnline(session.runnerId)) return fail("runner is offline", 409);
     const admissionQueuedPrompt = !delivery &&
       (session.status === "queued" || session.status === "starting");
     if (admissionQueuedPrompt) {
@@ -22899,7 +22904,7 @@ export class SessionsService {
     }
 
     const settle = sentAnswer && this.db.questionAnswerers.sendNow(sentAnswer);
-    const sent = this.hub.sendToRunner(session.runnerId, {
+    const sent = this.sendProviderAnswer(session, pending, {
       type: "answer_question", sessionId, requestId, answers, action,
       ...(pending.occurrenceId ? { occurrenceId: pending.occurrenceId } : {}),
       ...(answerSummary ? { answerSummary } : {}),
@@ -23360,8 +23365,8 @@ export class SessionsService {
     const attributed = automaticResponse && actor.kind === "system" && !resolvedBy && (pending.kind === "question" ||
       optionId === null || pending.options.find((option) => option.optionId === optionId)?.kind?.startsWith("reject"))
       ? { automaticResponse } : {};
-    const sent = this.hub.sendToRunner(
-      session.runnerId,
+    const sent = this.sendProviderAnswer(
+      session, pending,
       pending.kind === "question"
         ? {
             type: "answer_question", sessionId, requestId, answers: {}, action: "dismiss",
@@ -26388,6 +26393,17 @@ export class SessionsService {
     this.registrationNotifiedHumanTokens.delete(campaignId);
   }
 
+  private backgroundCatchUp(runnerId: string): boolean {
+    return !!this.db.isBackgroundRunner?.(runnerId) &&
+      runnerSupportsProtocol(this.runnerProtocolVersion(runnerId), "backgroundSessionCatchUp");
+  }
+
+  private sendProviderAnswer(session: SessionView, pending: PendingApproval, message: ResolvePermissionMessage | AnswerQuestionMessage): boolean {
+    return this.backgroundCatchUp(session.runnerId)
+      ? this.backgroundAnswers.send(session, pending, message)
+      : this.hub.sendToRunner(session.runnerId, message);
+  }
+
   /** Socket registration uses this bounded drain; a superseded connection cannot finish an
    * inventory or write its remaining snapshots. No transaction is held across an event-loop yield. */
   async hydrateRunnerSessionsCooperatively(
@@ -26441,6 +26457,12 @@ export class SessionsService {
     reconciliationId = randomUUID(), onProgress?: (event: string) => void,
   ): Generator<void, void> {
     const now = Date.now();
+    const catchUp = this.backgroundCatchUp(runnerId);
+    if (catchUp) {
+      this.backgroundAnswers.rejoin(runnerId, snapshots);
+      const rank = (s: SessionSnapshot) => isTerminal(s.status) ? 2 : s.status === "idle" ? 1 : 0;
+      snapshots = [...snapshots].sort((a, b) => rank(a) - rank(b) || b.updatedAt - a.updatedAt);
+    }
     const byId = new Set(snapshots.map((s) => s.id));
     const versions = this.db.runnerSessionReconciliationVersions(runnerId);
     const absentIds = [...versions.keys()].filter((id) => !byId.has(id));
@@ -26487,7 +26509,8 @@ export class SessionsService {
     // and ownership checks are refreshed after yielding, so UI actions remain authoritative.
     for (let offset = 0; offset < snapshots.length; offset += 32) {
       if (offset === 0) onProgress?.("runner_reconciliation_first_batch_started");
-      const chunk = snapshots.slice(offset, offset + 32);
+      const chunk = snapshots.slice(offset, offset + 32).map(s =>
+        catchUp && s.pendingApproval ? this.backgroundAnswers.project(runnerId, s) : s);
       const existingById = new Map<string, SessionView | null>();
       const supportsRetirementProof = runnerSupportsProtocol(
         this.runnerProtocolVersion(runnerId),
@@ -26674,7 +26697,14 @@ export class SessionsService {
         this.hub.sessionChangedById(snap.id);
         recordAppliedVersion(snap.id);
       }
-      for(const snap of chunk) this.settleCampaignUsage(snap.id);
+      for (const snap of chunk) {
+        this.settleCampaignUsage(snap.id);
+        const before = existingById.get(snap.id);
+        if (catchUp && before?.runnerId === runnerId && !before.archived && !this.db.isTombstoned(snap.id) &&
+            (before.status !== snap.status || before.pendingApproval?.occurrenceId !== snap.pendingApproval?.occurrenceId)) {
+          this.notifyTransition(before, snap.id);
+        }
+      }
       if (offset === 0) onProgress?.("runner_reconciliation_first_batch_completed");
       yield;
     }
@@ -26774,6 +26804,9 @@ export class SessionsService {
   applySessionRuntimeUpdate(runnerId: string, snapshot: SessionSnapshot, batch?: RunnerAttentionBatch): void {
     const existing = this.db.getSession(snapshot.id);
     if (!existing || existing.runnerId !== runnerId || this.db.isTombstoned(snapshot.id)) return;
+    if (snapshot.pendingApproval && this.backgroundCatchUp(runnerId)) {
+      snapshot = this.backgroundAnswers.project(runnerId, snapshot);
+    }
     // A runner too old to prove provider retirement keeps the generation's slot held (#3788).
     this.noteServingRunner(snapshot.id, runnerId);
     this.db.campaignBudgets.noteRetirementHold(snapshot.id, runnerId, snapshot.campaignRetirementHold);
@@ -26865,6 +26898,7 @@ export class SessionsService {
     batch?: RunnerAttentionBatch,
   ): (CommittedRuntimeUpdate & { before: () => void }) | null {
     const sessionId = snapshot.id;
+    if (snapshot.pendingApproval && this.backgroundCatchUp(runnerId)) return null;
     const existing = this.db.getSession(sessionId);
     if (!existing || existing.runnerId !== runnerId || this.db.isTombstoned(sessionId) ||
         this.pendingMediaLifecycle(existing) || this.db.hasSessionStopIntent(sessionId) ||
@@ -26956,12 +26990,20 @@ export class SessionsService {
       this.hub.sessionEventsReset(sessionId, this.db.listEvents(sessionId), reset.eventEpoch ?? 0);
       this.rehydrate.add(sessionId);
       void this.hydrateHistory(sessionId);
+    } else if (history && history.tailSeq > history.hydratedSeq && this.backgroundCatchUp(existing.runnerId)) {
+      // Registration has a neutral cursor. The negotiated inventory is the first
+      // authoritative tail, including events produced during the handshake.
+      if (this.hydrating.has(sessionId)) this.rehydrate.add(sessionId);
+      void this.hydrateHistory(sessionId, { priority: "background" });
     }
     // The ledger may price a token residual the runner reported at zero cost (Codex), so the
     // settled session total, not the runner's figure, decides whether a budget gate re-evaluates.
     if (runtimeSnapshot.status === "idle" || runtimeSnapshot.costUsd > existing.costUsd ||
         this.db.sessionCostUsd(sessionId) > existing.costUsd) {
       this.gateOnPolicy(sessionId, now);
+      this.notifyTransition(existing, sessionId);
+    } else if (runtimeSnapshot.pendingApproval && this.backgroundCatchUp(existing.runnerId)) {
+      // The agent may have asked while the registration acknowledgement was in flight.
       this.notifyTransition(existing, sessionId);
     }
     this.restorePendingWorkflowDecisionCards(sessionId);
@@ -27171,6 +27213,9 @@ export class SessionsService {
   private settleHydratedAsk(sessionId: string, trailingAsk: PendingApproval | null): void {
     if (!trailingAsk) return;
     const cur = this.db.getSession(sessionId);
+    // This peer publishes the complete current request set. A frozen history page
+    // can end before a resolution that already reached the live session.
+    if (cur && this.backgroundCatchUp(cur.runnerId)) return;
     if (cur && !isTerminal(cur.status) &&
         (cur.status === "input_required" || trailingAsk.async) && !cur.pendingApproval) {
       this.db.setPendingApproval(sessionId, trailingAsk);

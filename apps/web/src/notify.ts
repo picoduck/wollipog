@@ -39,7 +39,9 @@ export function notifyDecision(prev: SessionView | undefined, next: SessionView)
   const nextCampaignRequests = sessionCampaignRequests(next);
   const campaignAttentionAdded = campaignHumanAttentionAdded(previousCampaignRequests, nextCampaignRequests);
   const replacedAttention = next.status === "input_required" && prev.status === "input_required" &&
-    prev.pendingApproval?.requestId !== next.pendingApproval?.requestId;
+    (prev.pendingApproval?.requestId !== next.pendingApproval?.requestId ||
+      (prev.pendingApproval?.occurrenceId && next.pendingApproval?.occurrenceId &&
+        prev.pendingApproval.occurrenceId !== next.pendingApproval.occurrenceId));
   if (prev.status === next.status && !replacedAttention && !campaignAttentionAdded) return null;
   const name = next.title?.trim() || "Session";
   if (campaignAttentionAdded) {

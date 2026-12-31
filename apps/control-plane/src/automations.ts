@@ -1441,7 +1441,10 @@ export class AutomationsService {
       const session = this.db.getSession(automation.action.sessionId);
       if (!session) return fail("target session no longer exists", 404);
       if (session.status !== "idle") return fail(`target session is ${session.status}; waiting for idle`, 409);
-      if (!this.hub.isRunnerOnline(session.runnerId)) return fail(`runner '${session.runnerId}' is offline`, 409);
+      if (!this.hub.isRunnerOnline(session.runnerId) && !(this.db.isBackgroundRunner?.(session.runnerId) &&
+          runnerSupportsProtocol(this.db.getRunner(session.runnerId)?.protocolVersion, "backgroundSessionCatchUp"))) {
+        return fail(`runner '${session.runnerId}' is offline`, 409);
+      }
       if (!runnerSupportsProtocol(this.db.getRunner(session.runnerId)?.protocolVersion, "automationCommandReceipts")) {
         return fail(`runner '${session.runnerId}' must be upgraded before it can accept durable automation commands`, 409);
       }

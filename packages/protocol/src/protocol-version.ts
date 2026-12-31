@@ -1692,6 +1692,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // v451 slot
   // v452 slot
   // v453 slot
+  // 453: background SSH catch-up from session history and current inventories (#5570).
+  453,
   // v454 slot
   // v455 slot
   // v456 slot

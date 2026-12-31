@@ -664,6 +664,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * the control plane before each request and reports its usage marked, so neither happens with an
    * older peer, which would count that usage as part of a turn. */
   promptSuggestionRequests: 450,
+  backgroundSessionCatchUp: 453,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -10438,6 +10439,7 @@ export interface SessionRuntimeUpdatedMessage {
 
 /** Protocol v193: a deferred archive retirement reached a terminal safety refusal. */
 export interface SessionWorktreeRetirementRefusedMessage {
+  refusalId?: string;
   type: "session_worktree_retirement_refused";
   sessionId: string;
   worktreeId: string;
@@ -10967,6 +10969,7 @@ export interface RunnerProcessingAckMessage {
 }
 
 export type RunnerToControlPlane =
+  | { type: "session_answer_received"; sessionId: string; occurrenceId: string }
   | { type: "provider_baseline_authorization"; requestId: string; sessionId: string; recoveryRequestId: string; optionId: string; ownerUserId: string }
   | RunnerProcessingBarrierMessage
   | AssistantCredentialMessage
@@ -11091,6 +11094,8 @@ export interface PendingSkillReportRequest {
 }
 
 export interface RegisteredMessage {
+  /** Only the control plane that owns this background SSH service enables catch-up. */
+  backgroundSessionCatchUp?: true;
   type: "registered";
   ok: true;
   serverTime: number;
@@ -11604,6 +11609,8 @@ export type PermissionResolver =
   | { kind: "policy"; policyId: string };
 
 export interface ResolvePermissionMessage {
+  /** v453: deliver only to the same runner-stamped request. */
+  occurrenceId?: string;
   /** v425: stamped only after the control plane verifies current session ownership. */
   providerBaselineOwnerUserId?: string;
   type: "resolve_permission";
@@ -13267,6 +13274,7 @@ export interface GitActionResultMessage {
 }
 
 export type ControlPlaneToRunner =
+  | { type: "worktree_refusal_ack"; sessionId: string; refusalId: string }
   | { type: "provider_baseline_authorization_result"; requestId: string; allowed: boolean }
   | RunnerProcessingAckMessage
   | AssistantCredentialRegisteredMessage

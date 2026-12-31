@@ -213,6 +213,24 @@ ordinary provider shutdown. A provider whose retirement cannot be confirmed reta
 The next turn resumes the conversation. A machine reboot loses the provider process and reports
 an interrupted turn when the runner returns.
 
+### Catching up after an outage
+
+With protocol 453 on both sides, a background SSH machine restores current session state and
+then reads missing transcript pages, starting with recent active sessions. Opening a session
+gives its history priority. The runner discards the old connection's message queue once the
+control plane confirms this mode. Earlier control planes and supervised machines keep their
+existing reconnect behavior.
+
+An approval can be answered as soon as it appears. The control plane retains an unconfirmed
+answer for that exact request until the runner acknowledges it or reports it gone. Secret
+answers are never saved for retry. If the connection drops before one reaches the runner,
+the original question returns. Scheduled prompts still respect their delivery deadlines.
+Stopping or deleting a session takes precedence over its reported state.
+
+The runner uses its existing session history, command receipts and review outcomes. It keeps
+the latest unresolved limit crossing and one outstanding archive refusal per worktree in
+private session metadata. It does not write a second transcript or a disconnected message log.
+
 Run `node --import tsx --test apps/runner/src/background-ssh.integration.test.ts` on Linux as
 an ordinary user with OpenSSH server and the native test toolchain. It runs isolated control
 planes, a real runner, mock ACP agents and temporary OpenSSH with a read-only status fixture.

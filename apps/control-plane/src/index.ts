@@ -1558,6 +1558,8 @@ app.register(async (instance) => {
           ok: true,
           serverTime: Date.now(),
           heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
+          ...(db.isBackgroundRunner(runnerId) && runnerSupportsProtocol(msg.protocolVersion, "backgroundSessionCatchUp")
+            ? { backgroundSessionCatchUp: true as const } : {}),
           protocolVersion: PROTOCOL_VERSION,
           ...(runnerSupportsProtocol(msg.protocolVersion, "runnerRestartRecovery")
             ? { rootOrchestratorSessionIds: db.runnerRootOrchestratorIds(runnerId) } : {}),
@@ -1660,6 +1662,12 @@ app.register(async (instance) => {
       }
       case "heartbeat":
         if (runnerId) db.touch(runnerId, Date.now());
+        break;
+      case "session_answer_received":
+        if (runnerId && typeof msg.sessionId === "string" && typeof msg.occurrenceId === "string") {
+          db.raw().prepare("DELETE FROM background_answers WHERE runner_id=? AND session_id=? AND occurrence_id=?")
+            .run(runnerId, msg.sessionId, msg.occurrenceId);
+        }
         break;
       case "session_status":
         svc.onSessionStatus(
@@ -1814,6 +1822,9 @@ app.register(async (instance) => {
       case "session_worktree_retirement_refused":
         if (runnerSupportsProtocol(db.getRunner(runnerId!)?.protocolVersion, "archiveWorktreeRetirement")) {
           svc.onCampaignWorktreeRetirementRefused(runnerId!, msg);
+          if (msg.refusalId && runnerSupportsProtocol(db.getRunner(runnerId!)?.protocolVersion, "backgroundSessionCatchUp")) {
+            send(socket, { type: "worktree_refusal_ack", sessionId: msg.sessionId, refusalId: msg.refusalId });
+          }
         }
         break;
       case "governance_tripped":

@@ -15,6 +15,13 @@ test("no notification without a known previous status (initial snapshot)", () =>
   assert.equal(notifyDecision(undefined, session({ status: "input_required" })), null);
 });
 
+test("a reused provider id notifies only for a new approval occurrence", () => {
+  const waiting = (occurrenceId: string) => session({ status: "input_required",
+    pendingApproval: { requestId: "same", occurrenceId, title: "Run tests?", options: [] } });
+  assert.equal(notifyDecision(waiting("first"), waiting("first")), null);
+  assert.ok(notifyDecision(waiting("first"), waiting("next")));
+});
+
 test("no notification when the status did not change", () => {
   assert.equal(notifyDecision(session({ status: "running" }), session({ status: "running" })), null);
 });
