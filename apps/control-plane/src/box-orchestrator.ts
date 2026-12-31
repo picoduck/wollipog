@@ -38,18 +38,11 @@ import type { BoxStatus, BoxView, RunnerCredentialSecret } from "@wollipog/proto
 import type { BoxConfig, ControlPlaneDb } from "./db.js";
 import { readCompatibleEnv, type Environment } from "./env-compat.js";
 import type { Hub } from "./hub.js";
-import { localSshSupportsStdinNull, SSH_TEARDOWN_TIMEOUT_MS, sshLaunchDiagnostic, supervisedSshCommand } from "./ssh-runner-launch.js";
+import { localSshSupportsStdinNull, SSH_BASE_OPTS, SSH_TEARDOWN_TIMEOUT_MS, sshLaunchDiagnostic, supervisedSshCommand } from "./ssh-runner-launch.js";
 import { runnerHarnessReadiness } from "./host-admin-route.js";
 
 /** Home-relative path the runner binary is deployed to on the box (cwd is $HOME over SSH). */
 const REMOTE_RUNNER_PATH = ".agent-manager/agent-manager-runner";
-
-/** SSH options shared by every invocation: never prompt (fail fast), trust-on-first-use host keys. */
-const SSH_BASE_OPTS = [
-  "-o", "StrictHostKeyChecking=accept-new",
-  "-o", "BatchMode=yes",
-  "-o", "ConnectTimeout=10",
-];
 
 const INITIAL_BACKOFF_MS = 2_000;
 const MAX_BACKOFF_MS = 60_000;

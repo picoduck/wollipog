@@ -798,6 +798,27 @@ function staleAnswerHarness(sessionId: string) {
   return { hashes, wire, resend, answer, relay, provision, cleanup, launch };
 }
 
+test("a pending relay mutation cannot wait across a tunnel replacement", async () => {
+  const harness = staleAnswerHarness("s_interrupted_relay");
+  let connected = true;
+  let sent = 0;
+  try {
+    harness.provision();
+    harness.wire();
+    const pending = relayAgentControlRequest(harness.launch.sessionId, {
+      key: harness.launch.env[AGENT_CONTROL_RELAY_KEY_ENV]!, method: "POST", path: "/api/sessions/s_child/stop",
+    }, AbortSignal.timeout(2_000), async () => { sent++; return new Response("{}"); }, () => {
+      if (!connected) throw new Error("The control plane is unreachable through the SSH tunnel.");
+    });
+    connected = false;
+    await assert.rejects(pending, /unreachable through the SSH tunnel/u);
+    connected = true;
+    harness.answer();
+    assert.equal(sent, 0);
+    assert.equal((await harness.relay()).status, 200);
+  } finally { harness.cleanup(); }
+});
+
 test("a suspended recovery keeps the live relay and retries until the role change settles (#5188)", async () => {
   const id = "s_suspended_recovery";
   const harness = staleAnswerHarness(id);
