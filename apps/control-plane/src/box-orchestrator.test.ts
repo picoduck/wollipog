@@ -30,6 +30,7 @@ import {
 } from "./box-orchestrator.js";
 import { ControlPlaneDb } from "./db.js";
 import type { Hub } from "./hub.js";
+import { makeManagedBoxRunnerCredentialIssuer } from "./runner-credentials.js";
 
 const LEGACY_RUNNER_ASSET_WARNING =
   "Wollipog used a legacy runner asset because the canonical asset was absent; update the release producer before compatibility is removed.";
@@ -1044,6 +1045,81 @@ test("failed post-promotion attestation aborts before credential issue or manage
   assert.equal(db.getBox("box-0123abcd")?.status, "failed");
   assert.match(db.getBox("box-0123abcd")?.lastError ?? "", /failed remote SHA-256 attestation/);
   orchestrator.shutdown();
+});
+
+test("background setup reserves ownership before install and only falls back on a definite refusal", {
+  skip: process.platform !== "linux",
+}, async t => {
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const dir = mkdtempSync(join(tmpdir(), "ssh-setup-"));
+  const path = process.env.PATH;
+  t.after(() => { process.env.PATH = path; rmSync(dir, { recursive: true, force: true }); });
+  process.env.PATH = dir + ":" + path;
+  for (const outcome of ["refused", "uncertain", "installed"]) {
+    const db = ControlPlaneDb.open(":memory:");
+    const id = "box-0123abcd";
+    db.createBox({ boxId: id, runnerId: id, sshTarget: "fixture.invalid", sshPort: 2222,
+      workspaces: [{ id: "home", name: "home", path: "." }], autoReconnect: false,
+      runnerDataDir: managedBoxRunnerDataDir(id), now: 1 });
+    const orchestrator = new BoxOrchestrator({
+      db, hub: { boxChanged() {} } as unknown as Hub, cpPort: 4317, backgroundSsh: true,
+      issueCredential: makeManagedBoxRunnerCredentialIssuer(db),
+      resolveBinary: async () => { throw new Error("fixture already deployed"); },
+    });
+    const harness = orchestrator as unknown as BinaryHarness & BootstrapHarness & {
+      deployTokenFile(): Promise<void>;
+      launch(...args: unknown[]): void;
+    };
+    const runtime = {
+      child: null, remotePort: 47100, reconnectTimer: null, backoffMs: 2_000, removed: false, epoch: 1,
+      activeAdoptionEpoch: null, activeCredentialId: null, activeBinaryVerified: false, installingService: true,
+    };
+    installRuntime(orchestrator, runtime, id);
+    harness.detectTriple = async () => "x86_64-unknown-linux-gnu";
+    harness.ensureBinary = async () => ({ kind: "verified", runnerPath: "./runner", sha256: "a".repeat(64) });
+    harness.remoteRunnerMatches = async () => true;
+    harness.deployTokenFile = async () => {
+      writeFileSync(join(dir, "credential"), runtime.activeCredentialId!);
+    };
+    const launches: unknown[][] = [];
+    harness.launch = (...args) => { launches.push(args); };
+    writeFileSync(join(dir, "ssh"), `#!/bin/sh
+for arg do command=$arg; done
+case "$command" in
+  *--version*) echo ssh-tunnel-v1 ;;
+  *"--ssh-service status"*) echo '{"ok":true,"installed":false,"running":false}' ;;
+  *"--ssh-service install"*)
+    case ${outcome} in
+      refused) echo '{"ok":false,"reason":"linger-refused"}'; exit 1 ;;
+      uncertain) exit 255 ;;
+      installed) echo '{"ok":true,"installed":true,"running":false,"credentialId":"'$(cat "$(dirname "$0")/credential")'"}' ;;
+    esac ;;
+  *"--ssh-service start"*) echo '{"ok":true,"installed":true,"running":true,"credentialId":"'$(cat "$(dirname "$0")/credential")'"}' ;;
+  *"id -u"*) echo 1000 ;;
+  true) exit 0 ;;
+  *) exit 2 ;;
+esac
+`, { mode: 0o700 });
+    await harness.bootstrap(db.getBoxConfig(id)!, runtime, 1, null);
+    const port = db.raw().prepare("SELECT ssh_port FROM boxes").get()?.ssh_port;
+    assert.equal(port, outcome === "refused" ? 2222 : 0);
+    assert.equal(launches.length, outcome === "uncertain" ? 0 : 1, db.getBox(id)?.lastError ?? outcome);
+    if (outcome === "refused") {
+      assert.equal(launches[0]![7], undefined);
+      orchestrator.onRunnerRegistered(id, runtime.activeCredentialId!);
+      assert.match(db.getBox(id)?.connectionNotice ?? "", /linger-refused/);
+      assert.equal(db.getBox(id)?.lastError, null);
+      orchestrator.onRunnerDisconnected(id);
+      assert.equal(db.getBox(id)?.status, "offline");
+      assert.equal(db.getBox(id)?.lastError, null);
+      assert.equal(db.getBox(id)?.connectionNotice, undefined);
+    } else if (outcome === "installed") assert.ok(Array.isArray(launches[0]![7]));
+    else assert.equal(db.getBox(id)?.status, "failed");
+    await orchestrator.shutdown();
+    db.close();
+  }
 });
 
 test("reconnect, removal, and shutdown supersede every older deployment attempt", () => {

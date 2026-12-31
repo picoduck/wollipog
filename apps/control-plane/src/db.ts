@@ -16577,7 +16577,13 @@ export class ControlPlaneDb {
       AND (status='active' OR (status='pending' AND expires_at>?))`).get(runnerId, credentialId, Date.now());
   }
 
-  setBoxStatus(boxId: string, status: BoxStatus, now: number, lastError: string | null = null): void {
+  // A setup fallback explains the current connection. It is neither a persisted failure
+  // nor an update warning, and expires with the connection that selected it.
+  private readonly connectionNotices = new Map<string, string>();
+
+  setBoxStatus(boxId: string, status: BoxStatus, now: number, lastError: string | null = null, notice?: string): void {
+    if (status === "online" && notice) this.connectionNotices.set(boxId, notice);
+    else this.connectionNotices.delete(boxId);
     this.stmt("UPDATE boxes SET status=?, last_error=?, updated_at=? WHERE box_id=?")
       .run(status, lastError, now, boxId);
   }
@@ -17127,6 +17133,7 @@ export class ControlPlaneDb {
       this.assistantThreads.retireRunnerSessionCosts(row.runner_id); // spend is never refunded (#4663)
       this.stmt("DELETE FROM sessions WHERE runner_id=?").run(row.runner_id); // cascades session_events
       this.stmt("DELETE FROM boxes WHERE box_id=?").run(boxId);
+      this.connectionNotices.delete(boxId);
       // No FK ties overrides/extras to runners — clean up explicitly, or a later runner reusing
       // this id would inherit a stale display name / project for a matching workspace id.
       this.stmt("DELETE FROM machine_overrides WHERE runner_id=?").run(row.runner_id);
@@ -17178,6 +17185,8 @@ export class ControlPlaneDb {
       this.campaignBudgets.noteUnpriced(); // before the usage rows the deletion cascades away (#2940)
       this.assistantThreads.retireRunnerSessionCosts(runnerId); // spend is never refunded (#4663)
       this.stmt("DELETE FROM sessions WHERE runner_id=?").run(runnerId); // cascades session_events
+      const removedBox = this.boxIdForRunner(runnerId);
+      if (removedBox) this.connectionNotices.delete(removedBox);
       this.stmt("DELETE FROM boxes WHERE runner_id=?").run(runnerId); // if it was a box
       // No FK ties overrides/extras to runners — clean up explicitly (see deleteBox).
       this.stmt("DELETE FROM machine_overrides WHERE runner_id=?").run(runnerId);
@@ -17242,6 +17251,7 @@ export class ControlPlaneDb {
     return {
       boxId: row.box_id,
       ...(service ? { background: true } : {}),
+      ...(this.connectionNotices.has(row.box_id) ? { connectionNotice: this.connectionNotices.get(row.box_id) } : {}),
       displayName: this.machineDisplayName(row.runner_id),
       sshTarget: row.ssh_target,
       runnerId: row.runner_id,

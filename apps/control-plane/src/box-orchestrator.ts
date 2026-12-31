@@ -1937,7 +1937,7 @@ export class BoxOrchestrator {
 
   private setStatus(boxId: string, status: BoxStatus, error: string | null = null): void {
     const fallback = this.runtimes.get(boxId)?.fallback;
-    this.deps.db.setBoxStatus(boxId, status, Date.now(), error ?? (fallback ? fallback + " Using a connection-tied runner." : null));
+    this.deps.db.setBoxStatus(boxId, status, Date.now(), error, fallback && fallback + " Using a connection-tied runner.");
     this.deps.hub.boxChanged(boxId);
   }
 

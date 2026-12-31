@@ -4018,6 +4018,7 @@ export type BoxStatus = "bootstrapping" | "deploying" | "online" | "offline" | "
  */
 export interface BoxView {
   background?: boolean;
+  connectionNotice?: string;
   boxId: string;
   /** User-owned Machine name shared with the correlated runner. */
   displayName?: string;

@@ -97,6 +97,29 @@ function advertiseAssistantAccounts(manager: SessionManager) {
     }));
 }
 
+test("only a restarted background service records a single interruption for a lost turn", () => {
+  for (const background of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "ssh-session-restart-"));
+    const { manager, store } = makeManager(root, () => assert.fail("no agent launch"), []);
+    try {
+      store.create({
+        sessionId: "lost", agentId: "mock", workspaceId: "home", repoPath: root, worktreePath: null,
+        driver: "acp", command: "mock", args: [], env: {}, context: { kind: "native" },
+        agentSessionId: "conversation", status: "running", title: "Lost turn", config: {},
+        tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null,
+        seq: 0, createdAt: 1, updatedAt: 1,
+      });
+      manager.reconcileStore(background);
+      manager.reconcileStore(background);
+      assert.equal(store.readMeta("lost")?.status, "idle");
+      assert.equal(store.readEvents("lost").filter(e => e.payload.kind === "turn_interrupted").length, background ? 1 : 0);
+    } finally {
+      manager.shutdownAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
 test("disconnected parking preserves background work and resumes the same Claude account", async () => {
   const root = mkdtempSync(join(tmpdir(), "ssh-provider-parking-"));
   const launches: { home?: string; resumeId?: string }[] = [];

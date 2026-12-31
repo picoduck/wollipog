@@ -11,6 +11,7 @@ import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-p
 import { hashToken } from "../../control-plane/src/auth.js";
 import { checkServiceSupport, ServiceUnavailable } from "../../control-plane/src/background-ssh.js";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
+import { PERSONAL_ORGANIZATION_ID } from "../../control-plane/src/identity.js";
 import { contentAddressedRunnerPath, managedBoxRunnerDataDir } from "../../control-plane/src/box-orchestrator.js";
 import { makeManagedBoxRunnerCredentialIssuer } from "../../control-plane/src/runner-credentials.js";
 import { skipLoopbackSsh, startLoopbackSsh, stopProcess } from "../../control-plane/test-support/loopback-sshd.js";
@@ -107,6 +108,10 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   // Hold each turn at a deterministic barrier and count actual ACP submissions.
   writeFileSync(mock, read(join(cwd, "apps/mock-agent/index.mjs")).replace("  await sleep(150);", `
   const fs = await import("node:fs");
+  if (!process.env.WOLLIPOG_CLI || !fs.existsSync(process.env.WOLLIPOG_CLI) ||
+      !process.env.WOLLIPOG_SESSION_ID || !process.env.WOLLIPOG_CONTROL_PLANE_URL) {
+    throw new Error("Wollipog tools missing");
+  }
   fs.appendFileSync("${turns}", promptText.split(" [Wollipog")[0] + "\\n");
   while (fs.existsSync("${gate}")) await sleep(20);
 `).replace('"Done. I wrote MOCK_NOTES.md in the workspace."', '"Done with " + promptText')
@@ -118,6 +123,7 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   const config = join(dir, "runner.config.json");
   writeFileSync(config, JSON.stringify({ runnerId: id, token, controlPlaneUrl: "ssh-tunnel",
     dataDir: join(dir, "data"), workspaces: [{ id: "home", name: "home", path: workspace }],
+    maxConcurrentSessions: 2, admission: { idleProcessPolicy: "park_when_needed" },
     agents: [{ id: "mock", name: "Mock", driver: "acp", command: process.execPath, args: [mock],
       context: { kind: "native" }, env: { WOLLIPOG_MOCK_SESSION_LIFECYCLE: "resume" } }] }));
   let output = "";
@@ -173,7 +179,14 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
       await until("runner queue", async () => (await api(session)).session.queued?.length === 1);
     }
     if (mode === "stop") await cp.stop();
-    if (mode === "kill") await stopProcess(cp.child);
+    let cold: string | undefined;
+    if (mode === "kill") {
+      // Both resident slots are busy. A third session must launch a fresh agent during
+      // the outage once the gated turn completes and its provider can park.
+      cold = await create("cold permission");
+      await until("queued cold launch", async () => (await api(cold!)).session.status === "queued");
+      await stopProcess(cp.child);
+    }
     if (mode === "tunnel") {
       const tunnelPid = Number(read(join(dir, "tunnels")).trim().split("\n").at(-1));
       assert.ok(Number.isSafeInteger(tunnelPid) && tunnelPid > 1);
@@ -185,9 +198,16 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
     rmSync(gate);
     await until("turn finished", () => read(join(dir, "finished")).includes(mode));
     if (mode === "stop") await until("queued during outage", () => read(turns).includes("runner-queued"));
+    if (cold) await until("cold launch during outage", () => read(turns).includes("cold permission"));
     await delay(800);
     if (mode !== "tunnel") cp = await start();
     await until("rejoined", online);
+    if (cold) {
+      await until("offline agent kept permission checks", async () => (await api(cold!)).session.status === "input_required");
+      const approval = (await api(cold)).session.pendingApproval;
+      await api(cold + "/approve", { requestId: approval.requestId, optionId: "allow" });
+      await until("cold turn finished", async () => (await api(cold!)).session.status === "idle");
+    }
     if (mode === "tunnel") await until("offline delivery", () => read(turns).includes("offline-message"));
     await until("idle again", idle);
     assert.equal(runner.pid, pid);
@@ -204,7 +224,9 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   const pending = (await api(waiting)).session.pendingApproval;
   await api(waiting + "/approve", { requestId: pending.requestId, optionId: "allow" });
   await until("answered", async () => (await api(waiting)).session.status === "idle");
-  assert.deepEqual(read(turns).trim().split("\n"), ["first", "ask permission", "stop", "runner-queued", "kill", "tunnel", "offline-message"]);
+  assert.deepEqual(read(turns).trim().split("\n"), [
+    "first", "ask permission", "stop", "runner-queued", "kill", "cold permission", "tunnel", "offline-message",
+  ]);
   assert.deepEqual(read(join(dir, "commands")).trim().split("\n"), Array(4).fill("--ssh-service status " + id));
   const reconnect = () => fetch(cp!.origin + "/api/boxes/" + id + "/reconnect", {
     method: "POST", headers: { authorization: "Bearer " + owner },
@@ -219,9 +241,11 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   const competitor = new ProviderHomeLeaseRegistry("c".repeat(64));
   const home = join(dir, "home");
   assert.throws(() => competitor.acquireHome(home, "codex"), /already in use/);
+  const parked = () => output.split("parking idle provider").length - 1;
+  const previousParks = parked();
   await cp.stop();
   const disconnected = Date.now();
-  await until("both providers parked", () => output.split("parking idle provider").length >= 3);
+  await until("both providers parked", () => parked() >= previousParks + 2);
   try {
     await until("second owner acquires the released HOME", () => {
       try { return competitor.acquireHome(home, "codex"); }
@@ -234,4 +258,14 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   await api(session + "/prompt", { text: "resume" });
   await until("resumed", () => read(turns).includes("resume"));
   await until("resumed turn finished", idle);
+
+  await cp.stop();
+  const offline = ControlPlaneDb.open(databasePath);
+  assert.equal(offline.revokeRunnerCredential(id, PERSONAL_ORGANIZATION_ID, Date.now()), true);
+  offline.close();
+  const tunnels = read(join(dir, "tunnels"));
+  cp = await start();
+  await until("credential rejection", async () => (await api("boxes")).boxes[0].status === "failed");
+  assert.match(JSON.stringify(await api("boxes")), /credential rejected.*Restart the service/i);
+  assert.equal(read(join(dir, "tunnels")), tunnels);
 });

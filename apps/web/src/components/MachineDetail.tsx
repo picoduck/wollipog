@@ -673,7 +673,7 @@ export function ConnectionDetailsDialog({ runner, box, name, runnerId, onClose }
       {box && <p className="section-note">{box.background
         ? "The runner works in the background. Reconnect restores the SSH connection without interrupting sessions."
         : sshRunnerLifecycleHint()}</p>}
-      {box?.status === "online" && box.lastError && <p className="section-note">{box.lastError}</p>}
+      {box?.connectionNotice && <p className="section-note">{box.connectionNotice}</p>}
     </Modal>
   );
 }
