@@ -418,6 +418,7 @@ export type UiSubscriptionApplyResult =
 /** Correlated runner replies the hub awaits (all carry `requestId`). A skills_state is only
  * correlatable when it echoes a solicited sync's requestId; unsolicited ones never enter here. */
 export type RunnerRequestResult =
+  | Extract<import("@wollipog/protocol").RunnerToControlPlane, { type: "ssh_work_result" }>
   | import("@wollipog/protocol").HarnessUpdateResultMessage
   | import("@wollipog/protocol").CampaignLaunchInspectionResult
   | import("@wollipog/protocol").SessionLocationSwitchResultMessage

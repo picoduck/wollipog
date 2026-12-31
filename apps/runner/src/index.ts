@@ -47,6 +47,7 @@ import {
   projectSessionEventPayloadForProtocol,
   projectSubscriptionUsageMessageForProtocol,
   runnerSupportsProtocol,
+  isTerminal,
   validatePromptImageInputs,
   type AdoptSessionMessage,
   type AcpRuntimeCapabilities,
@@ -371,7 +372,7 @@ import {
   readV1RunnerCredentialForAttestation,
   type RunnerDataDirLease,
 } from "./runner-data-dir.js";
-import { waitForRunnerControlPlaneAttestation } from "./control-plane-attestation.js";
+import { MachineRemoved, waitForRunnerControlPlaneAttestation } from "./control-plane-attestation.js";
 import { PRIVATE_TUNNEL_RETRY_MS, startPrivateSshTunnel, TUNNEL_UNREACHABLE } from "./private-ssh-tunnel.js";
 import {
   readSubscriptionIdentity,
@@ -415,7 +416,7 @@ function detectOs(): OS {
 // positional (the script path under tsx/node), so slice(1) is correct for both.
 const parsed = parseArgs(process.argv.slice(1));
 if (parsed.showVersion) {
-  console.log(process.argv[2] === "--version" && process.argv[3] === "--background-ssh" ? "ssh-tunnel-v1" : VERSION);
+  console.log(process.argv[2] === "--version" && process.argv[3] === "--background-ssh" ? "ssh-tunnel-v2" : VERSION);
   process.exit(0);
 }
 
@@ -486,6 +487,13 @@ const attestation = await waitForRunnerControlPlaneAttestation({
     : {}),
   onRetry: (error, delayMs) => log(`${error.message}; retrying in ${delayMs}ms`),
   maxRetryMs: tunnel ? PRIVATE_TUNNEL_RETRY_MS : undefined,
+}).catch(error => {
+  if (!tunnel || !(error instanceof MachineRemoved)) throw error;
+  // Before attestation no provider or data lease exists. A clean exit keeps
+  // Restart=on-failure from repeatedly starting this removed machine.
+  log("SSH machine removed");
+  tunnel.close();
+  process.exit(0);
 });
 const runnerDataIdentity = {
   runnerId: config.runnerId,
@@ -3068,7 +3076,20 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       }
       break;
     }
+    case "ssh_work_probe":
+      if (tunnel && registered && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundSshLifecycle")) {
+        const active = sessions.liveSessionIds().length > 0 ||
+          store.listSessions().some(meta => !isTerminal(meta.status));
+        // Never queue or replay this answer on a replacement connection.
+        ws?.send(JSON.stringify({ type: "ssh_work_result", requestId: msg.requestId, active } satisfies RunnerToControlPlane));
+      }
+      break;
     case "register_rejected":
+      if (tunnel && msg.removedBy && msg.removedBy === attestation.instanceId) {
+        log("SSH machine removed; draining runner-owned work");
+        if (!shuttingDown) shutdown();
+        break;
+      }
       log(`registration rejected: ${msg.reason}`);
       // Keep the staged bytes for the reconnect loop. A transient rejection can be followed by a
       // successful registration with the same pending token; discarding here would make promote()

@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "@wollipog/test-support/bounded-child-process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { test, type TestContext } from "node:test";
 import { defaultServiceHost } from "./service-cli.js";
 import { runSshService } from "./ssh-service.js";
+import { stageRunnerCredentialFile } from "./runner-credential-file.js";
+import { scopedRunnerCredentialFile } from "./runner-data-dir.js";
 import { resolveRunnerEntry } from "./runner-entry.js";
 import { VERSION } from "./version.js";
 
@@ -74,6 +76,54 @@ test("private SSH service uses the stable tunnel and reports its credential iden
   assert.match(contents, /--control-plane-url' 'ssh-tunnel'/);
   assert.doesNotMatch(contents, /fixture-secret|ws:\/\//);
   assert.equal((await run("status") as { credentialId?: string }).credentialId, credential);
+});
+
+test("a background upgrade reuses its private token and only its owner can interrupt or uninstall", linux, async t => {
+  const { host, source, unit, token, run, calls } = fixture(t);
+  const invoke = (...args: string[]) => runSshService(host, "/bin/bash", args);
+  assert.ok((await invoke("install", box, credential, "ssh-tunnel")).ok);
+  await run("start");
+  const other = "rcred_" + "c".repeat(32);
+  for (const action of ["stop", "uninstall"]) {
+    assert.deepEqual(await invoke(action, box, other), { ok: false, reason: "credential-mismatch" });
+  }
+  assert.ok(!calls.some(args => args.includes("stop")));
+  assert.ok((await invoke("stop", box, credential)).ok);
+  rmSync(source);
+  host.execPath = host.execPath.replace(digest, "d".repeat(64));
+  const workspace = Buffer.from("work:my new folder").toString("base64url");
+  assert.ok((await invoke("install", box, credential, "ssh-tunnel", credential, workspace)).ok);
+  assert.match(readFileSync(unit, "utf8"), /d{64}/);
+  assert.ok(readFileSync(unit, "utf8").includes("work:" + join(host.home, "my new folder")));
+  assert.equal(readFileSync(token, "utf8"), "fixture-secret");
+  writeFileSync(source, "staged", { mode: 0o600 });
+  const dataDir = join(host.home, ".agent-manager/runner-data", box);
+  const identity = { runnerId: box, controlPlaneUrl: "ssh-tunnel", controlPlaneInstanceId: "11111111-1111-4111-8111-111111111111" };
+  mkdirSync(dirname(scopedRunnerCredentialFile(dataDir, identity)), { recursive: true, mode: 0o700 });
+  const active = stageRunnerCredentialFile(dataDir, "fixture-secret", identity).promote();
+  stageRunnerCredentialFile(dataDir, "pending", identity);
+  const neighbor = stageRunnerCredentialFile(dataDir, "other", { ...identity,
+    controlPlaneInstanceId: "22222222-2222-4222-8222-222222222222" }).promote();
+  assert.ok((await invoke("uninstall", box, credential, identity.controlPlaneInstanceId)).ok);
+  assert.deepEqual(readdirSync(dirname(active)), []);
+  assert.equal(readFileSync(neighbor, "utf8"), "other");
+  assert.ok(!existsSync(unit) && !existsSync(token) && !existsSync(source));
+});
+
+test("a copied cleanup command cannot remove a replacement credential or its unit", linux, async t => {
+  const { host, source, unit, token, calls } = fixture(t);
+  const invoke = (...args: string[]) => runSshService(host, "/bin/bash", args);
+  const instance = "11111111-1111-4111-8111-111111111111";
+  const next = "rcred_" + "c".repeat(32);
+  assert.ok((await invoke("install", box, credential, "ssh-tunnel")).ok);
+  writeFileSync(join(dirname(source), next), "replacement", { mode: 0o600 });
+  assert.ok((await invoke("install", box, next, "ssh-tunnel", credential)).ok);
+  assert.equal(existsSync(source), false);
+  assert.ok((await invoke("start", box)).ok);
+  assert.deepEqual(await invoke("uninstall", box, credential, instance), { ok: false, reason: "credential-mismatch" });
+  assert.ok(!calls.some(args => args.includes("stop") || args.includes("disable")));
+  assert.ok(existsSync(unit));
+  assert.equal(readFileSync(token, "utf8"), "replacement");
 });
 
 test("SSH service mode is opt-in and only selected at the entry position", () => {

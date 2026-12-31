@@ -321,8 +321,8 @@ export function RunnersView() {
           canManageMachines={canManageMachines}
           {...(settings?.at ? { at: settings.at } : {})}
           onClose={() => setSettings(null)}
-          onDelete={async () => {
-            if (settingsMachine.box) await api.removeBox(settingsMachine.box.boxId);
+          onDelete={async anyway => {
+            if (settingsMachine.box) await api.removeBox(settingsMachine.box.boxId, anyway);
             else await api.removeRunner(settingsMachine.runnerId);
           }}
         />

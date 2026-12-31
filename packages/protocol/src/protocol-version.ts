@@ -1690,6 +1690,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // PromptSessionMessage.personMessage and token_usage promptSuggestions.
   450,
   // v451 slot
+  // 451: Background SSH work probe and explicit machine removal (#5568).
+  451,
   // v452 slot
   // v453 slot
   // v454 slot

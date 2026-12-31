@@ -1515,7 +1515,11 @@ app.register(async (instance) => {
           return;
         }
         if (!credential) {
-          send(socket, { type: "register_rejected", reason: "invalid token" });
+          const removed = runnerSupportsProtocol(msg.protocolVersion, "backgroundSshLifecycle") &&
+            db.removedSshCredential(msg.runner.runnerId, hashToken(msg.token));
+          send(socket, removed
+            ? { type: "register_rejected", reason: "machine removed", removedBy: db.instanceId() }
+            : { type: "register_rejected", reason: "invalid token" });
           socket.close(1008, "invalid token");
           return;
         }
@@ -2099,6 +2103,7 @@ app.register(async (instance) => {
       case "acp_registry_approval_result":
       case "host_action_result":
       case "interrupt_turn_result":
+      case "ssh_work_result":
       case "stop_background_job_result":
       case "release_queue_hold_result":
       case "read_queued_prompt_result":
@@ -3836,6 +3841,29 @@ registerAutomaticUpdates(app, automaticUpdates, requestHuman);
 registerReviewedRunnerUpdate(app, { db, orchestrator, requestHuman, pendingInstallations });
 registerProviderProfileRoutes(app, { db, hub, requestHuman });
 
+const unknownSshWork = {
+  code: "BOX_HAS_ACTIVE_SESSIONS",
+  error: "The runner could not confirm it is idle. Continuing may interrupt sessions.",
+};
+
+app.post("/api/boxes/:id/restart-runner", async (req, reply) => {
+  const id = (req.params as { id: string }).id;
+  const box = db.getBox(id);
+  if (!box?.background) return reply.code(404).send({ error: "background machine not found" });
+  const force = parseBoxLifecycleForce(req.body);
+  if (!force.ok) return reply.code(400).send({ error: force.error });
+  const principal = requestHuman(req) ?? localApiPrincipal().principal;
+  const decision = decideScopedBoxLifecycle(db.listSessions({ includeArchived: true }), box.runnerId,
+    force.force, "restart", sessionId => db.canAccessSession(principal, sessionId));
+  if (!decision.ok) return reply.code(409).send(decision.conflict);
+  const result = await orchestrator.replaceService(id, force.force);
+  if (result === "active") return reply.code(409).send(unknownSshWork);
+  if (result !== "started") return reply.code(409).send({
+    error: result === "stop_failed" ? db.getBox(id)?.lastError ?? "Restart failed." : "Another machine operation is in progress.",
+  });
+  return { ok: true };
+});
+
 app.post("/api/boxes/:id/reconnect", async (req, reply) => {
   const id = (req.params as { id: string }).id;
   const box = db.getBox(id);
@@ -3886,9 +3914,6 @@ app.post("/api/boxes/:id/update-runner", async (req, reply) => {
       releaseTag: RUNNER_RELEASE_TAG,
     };
   }
-  if (box.background) return reply.code(409).send({
-    error: "A runner update is available. Installing it requires a separate background service restart.",
-  });
   const principal = requestHuman(req) ?? localApiPrincipal().principal;
   const decision = decideScopedBoxLifecycle(
     db.listSessions({ includeArchived: true }),
@@ -3898,7 +3923,11 @@ app.post("/api/boxes/:id/update-runner", async (req, reply) => {
     (sessionId) => db.canAccessSession(principal, sessionId),
   );
   if (!decision.ok) return reply.code(409).send(decision.conflict);
-  const status = await orchestrator.startPreparedRunnerUpdate(prepared);
+  const status = await orchestrator.startPreparedRunnerUpdate(prepared, force.force);
+  if (status === "active") return reply.code(409).send(unknownSshWork);
+  if (status === "stop_failed" && box.background) return reply.code(409).send({
+    error: db.getBox(id)?.lastError ?? "Update failed. Check Connection Details for recovery status.",
+  });
   if (status === "in_progress") {
     return reply.code(409).send({ error: "another lifecycle operation is already stopping this box's managed runner" });
   }
@@ -3925,11 +3954,29 @@ app.delete("/api/boxes/:id", async (req, reply) => {
       code: "LEGACY_DATA_ADOPTION_PENDING",
     });
   }
+  const cfg = db.getBoxConfig(id);
+  if (cfg?.service) {
+    const confirmed = (req.body as { removeAnyway?: unknown } | undefined)?.removeAnyway === true;
+    if (!confirmed) {
+      const command = await orchestrator.uninstallService(cfg);
+      if (command === "busy") return reply.code(409).send({ error: "Another machine operation is in progress." });
+      if (command) return reply.code(409).send({
+        code: "SSH_CLEANUP_UNCONFIRMED", cleanupCommand: command,
+        error: "Cleanup could not be confirmed. The runner and its agents may still be working.",
+      });
+    } else if (!orchestrator.canRemoveService(id)) {
+      return reply.code(409).send({ error: "Another machine operation is in progress." });
+    }
+  }
   const removalAudiences = box ? hub.captureRunnerSessionRemovalAudiences?.(box.runnerId) : undefined;
   const projectIds = box ? db.projectIdsForRunner(box.runnerId) : [];
-  orchestrator.remove(id);
   const res = db.deleteBox(id);
   if (!res) return reply.code(404).send({ error: "box not found" });
+  if (cfg?.service) {
+    hub.sendToRunner(res.runnerId, { type: "register_rejected", reason: "machine removed", removedBy: db.instanceId() });
+    hub.closeRunner(res.runnerId, "machine removed");
+  }
+  orchestrator.remove(id);
   for (const sid of res.sessionIds) {
     hub.sessionRemoved(sid, false, undefined, removalAudiences?.get(sid));
   }

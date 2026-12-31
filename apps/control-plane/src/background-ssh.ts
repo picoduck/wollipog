@@ -29,11 +29,15 @@ function runSsh(args: string[]): Promise<string> {
   });
 }
 
-export async function checkServiceSupport(cfg: BoxConfig, path: string, cpPort: number) {
+export async function checkServiceBinary(cfg: BoxConfig, path: string) {
   // Older runners recognize --version and safely ignore the second argument.
-  if (await remote(cfg, path + " --version --background-ssh") !== "ssh-tunnel-v1") {
+  if (await remote(cfg, path + " --version --background-ssh") !== "ssh-tunnel-v2") {
     throw new ServiceUnavailable("This runner lacks background SSH support.");
   }
+}
+
+export async function checkServiceSupport(cfg: BoxConfig, path: string, cpPort: number) {
+  await checkServiceBinary(cfg, path);
   if ((await serviceState(cfg, path, "status")).installed) throw new Error("An existing SSH service already owns this machine ID.");
   // Exercise the real forwarding policy before binding the machine or enabling lingering.
   if (process.platform !== "linux" && process.platform !== "darwin") {
@@ -44,18 +48,33 @@ export async function checkServiceSupport(cfg: BoxConfig, path: string, cpPort: 
   await runSsh(probe);
 }
 
-export async function serviceState(cfg: BoxConfig, path: string, action: "start" | "status" | "install") {
+type ServiceAction = "start" | "status" | "install" | "stop" | "uninstall";
+
+export function serviceCommand(cfg: BoxConfig, path: string, action: ServiceAction, owner?: string, instance?: string) {
   if (!/^box-[a-f0-9]{8}$/u.test(cfg.boxId)) throw new Error("Invalid machine ID");
   const credential = cfg.service?.credentialId;
   if (action === "install" && (!credential || !/^rcred_[a-f0-9]{32}$/u.test(credential))) throw new Error("Invalid credential ID");
-  const state = JSON.parse(await remote(cfg, path + " --ssh-service " + action + " " + cfg.boxId +
-    (action === "install" ? " " + credential + " ssh-tunnel" : "")));
+  if (owner !== undefined && !/^rcred_[a-f0-9]{32}$/u.test(owner)) throw new Error("Invalid owner ID");
+  if (instance !== undefined && !/^[a-f0-9-]{36}$/iu.test(instance)) throw new Error("Invalid instance ID");
+  // Only launch coordinates cross SSH. Never serialize display names or project metadata.
+  const workspaces = action === "install" && owner
+    ? cfg.workspaces.map(({ id, path }) => " " + Buffer.from(id + ":" + path).toString("base64url")).join("") : "";
+  return path + " --ssh-service " + action + " " + cfg.boxId +
+    (action === "install" ? " " + credential + " ssh-tunnel" : "") + (owner ? " " + owner : "") +
+    workspaces + (instance ? " " + instance : "");
+}
+
+export async function serviceState(cfg: BoxConfig, path: string, action: ServiceAction, owner?: string, instance?: string) {
+  const state = JSON.parse(await remote(cfg, serviceCommand(cfg, path, action, owner, instance)));
   if (state?.ok !== true || typeof state.installed !== "boolean" || typeof state.running !== "boolean" ||
       state.transitioning || (!state.installed && state.running)) throw new Error("SSH service state is unsettled.");
-  if (cfg.service && state.installed && state.credentialId !== credential) {
+  if (cfg.service && state.installed && state.credentialId !== cfg.service.credentialId) {
     throw new CredentialRejected("The service credential does not match this machine. Check ownership before restarting.");
   }
-  return { installed: state.installed as boolean, running: state.running as boolean };
+  if (action === "uninstall" && state.installed ||
+      action === "stop" && (state.running || state.pid != null) ||
+      action === "install" && (!state.installed || state.running)) throw new Error("SSH service operation was not confirmed.");
+  return { installed: state.installed as boolean, running: state.running as boolean, sha256: state.sha256 as unknown };
 }
 
 export async function backgroundTunnel(cfg: BoxConfig, cpPort: number, stdinNullSupported: boolean) {

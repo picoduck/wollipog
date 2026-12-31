@@ -1,0 +1,215 @@
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { privateTunnelDirectory } from "@wollipog/protocol/ssh-tunnel";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { hashToken } from "../../control-plane/src/auth.js";
+import { ControlPlaneDb } from "../../control-plane/src/db.js";
+import { contentAddressedRunnerPath, managedBoxRunnerDataDir, runnerAssetNames, tripleFromUname } from "../../control-plane/src/box-orchestrator.js";
+import { makeManagedBoxRunnerCredentialIssuer } from "../../control-plane/src/runner-credentials.js";
+import { skipLoopbackSsh, startLoopbackSsh, stopProcess } from "../../control-plane/test-support/loopback-sshd.js";
+import { transportRunnerEnvironment } from "./fixtures/transport-runner-environment.js";
+
+const cwd = fileURLToPath(new URL("../../..", import.meta.url));
+
+// Use real SSH commands, control planes, agents and runner processes. The test owns
+// the service processes instead of the user's service manager. Never call loginctl.
+test("background service replaces, rolls back, recovers a killed update and removes only its machine", {
+  skip: skipLoopbackSsh, timeout: 300_000,
+}, async t => {
+  let cleanup = async () => {};
+  t.after(() => cleanup());
+  const { dir, sshTarget, sshPort, prefix } = await startLoopbackSsh(t);
+  const id = "box-" + randomBytes(4).toString("hex");
+  const socketDir = privateTunnelDirectory(id, process.getuid!());
+  mkdirSync(socketDir, { mode: 0o700 });
+  const path = (name: string) => join(dir, name);
+  const read = (name: string) => existsSync(path(name)) ? readFileSync(path(name), "utf8").trim() : "";
+  const write = (name: string, data: string) => writeFileSync(path(name), data, { mode: 0o700 });
+  const db = ControlPlaneDb.open(path("db"));
+  const owner = "owner";
+  db.createDevice({ id: "owner", name: "Test", tokenHash: hashToken(owner), now: Date.now() });
+  db.createBox({ boxId: id, runnerId: id, sshTarget, sshPort, runnerDataDir: managedBoxRunnerDataDir(id),
+    workspaces: [{ id: "home", name: "home", path: "." }], autoReconnect: true, now: Date.now() });
+  const { token, credential } = makeManagedBoxRunnerCredentialIssuer(db)(id);
+  const binary = (name: string) => {
+    const bytes = `#!/bin/sh
+# ${name}
+if test "$1" = --version; then echo ssh-tunnel-v2; exit 0; fi
+test "$1" = --ssh-service && test "$3" = ${id} || exit 1
+digest=$(basename "$(dirname "$0")")
+case "$2" in
+  status) ;;
+  install)
+    test ! -e running && test "$6" = "$(cat credential)" || exit 1
+    echo "$4" > credential
+    echo "$digest" > installed
+    ;;
+  stop|uninstall|start)
+    echo "$2" > next && mv next request
+    for n in $(seq 1 1000); do test -e request || break; sleep 0.02; done
+    test ! -e request || exit 1
+    if test "$2" = uninstall; then rm -f installed; fi
+    ;;
+  *) exit 1 ;;
+esac
+if test ! -e installed; then echo '{"ok":true,"installed":false,"running":false}'; exit 0; fi
+running=false
+if test -e running; then running=true; fi
+printf '{"ok":true,"installed":true,"running":%s,"credentialId":"%s","sha256":"%s"}' "$running" "$(cat credential)" "$(cat installed)"
+`;
+    const digest = createHash("sha256").update(bytes).digest("hex");
+    const remote = contentAddressedRunnerPath(digest);
+    mkdirSync(dirname(path(remote)), { recursive: true });
+    write(remote, bytes);
+    return digest;
+  };
+  const initial = binary("initial");
+  const healthy = binary("healthy");
+  const broken = binary("start fails");
+  const missing = binary("agent missing");
+  const silent = binary("no connection");
+  const cut = binary("killed");
+  write("installed", initial);
+  write("credential", credential.credentialId);
+  write("ssh", `#!/bin/sh
+exec /usr/bin/ssh ${prefix.join(" ")} "$@"
+`);
+  db.bindBackgroundService(id, { port: sshPort, sha256: initial, credentialId: credential.credentialId });
+  db.close();
+
+  const environment = transportRunnerEnvironment(dir);
+  const start = () => startControlPlaneProcess({ cwd, env: {
+    ...environment, PATH: dir + ":" + process.env.PATH, CONTROL_PLANE_DB: path("db"), WOLLIPOG_RUNNER_BIN_DIR: dir,
+  } });
+  let cp = await start();
+  let child: ChildProcess | undefined;
+  let output = "";
+  let done = false;
+  let starts = 0;
+  const manage = async () => {
+    while (!done) {
+      const action = read("request");
+      if (action) {
+        if (action === "start") {
+          assert.ok(!child, "never start a second service");
+          if (read("installed") !== broken) {
+            const next = read("credential");
+            write("config.json", JSON.stringify({ runnerId: id, controlPlaneUrl: "ssh-tunnel",
+              token: next === credential.credentialId ? token : read(".agent-manager/credentials/" + next),
+              dataDir: path("data"), workspaces: [{ id: "home", name: "home", path: dir }],
+              agents: [{ id: read("installed") === missing ? "other" : "mock", name: "Mock", driver: "acp",
+                command: process.execPath, args: [join(cwd, "apps/mock-agent/index.mjs")], context: { kind: "native" } }] }));
+            child = spawn(process.execPath, read("installed") === silent ? ["-e", "setInterval(() => {}, 10000)"] :
+              ["--import", "tsx", "apps/runner/src/cli.ts", "--config", path("config.json")],
+              { cwd, env: environment });
+            for (const stream of [child.stdout, child.stderr]) stream?.on("data", chunk => { output += chunk; });
+            starts++;
+            write("running", String(child.pid));
+          }
+        } else {
+          if (child) await stopProcess(child, "SIGTERM");
+          child = undefined;
+          rmSync(path("running"), { force: true });
+        }
+        rmSync(path("request"));
+      }
+      await delay(20);
+    }
+  };
+  const manager = manage();
+  cleanup = async () => {
+    done = true;
+    await manager;
+    if (child) await stopProcess(child, "SIGTERM");
+    await cp.stop();
+    rmSync(socketDir, { recursive: true, force: true });
+  };
+  const request = (url: string, body?: object, method = body ? "POST" : "GET") =>
+    fetch(cp.origin + "/api/" + url, { method, headers: { authorization: "Bearer " + owner,
+      ...(body ? { "content-type": "application/json" } : {}) }, body: body && JSON.stringify(body) });
+  const machine = "boxes/" + id;
+  const wait = async (check: () => boolean | Promise<boolean>, attempts = 600) => {
+    for (let i = 0; i < attempts; i++) {
+      if (await check()) return;
+      await delay(100);
+    }
+    assert.fail(JSON.stringify(await (await request("boxes")).json()) + output.slice(-1200) + cp.logs().slice(-900));
+  };
+  const ready = (digest: string) => wait(async () => {
+    const { boxes } = await (await request("boxes")).json() as { boxes: {
+      status: string; deployedVersion: string; harnessReadiness?: { state: string };
+    }[] };
+    return boxes[0]?.status === "online" && boxes[0].deployedVersion === digest.slice(0, 16) &&
+      boxes[0].harnessReadiness?.state === "ready" && read("installed") === digest && !!read("running");
+  });
+  const update = (digest: string, force = false) => {
+    const triple = tripleFromUname("Linux " + (process.arch === "arm64" ? "aarch64" : "x86_64"))!;
+    write(runnerAssetNames(triple)[0], readFileSync(path(contentAddressedRunnerPath(digest)), "utf8"));
+    return request(machine + "/update-runner", { force });
+  };
+  await ready(initial);
+  // No sessions in the dashboard and a connected but unresponsive runner.
+  const initialProcess = child as ChildProcess | undefined;
+  assert.ok(initialProcess);
+  assert.ok(initialProcess.kill("SIGSTOP"));
+  try {
+    const denied = await request(machine + "/restart-runner", {});
+    assert.equal(denied.status, 409);
+    assert.match(await denied.text(), /BOX_HAS_ACTIVE_SESSIONS/);
+    assert.equal(starts, 1);
+  } finally { initialProcess.kill("SIGCONT"); }
+  assert.equal((await update(healthy)).status, 200);
+  await ready(healthy);
+  const session = await request("sessions", { runnerId: id, workspaceId: "home", agentId: "mock",
+    useWorktree: false, prompt: "keep me" });
+  const { id: sid } = await session.json() as { id: string };
+  const intact = () => wait(async () => (await (await request("sessions/" + sid)).json() as {
+    session?: { status: string };
+  }).session?.status === "idle");
+  await intact();
+  assert.equal((await request(machine + "/restart-runner", {})).status, 409);
+  assert.equal((await update(broken)).status, 409);
+  assert.equal(starts, 2);
+  assert.equal((await request(machine + "/restart-runner", { force: true })).status, 200);
+  await ready(healthy);
+  await intact();
+  assert.equal((await update(broken, true)).status, 409);
+  await ready(healthy);
+  await intact();
+  assert.equal((await update(missing, true)).status, 200);
+  await ready(healthy);
+  await intact();
+  assert.equal((await update(silent, true)).status, 200);
+  await wait(() => read("installed") === healthy, 1250);
+  await ready(healthy);
+  await intact();
+  const pending = update(cut, true).catch(() => null);
+  await wait(() => read("installed") === cut);
+  await stopProcess(cp.child);
+  await pending;
+  cp = await start();
+  await ready(healthy);
+  await intact();
+  assert.ok(existsSync(path(contentAddressedRunnerPath(healthy))));
+  const revoked = await request("runner-credentials/" + id, undefined, "DELETE");
+  assert.ok(revoked.ok);
+  await wait(async () => (await (await request("boxes")).text()).includes("credential rejected"));
+  assert.equal((await request(machine + "/restart-runner", { force: true })).status, 200);
+  await ready(healthy);
+  assert.notEqual(read("credential"), credential.credentialId);
+  await intact();
+  assert.equal((await request(machine, undefined, "DELETE")).status, 204);
+  assert.ok(!child && !read("installed") && existsSync(path("runner-data")));
+  await cp.stop();
+  const removed = ControlPlaneDb.open(path("db"));
+  assert.equal(removed.removedSshCredential(id, hashToken(token)), true);
+  assert.equal(removed.removedSshCredential(id, hashToken("wrong")), false);
+  assert.equal(removed.verifyRunnerCredentialForAttestation(id, hashToken(token), Date.now()), false);
+  removed.close();
+});

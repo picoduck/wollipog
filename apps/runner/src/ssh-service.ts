@@ -6,17 +6,22 @@ import { providerContainmentIdentity } from "./linux-cgroup.js";
 import { defaultServiceHost, type ServiceHost } from "./service-cli.js";
 import { execQuote, parseSystemctlShow, runnerShutdown, unitPath, unitQuote } from "./systemd-service.js";
 import { VERSION } from "./version.js";
+import { runnerDataDirOwnerHash } from "./runner-data-dir.js";
 
 const marker = "# Wollipog SSH service ";
 const fail = (reason: string) => ({ ok: false as const, reason });
 class UnsafePath extends Error {}
 
-function render(host: ServiceHost, shell: string, box: string, dir: string, port: string, credential: string) {
+function render(host: ServiceHost, shell: string, box: string, dir: string, port: string, credential: string,
+  workspaces: string[]) {
   // Read startup files at each boot. Quote separately for the login shell and systemd.
   const words = [
     "/usr/bin/env", "-u", "WOLLIPOG_SSH_SUPERVISED", "-u", "BASH_ENV",
     "WOLLIPOG_SSH_REQUIRE_CGROUP=1", host.execPath, "--runner-id", box,
-    ...(port === "ssh-tunnel" ? ["--workspace", "home:" + host.home] : []),
+    ...(port === "ssh-tunnel" ? (workspaces.length ? workspaces : ["home:."]).flatMap(spec => {
+      const colon = spec.indexOf(":");
+      return ["--workspace", spec.slice(0, colon + 1) + resolve(host.home, spec.slice(colon + 1))];
+    }) : []),
     "--control-plane-url", port === "ssh-tunnel" ? port : `ws://127.0.0.1:${port}/runner`, "--token-file", join(dir, "token"),
     "--data-dir", join(host.home, ".agent-manager/runner-data", box),
   ];
@@ -54,6 +59,24 @@ function checkPath(host: ServiceHost, path: string, file = false, privateMode = 
 
 const results = new Set(["success", "resources", "protocol", "timeout", "exit-code", "signal",
   "core-dump", "watchdog", "start-limit-hit", "oom-kill", "exec-condition", "condition", "assert"]);
+
+// The runner stages a separate credential for local consumers after attestation.
+// Retain the store, including its owner marker and all session files.
+function removeConsumerTokens(host: ServiceHost, box: string, instance: string) {
+  const hash = runnerDataDirOwnerHash({ runnerId: box, controlPlaneInstanceId: instance, controlPlaneUrl: "ssh-tunnel" });
+  const root = join(host.home, ".agent-manager/runner-data", box);
+  for (const data of [root, join(root, "runner-instances", hash)]) {
+    const dir = join(data, "credentials/instances", hash);
+    checkPath(host, dir);
+    if (!host.exists(dir)) continue;
+    for (const name of readdirSync(dir)) {
+      if (name !== "active-runner-token" && !/^\.pending-runner-token-\d+-[a-f0-9-]{36}$/u.test(name)) continue;
+      const path = join(dir, name);
+      checkPath(host, path, true, true);
+      host.removeFile(path);
+    }
+  }
+}
 
 async function manage(host: ServiceHost, shell: string, action: string, box: string, args: string[]) {
   const unit = `wollipog-ssh-${box}.service`;
@@ -94,6 +117,10 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   }
 
   const state = installed === null ? null : await inspect();
+  // Check ownership under the service lock, including when a cleanup command is copied
+  // from an offline control plane and run much later on a shared SSH account.
+  const owner = action === "install" ? args[2] : args[0];
+  if (owner && state && state.credentialId !== owner) return fail("credential-mismatch");
   if (action === "status") return state ?? absent;
   if (action === "start") {
     if (state?.running) return state;
@@ -106,8 +133,19 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   }
   if (action === "stop" || action === "uninstall") {
     if (installed !== null && (await ctl("stop", unit)).code !== 0) return fail("stop-failed");
-    if (action === "stop") return inspect();
+    if (installed !== null) {
+      const stopped = await inspect();
+      if (stopped.running || stopped.transitioning || stopped.pid !== null) return fail("stop-unconfirmed");
+      if (action === "stop") return stopped;
+    }
     if (installed !== null && (await ctl("disable", unit)).code !== 0) return fail("disable-failed");
+    if (args[1]) removeConsumerTokens(host, box, args[1]);
+    const credential = state?.credentialId ?? owner;
+    if (credential) {
+      const staged = join(host.home, ".agent-manager/credentials", credential);
+      checkPath(host, staged, true, true);
+      host.removeFile(staged);
+    }
     // Complete partial installs and interrupted uninstalls even without the unit.
     host.removeFile(token);
     host.removeFile(last);
@@ -128,10 +166,14 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
       !port || (port !== "ssh-tunnel" && (!/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535))) return fail("invalid-arguments");
   const source = join(host.home, ".agent-manager/credentials", credential);
   checkPath(host, source, true, true);
-  if (!host.exists(source)) return fail("credential-unavailable");
-  const secret = host.readFile(source).trim();
+  // Staging files expire after seven days. An update keeps the bound private copy.
+  const current = state?.credentialId === credential && host.exists(token) ? token : source;
+  if (!host.exists(current)) return fail("credential-unavailable");
+  const secret = host.readFile(current).trim();
   if (!secret) return fail("credential-unavailable");
-  const contents = render(host, shell, box, dir, port, credential);
+  const workspaces = args.slice(3).map(arg => Buffer.from(arg, "base64url").toString());
+  if (workspaces.some(spec => !/^[\w.-]+:[^\x00-\x1f]+$/u.test(spec))) return fail("invalid-workspace");
+  const contents = render(host, shell, box, dir, port, credential, workspaces);
   if (state?.running || state?.transitioning) {
     return installed === contents && host.readFile(token) === secret ? state : fail("stop-before-refresh");
   }
@@ -156,7 +198,13 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
     if ((await ctl("daemon-reload")).code !== 0 || (await ctl("enable", unit)).code !== 0) {
       throw new Error("enable failed");
     }
-    return await inspect();
+    const result = await inspect();
+    if (owner && owner !== credential) {
+      const retired = join(host.home, ".agent-manager/credentials", owner);
+      checkPath(host, retired, true, true);
+      host.removeFile(retired);
+    }
+    return result;
   } catch {
     if (installed === null) {
       await ctl("disable", unit);
@@ -175,7 +223,12 @@ export async function runSshService(host: ServiceHost, shell: string, argv: stri
     return fail("unsupported-host");
   }
   if (!action || !["install", "start", "stop", "status", "uninstall"].includes(action) ||
-      !box || !/^box-[a-f0-9]{8}$/u.test(box) || args.length !== (action === "install" ? 2 : 0)) return fail("invalid-arguments");
+      !box || !/^box-[a-f0-9]{8}$/u.test(box)) return fail("invalid-arguments");
+  const required = action === "install" ? 2 : 0;
+  const scopedCleanup = action === "uninstall" && args.length === 2 &&
+    /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/iu.test(args[1]!);
+  if (args.length < required || (action !== "install" && args.length > 1 && !scopedCleanup) ||
+      (args.length > required && !/^rcred_[a-f0-9]{32}$/u.test(args[required]!))) return fail("invalid-arguments");
   // Abstract Linux sockets have no filesystem residue and release on process death.
   const lock = createServer(socket => socket.destroy());
   try {

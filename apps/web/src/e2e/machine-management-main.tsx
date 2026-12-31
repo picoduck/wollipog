@@ -527,11 +527,16 @@ const sshState = fixtureParams.get("ssh");
 if (sshState && runner) {
   box = {
     boxId: "demo-box", runnerId: runner.runnerId, displayName: "Design Workstation", sshTarget: "misko@design-workstation",
+    ...(fixtureParams.has("background") ? { background: true } : {}),
     status: sshState === "connecting" ? "bootstrapping" : sshState === "failed" ? "failed" : sshState === "ended" ? "offline" : "online",
     lastError: sshState === "failed" ? "misko@design-workstation: Permission denied (publickey)." : null,
     createdAt: 1, deployedVersion: "0.42.0+fixture", triple: "x86_64-pc-windows-msvc",
     ...(sshState === "legacy" ? { runnerDataLayout: "legacy" as const, legacyDataAccountStatus: "unclaimed" as const } : {}),
   };
+  if (fixtureParams.has("background")) {
+    runner.os = "linux";
+    box.triple = "x86_64-unknown-linux-gnu";
+  }
   if (sshState === "connecting") runner = null;
   else if (sshState !== "online" && sshState !== "legacy") Object.assign(runner, { status: "offline", lastSeen: Date.now() - 4 * 60_000 });
 }
@@ -547,11 +552,15 @@ const reconnectOutcome = fixtureParams.get("reconnect");
 let reconnectRequests = 0;
 let usageReadFails = false;
 const activeSessionsConflict = () => new ApiError("this machine has 2 active sessions", 409, "BOX_HAS_ACTIVE_SESSIONS", {
-  activeSessions: [
+  activeSessions: fixtureParams.has("longSessions") ? Array.from({ length: 10 }, (_, i) => ({
+    id: "s" + i,
+    title: `Session ${i + 1} • Investigate intermittent errors when uploading a build from the release workspace on a disconnected machine`,
+    status: ["running", "input_required", "idle", "starting", "queued"][i % 5],
+  })) : [
     { id: "s1", title: "Fix the half-cent rounding bug", status: "running" },
     { id: "s2", title: "Draft the release notes", status: "idle" },
   ],
-  activeSessionCount: 2,
+  activeSessionCount: fixtureParams.has("longSessions") ? 10 : 2,
 });
 let lastRegisteredWorkspace: { name: string; path: string; owner?: ResourceOwner } | null = null;
 let lastAddBoxRequest: AddBoxRequest | null = null;
@@ -1091,7 +1100,10 @@ const client = {
     runner = null;
     socket?.push({ type: "runner_removed", runnerId });
   },
-  removeBox: async (boxId: string) => {
+  removeBox: async (boxId: string, removeAnyway = false) => {
+    if (box?.background && !removeAnyway) throw new ApiError("Cleanup failed", 409, "SSH_CLEANUP_UNCONFIRMED", {
+      cleanupCommand: `.agent-manager/runners/${"a".repeat(64)}/wollipog-runner --ssh-service uninstall box-12345678 rcred_${"b".repeat(32)} 11111111-1111-4111-8111-111111111111`,
+    });
     box = null;
     socket?.push({ type: "box_removed", boxId });
   },
@@ -1107,6 +1119,10 @@ const client = {
     return { version: agent.version };
   },
   rediscover: async () => ({ ok: true as const }),
+  restartBoxRunner: async (_boxId: string, force = false) => {
+    if (busyMachine && !force) throw activeSessionsConflict();
+    return { ok: true as const };
+  },
   reconnectBox: async (_boxId: string, force = false) => {
     if (busyMachine && !force) throw activeSessionsConflict();
     reconnectRequests += 1;

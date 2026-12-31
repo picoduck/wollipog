@@ -2054,6 +2054,39 @@ test.describe("the machine detail with a coarse pointer at tablet width", () => 
   });
 });
 
+for (const width of [1280, 390]) test(`background SSH restart and unconfirmed removal at ${width}px`, async ({ page }) => {
+  await page.setViewportSize({ width, height: 850 });
+  const menu = async (label: string) => {
+    await page.getByRole("button", { name: "Machine Actions" }).click();
+    const actions = page.getByRole("menu", { name: "Machine Actions" });
+    await expect(actions.getByRole("menuitem", { name: "Reconnect" })).toBeVisible();
+    await actions.getByRole("menuitem", { name: label }).click();
+  };
+  await page.goto(`/machine-management-e2e.html?ssh=online&background&busy&longSessions&${DESIGN_WORKSTATION}`);
+  for (const action of ["Restart", "Update"]) {
+    await menu(action + " Runner");
+    const title = "Interrupt Sessions and " + action;
+    const dialog = page.getByRole("dialog", { name: title });
+    await expect(dialog).toContainText("10 active sessions");
+    await expect(dialog).toContainText("5 more");
+    await expectNoHorizontalOverflow(dialog);
+    await expectFullyInViewport(dialog.getByRole("button", { name: title }));
+    await dialog.getByRole("button", { name: action === "Restart" ? title : "Cancel" }).click();
+  }
+  await menu("Delete Machine…");
+  const remove = page.getByRole("dialog", { name: "Delete Machine" });
+  await expect(remove).toContainText("stops the runner and its agents");
+  await remove.getByRole("button", { name: "Delete Machine" }).click();
+  const warning = page.getByRole("dialog", { name: "Remove Machine Anyway" });
+  await expect(warning).toContainText("may still be working");
+  await expect(warning).toContainText("--ssh-service uninstall");
+  await expectFullyInViewport(warning.getByRole("button", { name: "Remove Anyway" }));
+  await expectNoHorizontalOverflow(warning);
+  await warning.getByRole("button", { name: "Cancel" }).click();
+  await menu("Connection Details…");
+  await expect(page.getByRole("dialog", { name: "Connection Details" })).toContainText("Restart Runner applies");
+});
+
 test("an SSH machine's busy update asks to interrupt its sessions, and Connection Details copies every fact (#2988)", async ({ page, context }) => {
   await context.grantPermissions(["clipboard-read", "clipboard-write"]);
   await page.goto(`/machine-management-e2e.html?ssh=online&outdated&busy&${DESIGN_WORKSTATION}`);
