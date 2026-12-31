@@ -7,6 +7,10 @@
   "main": "src/index.ts",
   "types": "src/index.ts",
   "exports": {
+    "./approval-policy": {
+      "types": "./src/approval-policy.ts",
+      "default": "./src/approval-policy.ts"
+    },
     "./ssh-tunnel": {
       "types": "./src/ssh-tunnel.ts",
       "default": "./src/ssh-tunnel.ts"

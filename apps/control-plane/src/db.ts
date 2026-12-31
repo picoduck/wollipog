@@ -16587,6 +16587,21 @@ export class ControlPlaneDb {
     return !!this.stmt("SELECT 1 FROM removed_ssh_credentials WHERE runner_id=? AND token_hash=?").get(runnerId, hash);
   }
 
+  backgroundPolicyTargets(runnerId: string, sessionId?: string) {
+    return this.stmt(`SELECT id, workspace_id, agent_id, parent_session_id IS NOT NULL
+        OR session_role='orchestrator' AS campaign FROM sessions
+      WHERE runner_id=? AND archived=0 AND
+        ((? IS NULL AND status NOT IN ('completed','failed','stopped')) OR id=?)`)
+      .all(runnerId, sessionId ?? null, sessionId ?? null) as Array<{
+        id: string; workspace_id: string | null; agent_id: string | null; campaign: number | null;
+      }>;
+  }
+
+  resumeBackgroundHookPolling(runnerId: string, now: number): void {
+    this.stmt(`UPDATE policy_hook_approvals SET last_polled_at=? WHERE status IN ('queued','pending')
+      AND request_id LIKE 'hook_%' AND session_id IN (SELECT id FROM sessions WHERE runner_id=?)`).run(now, runnerId);
+  }
+
   isBackgroundRunner(runnerId: string): boolean {
     return !!this.stmt("SELECT 1 FROM boxes WHERE runner_id=? AND ssh_service IS NOT NULL").get(runnerId);
   }
@@ -30217,13 +30232,13 @@ export class ControlPlaneDb {
     }
   }
 
-  appendGovernanceAudit(input: Omit<GovernanceAuditEntry, "auditId">): GovernanceAuditEntry {
-    const entry: GovernanceAuditEntry = { ...input, auditId: randomUUID() };
+  appendGovernanceAudit(input: Omit<GovernanceAuditEntry, "auditId">, auditId: string = randomUUID()): GovernanceAuditEntry {
+    const entry: GovernanceAuditEntry = { ...input, auditId };
     this.stmt(
       `INSERT INTO governance_audit
        (audit_id, session_id, request_id, approval_kind, stage, outcome, actor_kind, actor_id,
         scope, content_digest, policy_rule, governance_policy_id, option_id, workflow_decision, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(audit_id) DO NOTHING`,
     ).run(
       entry.auditId,
       entry.scope.sessionId,

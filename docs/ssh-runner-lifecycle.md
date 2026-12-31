@@ -210,7 +210,7 @@ credential needs a separate service restart with a fresh credential. Reconnect c
 **Restart Runner** applies the machine's launch workspaces and replaces a revoked credential.
 **Update Runner** verifies the candidate by full digest on the SSH host before disturbing the
 installed service. Both actions check for nonterminal sessions and ask the live runner (protocol
-451) about work. A missing or invalid answer needs the same explicit confirmation as active work.
+454) about work. A missing or invalid answer needs the same explicit confirmation as active work.
 Updates reviewed on the Updates page cannot override this check. Automatic updates only download
 runner builds. Restarting the desktop leaves background services running on their current builds.
 

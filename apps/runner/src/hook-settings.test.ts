@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -42,6 +42,12 @@ import {
 import { runManagedWorktreeGuardDecision } from "./managed-worktree-guard.js";
 import { POLICY_HOOK_RELAY_KEY_ENV } from "./policy-hook-relay.js";
 import { winQuoteArg } from "./spawn.js";
+import { execFile } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { BackgroundPolicies } from "./background-policies.js";
+import { startPrivateSshTunnel } from "./private-ssh-tunnel.js";
+import { runPolicyHook } from "./policy-hook.js";
+import type { SessionMeta } from "./session-store.js";
 
 function temp<T>(fn: (dir: string) => T): T {
   const dir = mkdtempSync(join(tmpdir(), "wollipog-hooks-"));
@@ -125,6 +131,46 @@ const config = {
   controlPlaneProtocolVersion: 66,
   enabled: true,
 };
+
+test("a new offline Claude launch keeps its authenticated hook through twenty denied invocations", {
+  skip: process.platform !== "linux",
+}, async t => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-disconnected-hook-"));
+  const tunnel = await startPrivateSshTunnel("box-" + randomBytes(4).toString("hex"));
+  const launch = spec();
+  const id = launch.sessionId;
+  t.after(() => { tunnel.close(); removeClaudeHookFiles(id, root); rmSync(root, { recursive: true, force: true }); });
+  const engine = new BackgroundPolicies(root, {
+    readMeta: () => ({ status: "running", costUsd: 0 } as SessionMeta), toolCallIds: () => [],
+  }, () => false);
+  engine.update({ sessionId: id, campaign: false, policies: [{ policyId: "deny", effect: "deny",
+    scope: { toolName: "Read" }, enabled: true, priority: 1, name: "", createdAt: 0, updatedAt: 0 }] });
+  tunnel.setPolicyHook((sessionId, token) => body => {
+    assert.ok(isCurrentPolicyHookCredential(root, sessionId, createHash("sha256").update(token).digest("hex")));
+    return engine.hook(sessionId, body);
+  }, sessionId => engine.has(sessionId));
+  provisionClaudeHooks(launch, { ...config, controlPlaneUrl: tunnel.controlPlaneUrl,
+    registerCredential: (sessionId, hash) => markClaudeHookCredentialReady(root, sessionId, hash, true),
+  }, () => {}, host(root));
+  assert.ok(policyHookRegistrationsToResend(0).some(record => record.sessionId === id));
+  const env = JSON.parse(readFileSync(claudeHookSettingsPath(root, id), "utf8")).env;
+  const input = (index: number, tool = "Read") => JSON.stringify({ hook_event_name: "PreToolUse", tool_name: tool,
+    session_id: "provider", tool_use_id: "use-" + index, permission_mode: "plan", tool_input: {} });
+  const args = ["--policy-hook", "--hook-event", "PreToolUse"];
+  for (let i = 1; i <= 19; i++) {
+    const result = await runPolicyHook(["runner", ...args], env, { readStdin: async () => input(i) });
+    assert.match(result.output, /Blocked by manager policy/);
+  }
+  const child = execFile(process.execPath, ["--import", "tsx", fileURLToPath(new URL("./cli.ts", import.meta.url)), ...args],
+    { env: { ...env, HOME: root, PATH: process.env.PATH }, timeout: 10_000 });
+  child.stdin!.end(input(20));
+  let output = "";
+  for await (const chunk of child.stdout!) output += chunk;
+  assert.match(output, /Blocked by manager policy/);
+  const unmatched = await runPolicyHook(["runner", ...args], env, { readStdin: async () => input(21, "Write") });
+  assert.doesNotMatch(unmatched.output, /deny/);
+  assert.equal(readHookCircuitState(claudeHookCircuitPath(claudeHookSettingsPath(root, id))).open, false);
+});
 
 test("Claude hook feature flag is exact and default-off", () => {
   assert.equal(claudeHooksEnabled({}), false);
