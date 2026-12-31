@@ -148,19 +148,18 @@ export async function recentConversation(store: ConversationHistory, sessionId: 
  * closing the element around it. */
 const encode = (value: unknown): string => JSON.stringify(value).replaceAll("<", "\\u003c");
 
-/** The end of `text` that takes at most `budget` characters once encoded. */
+/** The end of `text` that takes at most `budget` characters once encoded, in whole characters: half of one
+ * takes more room than all of it. What is kept of a cut text depends on nothing before the cut. */
 function encodedTail(text: string, budget: number): string {
   if (encode(text).length <= budget) return text;
-  let low = 0;
-  let high = Math.min(text.length, budget);
-  while (low < high) {
-    const middle = Math.ceil((low + high) / 2);
-    if (encode(`…${text.slice(-middle)}`).length <= budget) low = middle;
-    else high = middle - 1;
+  let from = text.length;
+  for (let left = budget - encode("…").length; from > 0;) {
+    const size = from > 1 && text.codePointAt(from - 2)! > 0xffff ? 2 : 1;
+    left -= encode(text.slice(from - size, from)).length - 2;
+    if (left < 0) break;
+    from -= size;
   }
-  const tail = low ? text.slice(-low) : "";
-  // Never half of a character.
-  return `…${/^[\uDC00-\uDFFF]/u.test(tail) ? tail.slice(1) : tail}`;
+  return `…${text.slice(from)}`;
 }
 
 /** At most 9 messages and 12,000 characters as sent, oldest first. The end of the agent's last reply is
@@ -195,7 +194,8 @@ export function encodedExcerpt(messages: readonly ConversationMessage[]): string
  * oldest one, which may be a reply that began earlier. */
 function settled(messages: readonly ConversationMessage[]): boolean {
   const [oldest, ...later] = messages;
-  if (!oldest) return false;
+  // A character can be divided between two updates of a reply.
+  if (!oldest || /^[\uDC00-\uDFFF]/.test(oldest.text)) return false;
   const longer = oldest.role === "assistant" ? { ...oldest, text: `x\n\n${oldest.text}` } : oldest;
   return encodedExcerpt([{ role: "user", text: "x" }, longer, ...later]) === encodedExcerpt(messages);
 }

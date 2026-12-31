@@ -182,6 +182,19 @@ test("the search ends once nothing older can change the excerpt", async () => {
   }
 });
 
+test("a cut beside a character of two code units is the same wherever the search's steps begin", async () => {
+  // Encoded, the emoji takes two characters and half of it six. The rest leaves room for exactly the emoji.
+  const rest = `"${"a".repeat(7_969)}`;
+  for (const [before, after] of [["x", `ab🙂${rest}`], ["abc🙂".slice(0, -1), "🙂".slice(1) + rest]] as const) {
+    // The first step of 200 events begins before both updates, then between them.
+    for (const between of [189, 190]) {
+      const messages = await recentConversation(history([{ kind: "agent_message", text: before }, { kind: "agent_message", text: after },
+        ...tools(between), { kind: "agent_response_completed" }, ...Array.from({ length: 8 }, () => ({ kind: "user_message", text: "later" }))]), "s");
+      assert.equal(decode(encodedExcerpt(messages))[0]!.text, `…🙂${rest}`, `${between} between`);
+    }
+  }
+});
+
 test("a cut shows wherever it falls, and only when something was said before it", async () => {
   const blank = " ".repeat(13_000);
   const read = async (role: string, ...texts: string[]) =>
