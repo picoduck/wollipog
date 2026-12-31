@@ -408,12 +408,13 @@ first release this was checked with.
 4. The answer and its usage come back through `ctx.ui.setStatus`. A tool call is never run and gives no text.
    Pi has often counted nothing for a request that was canceled, so no total includes it.
 
-Nothing is written to the Pi session. The extension makes no request when its messages would not continue
-those of the last one: another extension rewrote them in a `context` hook, Pi has compacted them since, or
-image blocking is on and they hold an image. It can't see a `context_with_system` hook of a later extension
-that returns new messages, or a `before_provider_request` or `before_provider_headers` hook. A suggestion
-request goes out without what those change: it may miss the cache, and it still holds anything they remove
-from the conversation.
+Nothing is written to the Pi session. Before the request, the extension has Pi build the last one again
+from the session, stopping it in `onPayload` before anything is sent. The payload and headers must equal
+those Pi really sent, or no suggestion request is made. That covers another extension changing the messages
+in `context` or `context_with_system`, or editing the payload or headers in place, as well as compaction and
+blocked images. One case stays invisible: an extension that *returns* a replacement payload from
+`before_provider_request`. Pi loads the runner extension first and shows it no later result, so a suggestion
+request then goes out as Pi built it, and still holds anything that extension removes from the conversation.
 
 Pi's package name does not resolve in an `.mjs` extension, so the extension loads Pi's public module from
 beside its executable. Pi as a standalone binary, or started by another program, has none there and gets no

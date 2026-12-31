@@ -19,7 +19,7 @@ export const PROBES = [
   { id: "adr-0010", minimum: 3, timeout: 4 * 60_000, documentation: "docs/adr/0010-additive-orchestrator-role-for-pi.md" },
   { id: "sessions", minimum: 4, timeout: 4 * 60_000, documentation: `${DOCS}#session-store` },
   { id: "project-trust", minimum: 3, timeout: 4 * 60_000, documentation: "apps/runner/src/drivers/pi-rpc.ts; apps/runner/src/pi-agent-control-extension.ts" },
-  { id: "suggestions", minimum: 5, timeout: 4 * 60_000, documentation: `${DOCS}#suggested-follow-ups` },
+  { id: "suggestions", minimum: 8, timeout: 4 * 60_000, documentation: `${DOCS}#suggested-follow-ups` },
 ];
 const STATUSES = ["unchanged", "changed", "could not run"];
 

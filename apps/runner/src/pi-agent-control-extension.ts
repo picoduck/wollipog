@@ -126,45 +126,48 @@ const SUGGESTION_ANSWER_LIMIT = 4000;
 ${LOAD_CONVERT_TO_LLM}
 function suggestions(pi) {
   let convertToLlm = null;
-  let lastRequest;
+  let sent;
   let current;
 
   const stop = () => { current?.abort(); current = undefined; };
   const encode = (value) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
   const dialog = (ctx, nonce, value, signal) =>
     ctx.ui.input(SUGGESTION_TITLE + "\\n" + SUGGESTION_PREFIX + nonce + "." + encode(value), undefined, { signal });
-  /** What a provider receives. Pi stores a message an extension added with a time of its own. */
-  const sentForm = (messages) => convertToLlm(messages).map(({ timestamp, ...message }) => message);
+  /** What Pi builds for a provider from this session, without sending it. */
+  const build = async (ctx, model, messages, options) => {
+    const built = {};
+    await ctx.modelRegistry.streamSimple(model, { messages }, { ...options,
+      transformHeaders: (headers) => { built.headers = headers; return headers; },
+      onPayload: (payload) => { built.payload = payload; throw new Error("Built only to compare it"); },
+    }).result().catch(() => {});
+    return built;
+  };
 
   /** The session's last request continued by its reply and the prompt, or null when it can't be repeated. */
-  const nextRequest = (ctx, request, prompt) => {
-    const { messages } = ctx.sessionManager.buildSessionProjection();
-    const reply = messages[request.length];
-    if (messages.length !== request.length + 1 || reply?.role !== "assistant" || reply.stopReason !== "stop") return null;
-    // Another extension changed what Pi sent, or Pi compacted the conversation since. This request would miss
-    // the cache, and could send what that extension took out.
-    if (!isDeepStrictEqual(sentForm(messages.slice(0, -1)), sentForm(request))) return null;
-    const settings = pi.getSettings();
-    if (settings.images?.blockImages && messages.some((message) =>
-      Array.isArray(message.content) && message.content.some((part) => part?.type === "image"))) return null;
+  const nextRequest = async (ctx, request, prompt, signal) => {
+    const messages = convertToLlm(ctx.sessionManager.buildSessionProjection().messages);
+    const reply = messages.at(-1);
+    if (reply?.role !== "assistant" || reply.stopReason !== "stop") return null;
     const model = ctx.model?.provider === reply.provider && ctx.model?.id === reply.model
       ? ctx.model : ctx.modelRegistry.find(reply.provider, reply.model);
     if (!model) return null;
     const thinkingLevel = reply.thinkingLevel ?? ctx.thinkingLevel;
-    return {
-      model,
-      context: { messages: [...convertToLlm(messages),
-        { role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] },
-      options: {
-        reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
-        sessionId: ctx.sessionManager.getSessionId(),
-        thinkingBudgets: settings.thinkingBudgets,
-        disableContinuation: true,
-        // The session's own WebSocket, and the response it continues from, stay as they are.
-        transport: "sse",
-        maxRetries: 0,
-      },
+    const options = {
+      reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+      sessionId: ctx.sessionManager.getSessionId(),
+      thinkingBudgets: pi.getSettings().thinkingBudgets,
+      disableContinuation: true,
+      // The session's own WebSocket, and the response it continues from, stay as they are.
+      transport: "sse",
+      maxRetries: 0,
+      signal,
     };
+    // Building the last request again must give what was sent. Otherwise an extension changed it, Pi compacted
+    // the conversation or left images out: this request would miss the cache, and could send what was taken out.
+    const again = await build(ctx, model, messages.slice(0, -1), options);
+    if (signal.aborted || JSON.stringify(again) !== JSON.stringify(request)) return null;
+    return { model, options, context: { messages: [...messages,
+      { role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() }] } };
   };
 
   const offer = async (ctx, request) => {
@@ -177,13 +180,13 @@ function suggestions(pi) {
     const { id, prompt } = JSON.parse(answer);
     const result = { id, text: null };
     try {
-      const next = nextRequest(ctx, request, prompt);
+      const next = await nextRequest(ctx, request, prompt, signal);
       if (next) {
         const finished = new AbortController();
         void dialog(ctx, nonce, { running: id }, AbortSignal.any([signal, finished.signal]))
           .then(() => { if (!finished.signal.aborted) controller.abort(); }, () => {});
         try {
-          const message = await ctx.modelRegistry.streamSimple(next.model, next.context, { ...next.options, signal }).result();
+          const message = await ctx.modelRegistry.streamSimple(next.model, next.context, next.options).result();
           result.model = message.model;
           result.usage = message.usage;
           const text = message.content.filter((part) => part.type === "text").map((part) => part.text).join("");
@@ -196,15 +199,16 @@ function suggestions(pi) {
     }
   };
 
-  // Runs after every \`context\` handler, whose changes are therefore in these messages. Pi made this copy for
-  // the request, so a later handler that edits it in place shows here too.
-  pi.on("context_with_system", (event) => { if (convertToLlm) lastRequest = event.messages; });
+  // The request itself, not a copy: a later extension that edits it in place shows here too. One that returns
+  // another payload does not, and Pi offers no way to see it. A provider without the payload hook is never asked.
+  pi.on("before_provider_headers", (event) => { sent = convertToLlm ? { headers: event.headers } : undefined; });
+  pi.on("before_provider_request", (event) => { if (sent) sent.payload = event.payload; });
   pi.on("agent_start", stop);
   pi.on("agent_settled", (event, ctx) => {
-    const request = lastRequest;
-    lastRequest = undefined;
+    const request = sent;
+    sent = undefined;
     stop();
-    if (!convertToLlm || !request || event.aborted) return;
+    if (!convertToLlm || !request?.payload || event.aborted) return;
     // Never awaited: Pi settles a run only after its handlers have finished. A failure is no suggestion.
     void offer(ctx, request).catch(() => {});
   });
@@ -221,7 +225,6 @@ export function piAgentControlExtensionSource(): string {
   return `import { spawn } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-import { isDeepStrictEqual } from "node:util";
 
 const MAX_FRAME_BYTES = 1024 * 1024;
 const MAX_TOOLS = 128;

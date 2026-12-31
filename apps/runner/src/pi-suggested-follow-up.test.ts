@@ -47,6 +47,12 @@ function installPi(t: TestContext, { module = `${CONVERT}\nexport const VERSION 
   return root;
 }
 
+/** What the stand-in sends for these messages. Like Pi's providers, it leaves out when they were written. */
+const build = (model: Json, { messages }: Json, options: Json): Json => ({
+  headers: { "x-session": options.sessionId },
+  payload: { model: model.id, effort: options.reasoning, messages: messages.map(({ role, content }: Json) => ({ role, content: structuredClone(content) })) },
+});
+
 const MODEL = { provider: "probe", id: "model" };
 const REPLY = { role: "assistant", content: [{ type: "text", text: "Done" }], provider: "probe", model: "model", stopReason: "stop", thinkingLevel: "high", timestamp: 3 };
 const CONVERSATION = [
@@ -79,9 +85,12 @@ async function extension(t: TestContext, { omit }: { omit?: "getSettings" | "bui
     sessionManager: { buildSessionProjection: () => ({ messages: state.messages }), getSessionId: () => "pi-session" },
     modelRegistry: {
       find: (provider: string, id: string) => ({ provider, id, found: true }),
-      streamSimple: (model: Json, context: Json, options: Json) => ({ result: () => new Promise((answer, fail) => {
-        requests.push({ model, context, options, answer, fail });
-      }) }),
+      streamSimple: (model: Json, context: Json, options: Json) => ({ result: async () => {
+        const { headers, payload } = build(model, context, options);
+        await options.transformHeaders?.(headers);
+        await options.onPayload?.(payload);
+        return new Promise((answer, fail) => { requests.push({ model, context, options, answer, fail }); });
+      } }),
     },
     ui: {
       notify: () => {},
@@ -108,10 +117,13 @@ async function extension(t: TestContext, { omit }: { omit?: "getSettings" | "bui
   });
   await emit("session_start");
   const wait = async () => { for (let i = 0; i < 5; i++) await macrotask(); };
-  /** One run whose last request held `sent`. */
-  const run = async (sent: Json[] = CONVERSATION, settled: Json = { aborted: false }) => {
+  /** One run whose last request held `sent`. `edit` stands for the hooks of an extension Pi loaded later. */
+  const run = async (sent: Json[] = CONVERSATION, settled: Json = { aborted: false }, edit: (request: Json) => void = () => {}) => {
     await emit("agent_start");
-    await emit("context_with_system", { messages: structuredClone(sent) });
+    const request = build(MODEL, { messages: sent }, { sessionId: "pi-session", reasoning: "high" });
+    await emit("before_provider_headers", { headers: request.headers });
+    await emit("before_provider_request", { payload: request.payload });
+    edit(request);
     await emit("agent_settled", settled);
   };
   const accept = async (id = "one") => { dialogs.at(-1)!.answer(JSON.stringify({ id, prompt: "Suggest" })); await wait(); };
@@ -200,6 +212,12 @@ test("no request is made when it would not continue the last one", async (t) => 
   await rejected("another extension rewrote the context");
   await pi.run([CONVERSATION[0]!]);
   await rejected("another extension removed a message");
+  await pi.run(CONVERSATION, undefined, ({ payload }) => { payload.messages[1].content[0].text = "[redacted]"; });
+  await rejected("a later extension edited the payload");
+  await pi.run(CONVERSATION, undefined, ({ payload }) => { payload.messages.pop(); });
+  await rejected("a later extension shortened the payload");
+  await pi.run(CONVERSATION, undefined, ({ headers }) => { headers["x-tenant"] = "a"; });
+  await rejected("a later extension added a header");
   await pi.run();
   pi.state.messages = [{ role: "user", content: "Summary" }, REPLY];
   await rejected("compaction");
@@ -207,8 +225,7 @@ test("no request is made when it would not continue the last one", async (t) => 
   await pi.run();
   await rejected("an unfinished reply");
   pi.state.messages = [CONVERSATION[0]!, { ...CONVERSATION[1]!, content: [{ type: "image", data: "" }] }, REPLY];
-  pi.state.settings = { images: { blockImages: true } };
-  await pi.run(pi.state.messages.slice(0, 2));
+  await pi.run([CONVERSATION[0]!, { ...CONVERSATION[1]!, content: [{ type: "text", text: "Image reading is disabled." }] }]);
   await rejected("blocked images");
 });
 
@@ -217,7 +234,7 @@ test("a message an extension added counts as sent whatever time Pi stored it wit
   const pi = await extension(t);
   const custom = { role: "custom", customType: "note", content: [{ type: "text", text: "Note" }], timestamp: 5 };
   pi.state.messages = [...CONVERSATION, { ...custom, timestamp: 9 }, REPLY];
-  await pi.run([...CONVERSATION, custom]);
+  await pi.run([...CONVERSATION, { ...custom, role: "user" }]);
   await pi.accept();
   assert.equal(pi.requests.length, 1);
 });
@@ -237,7 +254,9 @@ test("an aborted run, or one without a request of its own, gets no offer", async
   const pi = await extension(t);
   await pi.run(CONVERSATION, { aborted: true });
   await pi.emit("agent_settled", { aborted: false });
-  assert.deepEqual(pi.dialogs, []);
+  await pi.emit("before_provider_headers", { headers: {} });
+  await pi.emit("agent_settled", { aborted: false });
+  assert.deepEqual(pi.dialogs, [], "nor does one whose provider never showed its payload");
 });
 
 for (const [name, setup] of Object.entries<(t: TestContext) => Parameters<typeof extension>[1]>({

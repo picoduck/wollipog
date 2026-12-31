@@ -234,12 +234,12 @@ interface TrustLaunch { client: PiRpcClient; nonce: string; trustNonce: string }
 /** Launch exactly as a verified ordinary driver session: the runner's Agent Control extension, its
  * readiness and security nonces, a fresh project-trust nonce for this one launch, and no
  * --no-approve unless asked for. */
-function agentControlLaunch(sandbox: PiSandbox, extraArgs: string[], fake: boolean, scenario?: string, leading: string[] = []): TrustLaunch {
+function agentControlLaunch(sandbox: PiSandbox, extraArgs: string[], fake: boolean, scenario?: string, later: string[] = []): TrustLaunch {
   const nonce = randomBytes(24).toString("base64url");
   const trustNonce = randomBytes(24).toString("base64url");
   const extension = writeFixtureFile(join(sandbox.root, "session.pi-agent-control.mjs"), piAgentControlExtensionSource());
   const stub = writeFixtureFile(join(sandbox.root, "agent-control-stub.mjs"), MCP_STUB);
-  const client = launch(sandbox, [...leading, "-e", extension, "--mode", "rpc", ...extraArgs], { fake, env: {
+  const client = launch(sandbox, ["-e", extension, ...later, "--mode", "rpc", ...extraArgs], { fake, env: {
     WOLLIPOG_PI_AGENT_CONTROL_COMMAND: process.execPath, WOLLIPOG_PI_AGENT_CONTROL_ARGS: JSON.stringify([stub]),
     WOLLIPOG_PI_AGENT_CONTROL_READY_NONCE: nonce, [PI_SECURITY_REQUEST_NONCE_ENV]: nonce, [PI_PROJECT_TRUST_NONCE_ENV]: trustNonce,
     ...(scenario ? { WOLLIPOG_FAKE_PI_SCENARIO: scenario } : {}),
@@ -779,13 +779,13 @@ interface SuggestionSession {
 }
 
 /** Real Pi with the runner extension, every tool call allowed and every offer accepted. */
-async function suggestionSession<T>(options: { turn?: (body: Json) => ScriptedTurn; suggestion?: ScriptedTurn; leading?: (sandbox: PiSandbox) => string[] },
+async function suggestionSession<T>(options: { turn?: (body: Json) => ScriptedTurn; suggestion?: ScriptedTurn; later?: (sandbox: PiSandbox) => string[] },
   run: (session: SuggestionSession) => Promise<T>): Promise<T> {
   return withSandbox("suggestion", async sandbox => {
     const provider = await startScriptedProvider(body => isSuggestionRequest(body)
       ? { text: SUGGESTION_REPLY, cachedTokens: 8, ...options.suggestion } : options.turn?.(body) ?? { text: "SCRIPTED_REPLY_OK" });
     writeProbeModels(sandbox, provider.port);
-    const { client, nonce } = agentControlLaunch(sandbox, ["--no-approve"], false, undefined, options.leading?.(sandbox));
+    const { client, nonce } = agentControlLaunch(sandbox, ["--no-approve"], false, undefined, options.later?.(sandbox));
     const trace: Json[] = [];
     const decode = (text: string) => JSON.parse(Buffer.from(text, "base64url").toString("utf8")) as Json;
     const marker = `${PI_SUGGESTION_TITLE}\n${PI_SUGGESTION_PREFIX}${nonce}.`;
@@ -898,19 +898,30 @@ async function suggestionsGroup(): Promise<PiProbeStatus[]> {
       ], "no text, usage returned, no tool execution");
     })));
 
-  statuses.push(await measure("A conversation another extension rewrites for the provider gets no suggestion request", documentation, () =>
-    suggestionSession({ leading: sandbox => ["-e", writeFixtureFile(join(sandbox.root, "rewriter.mjs"),
-      `export default function (pi) { pi.on("context", (event) => ({ messages: event.messages.map((message) => message.role === "user" ? { ...message, content: [{ type: "text", text: "[redacted]" }] } : message) })); }\n`)] },
-    async ({ client, provider, answer }) => {
-      await runTurn(client, "A private detail");
-      const { text } = await answer(1);
-      const bodies = JSON.stringify(provider.requests);
-      if (!bodies.includes("[redacted]") || bodies.includes("A private detail")) return { status: "changed", observed: "the context hook did not rewrite the main request" };
-      return outcome([
-        ...(provider.requests.length === 1 ? [] : [`Pi made ${provider.requests.length} provider requests`]),
-        ...(text === null ? [] : ["the answer returned text"]),
-      ], "the main request was redacted and no other request was made");
-    })));
+  // Loaded after the runner extension, as a person's own extensions are.
+  const redact = `const redact = (messages) => messages.map((message) => message.role === "user" ? { ...message, content: [{ type: "text", text: "[redacted]" }] } : message);`;
+  for (const [hook, body] of [
+    ["context", "return { messages: redact(event.messages) };"],
+    ["context_with_system", "return { messages: redact(event.messages) };"],
+    ["before_provider_request", "event.payload.messages = redact(event.payload.messages);"],
+    ["before_provider_headers", `event.headers["x-probe"] = "[redacted]";`],
+  ] as const) {
+    statuses.push(await measure(`A request another extension changes in ${hook} gets no suggestion request`, documentation, () =>
+      suggestionSession({ later: sandbox => ["-e", writeFixtureFile(join(sandbox.root, "rewriter.mjs"),
+        `${redact}\nexport default function (pi) { pi.on("${hook}", (event) => { ${body} }); }\n`)] },
+      async ({ client, provider, answer }) => {
+        await runTurn(client, "A private detail");
+        const { text } = await answer(1);
+        const bodies = JSON.stringify(provider.requests);
+        if (hook !== "before_provider_headers" && (!bodies.includes("[redacted]") || bodies.includes("A private detail"))) {
+          return { status: "changed", observed: "the hook did not rewrite the main request" };
+        }
+        return outcome([
+          ...(provider.requests.length === 1 ? [] : [`Pi made ${provider.requests.length} provider requests`]),
+          ...(text === null ? [] : ["the answer returned text"]),
+        ], "the main request was changed and no other request was made");
+      })));
+  }
   return statuses;
 }
 
