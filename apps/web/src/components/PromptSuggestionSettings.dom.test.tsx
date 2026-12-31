@@ -8,6 +8,7 @@ import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
+import { promptSuggestionAgents } from "../prompt-suggestion-agents.js";
 import { PromptSuggestionSettings, PROMPT_SUGGESTIONS_UNSUPPORTED, promptSuggestionDescription } from "./PromptSuggestionSettings.js";
 
 const dom = new Window({ url: "http://localhost/" });
@@ -74,6 +75,9 @@ test("the description names the agents in the list, and none when it is empty", 
   assert.equal(promptSuggestionDescription([]), sentence);
   assert.equal(promptSuggestionDescription(["Claude Code"]), `${sentence} Works with Claude Code.`);
   assert.equal(promptSuggestionDescription(["Claude Code", "Codex"]), `${sentence} Works with Claude Code and Codex.`);
+  const order = ["Claude Code", "Codex", "Pi", "Antigravity"];
+  assert.deepEqual(promptSuggestionAgents, order.filter((name) => promptSuggestionAgents.includes(name)));
+  for (const name of ["Claude Code", "Codex", "Antigravity"]) assert.ok(promptSuggestionAgents.includes(name), name);
   const view = await render(async () => ({ enabled: false }), echo, ["Claude Code", "Codex", "Pi", "Antigravity"]);
   try {
     const described = document.getElementById(view.toggle().getAttribute("aria-describedby")!);

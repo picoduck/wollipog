@@ -3,4 +3,5 @@
 export const promptSuggestionAgents: readonly string[] = [
   "Claude Code",
   "Codex",
+  "Antigravity",
 ];

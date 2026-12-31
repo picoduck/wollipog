@@ -214,6 +214,7 @@ import {
   withAntigravityAgent,
   withoutAntigravityAgent,
 } from "./antigravity-session.js";
+import { AntigravitySuggestions } from "./antigravity-suggestion.js";
 import { acpCompatibilityFailure } from "./acp-compatibility.js";
 import { createProviderProfileLoginSettlement } from "./provider-profile-login-settlement.js";
 import { runnerCredentialRoots, setCampaignCredentialRoots } from "./campaign-operation-evidence.js";
@@ -1168,6 +1169,13 @@ let antigravityLaunchableKey: string | null = null;
 /** When a session last reported the shared Antigravity sign-in gone. */
 let antigravitySignedOutAt: number | undefined;
 const configuredAgentIds = new Set(config.agents.map((agent) => agent.id));
+/** Suggested follow-ups for Antigravity sessions (#5541), while the setup's row offers them. */
+const antigravitySuggestions = new AntigravitySuggestions({
+  dataDir: config.dataDir,
+  available: () => antigravityAgentRow?.capabilities?.supportsPromptSuggestions === true,
+  acquireLaunchTarget: () => antigravitySetup.acquireLaunchTarget(),
+  log,
+});
 function publishAntigravityAgent(setup: AntigravitySetupView, modelEfforts: AntigravityModelEfforts): void {
   // An operator's configured agent owns the id, its row and its auth status; the setup touches none.
   if (setup.status === "checking" || configuredAgentIds.has(ANTIGRAVITY_AGENT_ID)) return;
@@ -1208,7 +1216,7 @@ function publishAntigravityAgent(setup: AntigravitySetupView, modelEfforts: Anti
  * the inherited environment and from anything the preparation layered on. */
 async function prepareAntigravityLaunch(
   meta: SessionMeta,
-): Promise<Pick<SessionLaunchPreparation, "scrubInheritedEnv" | "acpCompatibility" | "launchRefusal"> | undefined> {
+): Promise<Pick<SessionLaunchPreparation, "scrubInheritedEnv" | "acpCompatibility" | "promptSuggestions" | "launchRefusal"> | undefined> {
   if (meta.agentId !== ANTIGRAVITY_AGENT_ID || configuredAgentIds.has(ANTIGRAVITY_AGENT_ID) ||
       meta.driver !== "acp" || meta.context.kind !== "native") return undefined;
   // Only what a ready check verified and its install committed, once no install, update or check
@@ -1225,7 +1233,7 @@ async function prepareAntigravityLaunch(
   meta.env = antigravitySessionEnvironment(meta.env, launch.scrubInheritedEnv, antigravitySetup.credentialContext(true));
   // Isolation and preparation await before the spawn, and updates can commit meanwhile: the
   // executable is resolved once more at the spawn itself, so it is always one the store keeps.
-  return { scrubInheritedEnv: launch.scrubInheritedEnv,
+  return { scrubInheritedEnv: launch.scrubInheritedEnv, promptSuggestions: antigravitySuggestions,
     acpCompatibility: { ...launch.acpCompatibility, resolveLaunch: antigravityLaunchResolver(antigravitySetup) } };
 }
 const providerLoginSupervisor: ProviderLoginSupervisor = new ProviderLoginSupervisor({
@@ -5255,6 +5263,7 @@ function shutdown(exitCode = 0): void {
   bestEffort("stop subscription usage", () => subscriptionUsage.shutdown());
   bestEffort("stop provider sign-ins", () => providerLoginSupervisor.shutdown());
   bestEffort("stop Google Antigravity sign-in and install", () => antigravitySetup.shutdown());
+  bestEffort("stop Google Antigravity suggestions", () => antigravitySuggestions.shutdown());
   // Track whether every provider driver was disposed. If not (a dispose threw), a provider may still
   // be alive with no registered kill, so we must NOT release its provider-home lease below even if
   // waitForPendingKills reports "reaped" — releasing it could let a replacement runner share the HOME.

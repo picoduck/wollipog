@@ -289,6 +289,9 @@ export interface DriverOptions {
    * transport never treats them as pending again, whatever Claude reports for them afterwards. */
   endedBackgroundTaskIds?: string[];
   acpSessionContext?: AcpSessionContextConfig;
+  /** ACP only: how suggestions are requested for this session, which its own process can't answer (Google
+   * Antigravity, #5541). */
+  promptSuggestions?: PromptSuggestionSource;
   /** Name of the runner's per-launch server, separate from user-supplied ACP context. */
   acpAgentControlServerName?: string;
   antigravitySkills?: { home: string; dataDir: string; digest(name: string): string | undefined };
@@ -337,6 +340,12 @@ export interface PromptSuggestionAnswer {
   usage?: PromptSuggestionUsage;
 }
 
+/** Answers a driver's suggestion requests outside its own process. */
+export interface PromptSuggestionSource {
+  available(): boolean;
+  request(request: PromptSuggestionRequest): Promise<PromptSuggestionAnswer>;
+}
+
 export interface Driver {
   /** PID of the underlying process (for process_status), if currently spawned. */
   readonly pid: number | undefined;
@@ -354,6 +363,9 @@ export interface Driver {
   /** Whether this process can answer `requestPromptSuggestion` now. False for good once the provider
    * has shown it can't. A provider that suggests by itself (Claude Code) has neither method. */
   canRequestPromptSuggestion?(): boolean;
+  /** Set when this provider's turns never report usage. A suggestion's usage is then reported by itself,
+   * since no turn's record would ever carry it. */
+  readonly turnsReportNoUsage?: true;
   /** Ask the provider, beside the conversation, for the person's likely next message after the turn that
    * just finished. It must leave the conversation, its context use and its turns unchanged. A rejection
    * means no suggestion; the runner never asks twice for a turn. */

@@ -22,6 +22,7 @@ import {
   type AntigravityModelEfforts,
 } from "./antigravity-setup.js";
 import type { RunnerExecutionIsolation } from "./config.js";
+import { antigravitySuggestionsSupported } from "./antigravity-suggestion.js";
 
 export { ANTIGRAVITY_AGENT_ID };
 export const ANTIGRAVITY_AGENT_NAME = "Google Antigravity";
@@ -63,6 +64,12 @@ export function antigravityAgentDefinition(
   // it, leaves nothing a launch may run: every attempt would be refused, so nothing is offered.
   const uncommitted = ready && !launchable;
   const available = ready && !networkDenied && !uncommitted;
+  // The account's models from the setup's last check; a live session replaces them with the
+  // model choices its own session advertises.
+  const models = (ready ? setup.models ?? [] : []).map((model) => {
+    const efforts = modelEfforts?.get(model.id);
+    return { id: model.id, displayName: model.name, ...(efforts?.length ? { efforts: [...efforts] } : {}) };
+  });
   return {
     id: ANTIGRAVITY_AGENT_ID,
     name: ANTIGRAVITY_AGENT_NAME,
@@ -80,12 +87,7 @@ export function antigravityAgentDefinition(
       ? { unavailableReason: ANTIGRAVITY_UNAVAILABLE.networkDenied }
       : setup.status === "verification_failed" || uncommitted ? { unavailableReason: ANTIGRAVITY_UNAVAILABLE.checkFailed } : {}),
     capabilities: {
-      // The account's models from the setup's last check; a live session replaces them with the
-      // model choices its own session advertises.
-      models: (ready ? setup.models ?? [] : []).map((model) => {
-        const efforts = modelEfforts?.get(model.id);
-        return { id: model.id, displayName: model.name, ...(efforts?.length ? { efforts: [...efforts] } : {}) };
-      }),
+      models,
       // A model with no confirmed levels uses Wollipog Default, even if others advertise efforts.
       effortLevels: [],
       slashCommands: [],
@@ -93,6 +95,9 @@ export function antigravityAgentDefinition(
       // agy 1.5.14 advertises image prompts; a live session reports its own handshake's value.
       supportsImages: true,
       supportsApprovals: true,
+      // Under bwrap or Seatbelt agy can't delete the conversation a request makes (#5541).
+      ...(available && antigravityResumable(isolation) && antigravitySuggestionsSupported(setup.executable?.version, models)
+        ? { supportsPromptSuggestions: true } : {}),
     },
   };
 }

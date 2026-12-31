@@ -9,11 +9,17 @@ import type {
   DriverCommandInput,
   DriverOptions,
   PreparedDriverCommand,
+  PromptSuggestionAnswer,
+  PromptSuggestionRequest,
+  PromptSuggestionSource,
   StopReason,
 } from "./driver.js";
 
 export class AcpDriver implements Driver {
   readonly requiresCurrentDelegatedPermission: boolean;
+  /** ACP's `usage_update` tells the context's size and cost, never a turn's tokens. */
+  readonly turnsReportNoUsage = true;
+  private readonly promptSuggestions?: PromptSuggestionSource;
   private readonly client: AcpClient;
   private sessionId: string | null = null;
   private readonly resumeId: string | undefined;
@@ -86,6 +92,7 @@ export class AcpDriver implements Driver {
         ...(deps.providerTurnResponseSettleMs !== undefined ? { providerTurnResponseSettleMs: deps.providerTurnResponseSettleMs } : {}),
       },
     );
+    this.promptSuggestions = opts.promptSuggestions;
     this.resumeId = opts.resumeId;
     this.initialConfig = this.providerConfig(opts.config);
   }
@@ -149,6 +156,14 @@ export class AcpDriver implements Driver {
     if (!this.orchestrator || config.permissionMode !== "orchestrator") return config;
     const { permissionMode: _permissionMode, ...providerConfig } = config;
     return providerConfig;
+  }
+
+  canRequestPromptSuggestion(): boolean {
+    return this.promptSuggestions?.available() === true;
+  }
+
+  async requestPromptSuggestion(request: PromptSuggestionRequest): Promise<PromptSuggestionAnswer> {
+    return this.promptSuggestions ? this.promptSuggestions.request(request) : { text: null };
   }
 
   cancel(): void {
