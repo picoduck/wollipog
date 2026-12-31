@@ -1,7 +1,16 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { setImmediate as turn } from "node:timers/promises";
-import { PROTOCOL_VERSION, type ControlPlaneToRunner, type SessionEventPayload, type SessionSnapshot } from "@wollipog/protocol";
+import {
+  PROTOCOL_VERSION, type ControlPlaneToRunner, type RunnerToControlPlane, type SessionEventPayload, type SessionSnapshot,
+} from "@wollipog/protocol";
+import { SessionStore, type SessionMeta } from "../../runner/src/session-store.js";
+import { SessionManager } from "../../runner/src/session-manager.js";
+import { MAX_OUTBOX, Outbox } from "../../runner/src/outbox.js";
+import { replayReconnectNotices, saveReconnectNotice } from "../../runner/src/reconnect-messages.js";
 import { ControlPlaneDb } from "./db.js";
 import { Hub } from "./hub.js";
 import { SessionsService } from "./sessions.js";
@@ -237,4 +246,191 @@ test("negotiated history resumes after a mid-page disconnect and matches uninter
     });
   };
   assert.deepEqual(await run(true), await run(false));
+});
+
+test("full background inventory matches live delivery after overflow, restart and repeated replay", async t => {
+  const ids = ["one", "two", "three"];
+  const payloads: SessionEventPayload[] = [
+    ...Array.from({ length: 720 }, (_, i) => ({ kind: "agent_message" as const, text: "line-" + i })),
+    { kind: "tool_call", toolCallId: "read", title: "Read", status: "completed" },
+    { kind: "token_usage", inputTokens: 201, outputTokens: 5, costUsd: 1.25 },
+  ];
+  const run = async (mode: "live" | "offline" | "restart") => {
+    const { db, hub, svc, pushes } = fixture();
+    const root = mkdtempSync(join(tmpdir(), "ssh-parity-"));
+    const directory = join(root, "sessions");
+    let store = new SessionStore(directory);
+    const diskBytes = () => readdirSync(directory, { recursive: true, encoding: "utf8" }).reduce((total, name) => {
+      const file = statSync(join(directory, name));
+      return total + (file.isFile() ? file.size : 0);
+    }, 0);
+    t.after(() => { db.close(); store.flushAll(); rmSync(root, { recursive: true, force: true }); });
+    const manager = () => new SessionManager(() => {}, () => {}, store, "r", undefined, undefined, root);
+    let runner = manager();
+    const admitted = new Map<string, string>();
+    let pages = 0, outstanding = 0;
+    const socket = { send(data: string) {
+      const request = JSON.parse(data) as ControlPlaneToRunner;
+      if (request.type === "durable_session_command" && request.command.type === "prompt_session" &&
+          request.command.sessionId === "one") {
+        const { commandId, command } = request;
+        assert.equal(admitted.get(commandId) ?? command.text, command.text);
+        admitted.set(commandId, command.text);
+        svc.onDurablePromptReceipt("r", { type: "durable_session_command_update", commandId,
+          sessionId: "one", state: "queued", revision: 2 });
+      }
+      if (request.type !== "session_history_page") return;
+      assert.equal(++outstanding, 1, "background sessions share a single page reader");
+      pages++;
+      setImmediate(() => {
+        const { sessionId, requestId } = request;
+        const page = store.readEventPageForProtocol(sessionId, request, PROTOCOL_VERSION);
+        if (!page.ok) assert.fail(page.error);
+        assert.ok(page.events.length <= 200);
+        outstanding--;
+        hub.resolveRunnerRequest({ type: "session_history_page_result", requestId, sessionId, ...page }, "r");
+      });
+    } };
+    const metadata = (sessionId: string): SessionMeta => ({
+      sessionId, workspaceId: "ws", agentId: "claude", title: "Result " + sessionId,
+      driver: "claude-code", command: "fixture", args: [], context: { kind: "native" }, env: {},
+      agentSessionId: null, repoPath: root, worktreePath: null, status: "running",
+      config: sessionId === "two" ? { maxToolCalls: 1 } : {},
+      tokensIn: 0, tokensOut: 0, costUsd: 0, pendingApproval: null, preview: null,
+      seq: 0, createdAt: 1, updatedAt: 1,
+    });
+    for (const id of ids) store.create(metadata(id));
+    hub.attachRunner("r", socket, PROTOCOL_VERSION);
+    svc.hydrateRunnerSessions("r", runner.registrationSessionSnapshots());
+    const current = () => ids.map(id => store.projectSnapshotForProtocol(runner.republishSessionSnapshot(id)!, PROTOCOL_VERSION));
+    svc.applySessionRuntimeUpdates("r", current());
+    // This review's continuation must remain held behind the limit card.
+    const requesterSessionId = "two", headSha = "a".repeat(40);
+    const pullRequest = { repository: "example/repo", number: 1 };
+    db.reviewSessions.record({ reviewSessionId: "review", requesterSessionId, runnerId: "r",
+      pullRequest, headSha, reviewer: "codex" }, 10);
+    if (mode !== "live") hub.detachRunner("r", socket);
+
+    // Keep the two admitted messages queued behind a busy turn. Only a receipt
+    // can release their identities, even if the runner process is replaced.
+    assert.ok(svc.promptFromUser(db.localIdentityContext().userId, "one", "first").ok);
+    assert.ok((await svc.promptOrSteer("one", "second")).ok);
+    const outbox = new Outbox<RunnerToControlPlane>();
+    for (const id of ids) {
+      for (const payload of payloads) {
+        const event = store.appendEvent(id, payload)!;
+        if (mode === "live") svc.onSessionEvent(id, event.payload, event.seq, event.ts, "r");
+        else outbox.enqueue({ type: "session_event", sessionId: id, ...event });
+      }
+      store.patchMeta(id, { status: "idle", tokensIn: 201, tokensOut: 5, costUsd: 1.25,
+        worktrees: [{ id: "work", branch: "topic", path: join(root, id), source: "attached" }],
+        backgroundJobs: [{ id: "job-" + id, runnerId: "r", workspaceId: "ws", parentTurnId: "turn",
+          launchType: "agent", registeredAt: 10, terminalStatus: "completed", terminalObservedAt: 100,
+          context: { kind: "native" } }],
+      });
+    }
+    // The crossing is waiting for a person after the turn settled. Unlike a
+    // callback in an interrupted provider, this approval survives process exit.
+    saveReconnectNotice(store, { type: "governance_tripped", sessionId: "two", tripId: "limit",
+      kind: "max_tool_calls", threshold: 1, observed: 1 });
+    const output = JSON.stringify({ schema_version: 2, reviewed_head: headSha, vote: "UPVOTE",
+      summary: "Checked", findings: [], examined_changed_files: ["example.ts"], not_examined_changed_files: [],
+      context_files_examined: [], commands_run: [], verification_requests: [] });
+    store.create({ ...metadata("review"), status: "stopped", review: {
+      requesterSessionId, pullRequest, headSha, harness: "codex", checkout: root, launchOwner: "fixture",
+      update: { type: "review_session_update", sessionId: "review", state: "completed", output,
+        round: { epoch: 1, round: 1, attempt: 1, mode: "full", baseSha: "b".repeat(40), scopeFiles: ["example.ts"] },
+        verdict: { valid: true, consumed: true, effectiveVote: "UPVOTE", failureClass: null, validationErrors: [] } },
+    } });
+    store.flushAll();
+    const beforeBytes = diskBytes();
+    if (mode !== "live") {
+      assert.equal(outbox.size, MAX_OUTBOX);
+      outbox.drain();
+      if (mode === "restart") {
+        store = new SessionStore(directory);
+        runner = manager();
+        runner.reconcileStore(true);
+      }
+    }
+    const inventory = () => {
+      if (!hub.isRunnerOnline("r")) {
+        hub.attachRunner("r", socket, PROTOCOL_VERSION);
+        svc.hydrateRunnerSessions("r", runner.registrationSessionSnapshots());
+      }
+      for (const update of runner.reviewSessionUpdates()) svc.onReviewSessionUpdate("r", update);
+      replayReconnectNotices(store.listSessions(), message => {
+        if (message.type === "governance_tripped") svc.onGovernanceTripped("r", message);
+      });
+      svc.applySessionRuntimeUpdates("r", current());
+      svc.retryDuePrompts(Date.now(), "r");
+    };
+    inventory();
+    if (mode !== "live") {
+      for (let i = 0; i < 100 && pages < 2; i++) await turn();
+      assert.ok(pages >= 2 && ids.some(id => db.getHydratedSeq(id) < payloads.length));
+    }
+    // A dashboard action and both attention reads finish between pages. No
+    // interactive transcript request can repair a missing background drain.
+    const start = performance.now();
+    assert.ok(svc.setTitle("three", "Renamed").ok);
+    assert.equal(db.getSession("three")?.title, "Renamed");
+    assert.equal(db.getSession("two")?.pendingApproval?.runnerGuardrail?.tripId, "limit");
+    assert.equal(db.getSession("one")?.queued?.length, 2);
+    const interactiveMs = performance.now() - start;
+    if (mode !== "live") {
+      assert.ok(ids.some(id => db.getHydratedSeq(id) < payloads.length));
+    }
+    const capture = () => {
+      assert.equal(db.reviewSessions.heldContinuations(requesterSessionId).length, 1);
+      assert.deepEqual([...admitted.values()], ["first", "second"]);
+      const review = db.reviewSessions.view("review")!;
+      assert.equal(review.verdict?.effectiveVote, "UPVOTE");
+      assert.equal(review.output, output);
+      assert.equal(db.reviewSessions.history(requesterSessionId, pullRequest).validRounds, 1);
+      const sessions = ids.map(id => {
+        const view = hub.withQueue(db.getSession(id)!);
+        assert.equal(view.worktrees?.length, 1);
+        assert.equal(view.backgroundJobs?.length, 1);
+        assert.equal(view.costUsd, 1.25);
+        assert.equal(db.countToolCalls(id), 1);
+        assert.equal(db.getHydratedSeq(id), payloads.length);
+        const transcript = db.listEvents(id).map(e => e.payload);
+        assert.deepEqual(transcript, payloads);
+        return { transcript, title: view.title, status: view.status, cost: view.costUsd,
+          tokens: [view.tokensIn, view.tokensOut], calls: db.countToolCalls(id),
+          approval: view.pendingApproval, queued: view.queued?.map(q => [q.text, q.durableDeliveryState]),
+          jobs: view.backgroundJobs?.map(({ lastObservedAt: _time, ...job }) => job),
+          worktrees: view.worktrees?.map(w => ({ ...w, path: w.path.slice(root.length) })) };
+      });
+      assert.deepEqual(sessions[0]!.queued, [["first", "queued"], ["second", "queued"]]);
+      assert.equal(sessions[1]!.approval?.runnerGuardrail?.tripId, "limit");
+      return { sessions, review: { output: review.output, state: review.state, verdict: review.verdict } };
+    };
+    for (let i = 0; i < 500 && ids.some(id => db.getHydratedSeq(id) < payloads.length); i++) await turn();
+    await turn();
+    const first = capture();
+    const syncedBytes = diskBytes();
+    assert.deepEqual([...pushes].sort(), ["Result one is awaiting a prompt", "Result three is awaiting a prompt",
+      "Result two needs your input"]);
+    const alerts = pushes.length, reads = pages;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      hub.detachRunner("r", socket);
+      inventory();
+      await turn();
+      assert.deepEqual(capture(), first);
+      assert.equal(pushes.length, alerts);
+      assert.equal(pages, reads);
+    }
+    assert.equal(diskBytes(), syncedBytes, "repeated catch-up must not accumulate runner files");
+    t.diagnostic(JSON.stringify({ mode, pages, alerts, beforeBytes, syncedBytes, interactiveMs }));
+    // The control plane assigns observation time and occurrence on first
+    // receipt. Compare these exactly within a run and omit across runs.
+    return { ...first, sessions: first.sessions.map(s => ({
+      ...s, approval: s.approval && { ...s.approval, occurrenceId: undefined, requestedAt: undefined },
+    })) };
+  };
+  const live = await run("live");
+  assert.deepEqual(await run("offline"), live);
+  assert.deepEqual(await run("restart"), live);
 });

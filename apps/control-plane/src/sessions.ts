@@ -24966,6 +24966,7 @@ export class SessionsService {
             : { kind: "max_tool_calls", maxCalls: message.threshold },
         });
     }
+    if (this.backgroundCatchUp(runnerId)) this.notifyTransition(session, message.sessionId);
     this.hub.sessionChangedById(message.sessionId);
     return true;
   }
@@ -26519,13 +26520,21 @@ export class SessionsService {
         this.runnerProtocolVersion(runnerId),
         "campaignProviderRetirementProof",
       );
-      for (const snap of chunk) {
+      for (const [index, snap] of chunk.entries()) {
         let owner = existingById.get(snap.id);
         if (owner === undefined) {
           owner = this.db.getSession(snap.id);
           existingById.set(snap.id, owner);
         }
         if (owner?.runnerId !== runnerId) continue;
+        // A cancelled turn can look idle before its runner-owned limit card
+        // arrives. Keep the busy status until the negotiated runtime inventory
+        // (ordered after the limit notices) can announce the actual outcome.
+        if (catchUp && snap.status === "idle" && !snap.pendingApproval && snap.historyEpoch == null &&
+            (snap.config?.maxToolCalls || snap.config?.costBudgetUsd) &&
+            (owner.status === "running" || owner.status === "starting" || owner.status === "queued")) {
+          chunk[index] = { ...snap, status: owner.status };
+        }
         // A runner too old to prove provider retirement keeps the generation's slot held (#3788).
         if (!supportsRetirementProof) this.db.campaignBudgets.noteServingRunner(snap.id, runnerId);
         this.db.campaignBudgets.noteRetirementHold(snap.id, runnerId, snap.campaignRetirementHold);
