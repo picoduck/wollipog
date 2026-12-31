@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -132,6 +133,57 @@ test("failed enable leaves no new unit and restores the previous credential on r
   assert.equal((await run("start")).ok, true);
   assert.deepEqual(await run("install"), { ok: false, reason: "stop-before-refresh" });
   assert.equal(readFileSync(token, "utf8"), "fixture-secret");
+});
+
+test("the rendered Bash command sources .bashrc once even when it runs another Bash script", linux, async t => {
+  const { host, home, unit, run } = fixture(t);
+  host.execPath = join(home, "daemon");
+  writeFileSync(host.execPath, '#!/bin/sh\necho "$FIXTURE_KEY"\n', { mode: 0o700 });
+  writeFileSync(join(home, "tool"), "#!/bin/bash\necho export FIXTURE_KEY=loaded\n", { mode: 0o700 });
+  writeFileSync(join(home, ".bashrc"), 'echo read >> "$HOME/count"\nif (( SHLVL < 6 )); then eval "$("$HOME/tool")"; fi\n');
+  assert.equal((await run("install")).ok, true);
+  const contents = readFileSync(unit, "utf8");
+  assert.doesNotMatch(contents, /^Environment=.*BASH_ENV=/mu);
+  const word = /^ExecStart="\/bin\/bash" --norc -c (.+)$/mu.exec(contents)?.[1];
+  assert.ok(word);
+  const command = JSON.parse(word).replaceAll("%%", "%").replaceAll("$$", "$");
+  const output = execFileSync("/bin/bash", ["--norc", "-c", command], {
+    cwd: home, env: { HOME: home, PATH: "/usr/bin:/bin" }, timeout: 4_000, encoding: "utf8",
+  });
+  assert.equal(output.trim(), "loaded");
+  assert.equal(readFileSync(join(home, "count"), "utf8"), "read\n");
+});
+
+test("explicit start resets the per-unit crash limit but repeated start leaves a running unit alone", linux, async t => {
+  const { calls, run } = fixture(t);
+  assert.equal((await run("install")).ok, true);
+  calls.length = 0;
+  await run("start");
+  await run("start");
+  assert.deepEqual(calls.filter(args => args.includes("start") || args.includes("reset-failed"))
+    .map(args => args.slice(-2)), ["reset-failed", "start"].map(action => [action, "wollipog-ssh-" + box + ".service"]));
+});
+
+test("uninstall completes interrupted removal and retries a failed manager reload", linux, async t => {
+  const { token, unit, run, refuse, calls } = fixture(t);
+  assert.equal((await run("install")).ok, true);
+  rmSync(unit);
+  refuse("daemon-reload");
+  assert.deepEqual(await run("uninstall"), { ok: false, reason: "reload-failed" });
+  assert.equal(existsSync(token), false);
+  calls.length = 0;
+  refuse("");
+  assert.equal((await run("uninstall")).ok, true);
+  assert.ok(calls.some(args => args.includes("daemon-reload")));
+});
+
+test("legacy group-writable parents identify the unsafe directory without changing it", linux, async t => {
+  const { home, run, writes } = fixture(t);
+  chmodSync(join(home, ".agent-manager"), 0o775);
+  for (const action of ["status", "install"]) {
+    assert.deepEqual(await run(action), { ok: false, reason: "unsafe-path", path: ".agent-manager" });
+  }
+  assert.deepEqual(writes, []);
 });
 
 test("unsafe inputs, broad credential permissions and redirected unit paths fail closed", linux, async t => {

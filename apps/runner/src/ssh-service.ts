@@ -1,7 +1,7 @@
 import { lstatSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, join, relative, resolve } from "node:path";
 import { providerContainmentIdentity } from "./linux-cgroup.js";
 import { defaultServiceHost, type ServiceHost } from "./service-cli.js";
 import { execQuote, parseSystemctlShow, runnerShutdown, unitPath, unitQuote } from "./systemd-service.js";
@@ -19,7 +19,11 @@ function render(host: ServiceHost, shell: string, box: string, dir: string, port
     "--control-plane-url", `ws://127.0.0.1:${port}/runner`, "--token-file", join(dir, "token"),
     "--data-dir", join(host.home, ".agent-manager/runner-data", box),
   ];
-  const command = "exec " + words.map(word => "'" + word.replace(/'/gu, "'\\''") + "'").join(" ");
+  // sshd starts a non-login Bash that reads .bashrc. Source it at the top level
+  // only. Exporting BASH_ENV would recursively source it in Bash-based setup tools.
+  const bash = basename(shell) === "bash";
+  const startup = bash ? "if [ -r ~/.bashrc ]; then . ~/.bashrc; fi; " : "";
+  const command = startup + "exec " + words.map(word => "'" + word.replace(/'/gu, "'\\''") + "'").join(" ");
   const digest = basename(dirname(host.execPath));
   return [
     marker + box, `# Build ${VERSION} ${/^[a-f0-9]{64}$/u.test(digest) ? digest : "-"}`,
@@ -28,8 +32,8 @@ function render(host: ServiceHost, shell: string, box: string, dir: string, port
     "[Service]", "Type=exec", "Delegate=yes", "OOMPolicy=continue",
     "Restart=on-failure", "RestartSec=5s", ...runnerShutdown,
     `WorkingDirectory=${unitPath(dir)}`,
-    ...(basename(shell) === "bash" ? [`Environment=${unitQuote("BASH_ENV=" + join(host.home, ".bashrc"))}`] : []),
-    `ExecStart=${execQuote(shell)} -lc ${execQuote(command)}`,
+    "UnsetEnvironment=BASH_ENV",
+    `ExecStart=${execQuote(shell)} ${bash ? "--norc -c" : "-lc"} ${execQuote(command)}`,
     // Result resets across automatic restarts. Keep only systemd's reason, never journal text.
     "ExecStopPost=:/bin/sh -c " + unitQuote('f=$(mktemp ./stop.XXXXXX) && echo "$SERVICE_RESULT" > "$f" && mv -f "$f" last-stop'),
     "[Install]", "WantedBy=default.target", "",
@@ -43,7 +47,7 @@ function checkPath(host: ServiceHost, path: string, file = false, privateMode = 
   if (!host.exists(path)) return;
   const stat = lstatSync(path);
   if (stat.uid !== host.uid || (file ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory()) ||
-      (stat.mode & (privateMode ? 0o077 : 0o022))) throw new UnsafePath();
+      (stat.mode & (privateMode ? 0o077 : 0o022))) throw new UnsafePath(relative(host.home, file ? dirname(path) : path));
 }
 
 const results = new Set(["success", "resources", "protocol", "timeout", "exit-code", "signal",
@@ -65,7 +69,9 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   const installed = host.exists(file) ? host.readFile(file) : null;
   if (installed !== null && !installed.startsWith(marker + box + "\n")) return fail("unit-conflict");
   const absent = { ok: true, installed: false, running: false };
-  if (installed === null && action !== "install") return action === "start" ? fail("not-installed") : absent;
+  if (installed === null && action !== "install" && action !== "uninstall") {
+    return action === "start" ? fail("not-installed") : absent;
+  }
 
   async function inspect() {
     const reply = await ctl("show", "--property=LoadState,ActiveState,MainPID,Result,FragmentPath", unit);
@@ -87,17 +93,21 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   if (action === "status") return state ?? absent;
   if (action === "start") {
     if (state?.running) return state;
+    // Allow explicit recovery after fixing a crash. Inactive units may have
+    // been unloaded already, so let the actual start determine success.
+    await ctl("reset-failed", unit);
     if ((await ctl("start", unit)).code !== 0) return fail("start-failed");
     const started = await inspect();
     return started.running ? started : fail("start-failed");
   }
   if (action === "stop" || action === "uninstall") {
-    if ((await ctl("stop", unit)).code !== 0) return fail("stop-failed");
+    if (installed !== null && (await ctl("stop", unit)).code !== 0) return fail("stop-failed");
     if (action === "stop") return inspect();
-    if ((await ctl("disable", unit)).code !== 0) return fail("disable-failed");
-    host.removeFile(file);
+    if (installed !== null && (await ctl("disable", unit)).code !== 0) return fail("disable-failed");
+    // Complete partial installs and interrupted uninstalls even without the unit.
     host.removeFile(token);
     host.removeFile(last);
+    if (installed !== null) host.removeFile(file);
     if ((await ctl("daemon-reload")).code !== 0) return fail("reload-failed");
     return absent;
   }
@@ -165,7 +175,9 @@ export async function runSshService(host: ServiceHost, shell: string, argv: stri
   } catch { return fail("service-busy"); }
   try {
     return await manage(host, shell, action, box, args);
-  } catch (error) { return fail(error instanceof UnsafePath ? "unsafe-path" : "service-error"); }
+  } catch (error) {
+    return error instanceof UnsafePath ? { ...fail("unsafe-path"), path: error.message } : fail("service-error");
+  }
   finally { lock.close(); }
 }
 

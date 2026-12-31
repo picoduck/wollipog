@@ -211,7 +211,14 @@ units also report PID, version, deployment SHA-256 when available, transition st
 last systemd stop reason when known. Retry `service-busy` after the concurrent operation.
 If installation reports `user-manager-unavailable`, `cgroup-delegation-unavailable` or
 `linger-refused`, keep the supervised path and surface the reason. Never infer absence
-from a failed status call.
+from a failed status call. On `unsafe-path`, keep the supervised path and report the
+home-relative directory in `path`. Check ownership, symlinks and permissions there,
+including the files inside. A group-writable `~/.agent-manager` or `~/.config` from an
+older installation with umask 002 is refused even when the group appears private.
+The service commands never change permissions on those existing directories.
+
+An explicit start clears systemd's start limit for this stopped unit. Fix the cause
+of a crash loop first. Avoid repeatedly issuing start when a service fails at boot.
 
 ### Required descendant containment for standalone services
 
