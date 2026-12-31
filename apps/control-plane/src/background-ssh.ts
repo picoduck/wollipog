@@ -75,8 +75,11 @@ export async function checkInstalledService(cfg: BoxConfig, path: string) {
 function legacyCommand(cfg: BoxConfig, path: string, command: string, owner: string, instance?: string) {
   const owners = [owner];
   if (instance && cfg.service?.replacing) owners.push(cfg.service.replacing);
+  // A previous uninstall can lose its SSH connection after removing the unit.
+  // Only cleanup can proceed on v1's explicit absent response.
+  const absent = instance ? " -e '{\"ok\":true,\"installed\":false,\"running\":false}'" : "";
   const guard = path + " --ssh-service status " + cfg.boxId + " | grep -Fq " +
-    owners.map(id => "-e '\"credentialId\":\"" + id + "\"'").join(" ");
+    owners.map(id => "-e '\"credentialId\":\"" + id + "\"'").join(" ") + absent;
   if (!instance) {
     const retire = cfg.service?.replacing === owner && cfg.service.credentialId !== owner
       ? ' && test "$(realpath .agent-manager/credentials)" = "$PWD/.agent-manager/credentials" && rm -f .agent-manager/credentials/' + owner : "";

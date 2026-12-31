@@ -62,7 +62,10 @@ case "$2" in
     echo "$2" > next && mv next request
     for n in $(seq 1 1000); do test -e request || break; sleep 0.02; done
     test ! -e request || exit 1
-    if test "$2" = uninstall; then rm -f installed; fi
+    if test "$2" = uninstall; then
+      rm -f installed
+      if test -e cut-after-uninstall; then exit 1; fi
+    fi
     ;;
   *) exit 1 ;;
 esac
@@ -189,6 +192,10 @@ exec /usr/bin/ssh ${prefix.join(" ")} "$@"
     assert.ok(cleanupCommand.includes(credential.credentialId) && !cleanupCommand.includes(token));
     assert.ok(read("running"));
     write("credential", credential.credentialId);
+    write("cut-after-uninstall", "cut");
+    assert.equal((await request(machine, undefined, "DELETE")).status, 409);
+    assert.ok(!child && !read("installed") && existsSync(path(".agent-manager/credentials/" + credential.credentialId)));
+    rmSync(path("cut-after-uninstall"));
     assert.equal((await request(machine, undefined, "DELETE")).status, 204);
     assert.ok(!child && !read("installed") && !existsSync(path(".agent-manager/credentials/" + credential.credentialId)));
     return;
