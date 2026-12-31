@@ -212,7 +212,9 @@ exec /usr/bin/ssh ${prefix.join(" ")} "$@"
   try {
     const denied = await request(machine + "/restart-runner", {});
     assert.equal(denied.status, 409);
-    assert.match(await denied.text(), /BOX_HAS_ACTIVE_SESSIONS/);
+    const conflict = await denied.json() as { code: string; workUnknown: boolean };
+    assert.equal(conflict.code, "BOX_HAS_ACTIVE_SESSIONS");
+    assert.equal(conflict.workUnknown, true);
     assert.equal(starts, 1);
   } finally { initialProcess.kill("SIGCONT"); }
   assert.equal((await update(healthy)).status, 200);

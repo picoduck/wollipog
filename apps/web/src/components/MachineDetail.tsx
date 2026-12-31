@@ -78,9 +78,11 @@ export function lifecycleConflictPresentation(
 ): LifecycleConflictPresentation {
   const { count, detailRows, detailRowsOverflow } = activeSessionConflict(error);
   const actionLabel = action === "restart" ? "Restarting" : action === "update" ? "Updating" : action === "reconnect" ? "Reconnecting" : "Adopting legacy data for";
-  const message = count == null
+  const message = error.details?.workUnknown === true
     ? `The runner could not confirm it is idle. ${actionLabel} this runner may interrupt active work.`
-    : `${actionLabel} this runner will interrupt ${count} active session${count === 1 ? "" : "s"}.`;
+    : count == null
+      ? `${actionLabel} this runner will interrupt active work.`
+      : `${actionLabel} this runner will interrupt ${count} active session${count === 1 ? "" : "s"}.`;
   return { message, detailRows, detailRowsOverflow };
 }
 
@@ -164,7 +166,7 @@ export async function confirmDeleteMachine(
   if (!confirmed || !command) return confirmed;
   return confirm({
     title: "Remove Machine Anyway",
-    message: `Wollipog could not confirm cleanup on ${name}. The runner and its agents may still be working. Removing the machine revokes access immediately.`,
+    message: `The runner and its agents may still be working on ${name}. Removing the machine revokes access immediately.`,
     details: <>
       <p>Copy this command before removing the machine. Run it from your home directory on the SSH machine to finish cleanup.</p>
       <div className="code-well">

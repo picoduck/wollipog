@@ -3842,10 +3842,15 @@ registerAutomaticUpdates(app, automaticUpdates, requestHuman);
 registerReviewedRunnerUpdate(app, { db, orchestrator, requestHuman, pendingInstallations });
 registerProviderProfileRoutes(app, { db, hub, requestHuman });
 
-const unknownSshWork = {
-  code: "BOX_HAS_ACTIVE_SESSIONS",
-  error: "The runner could not confirm it is idle. Continuing may interrupt sessions.",
-};
+function sshWorkConflict(work: "active" | "work_unknown") {
+  return {
+    code: "BOX_HAS_ACTIVE_SESSIONS",
+    workUnknown: work === "work_unknown",
+    error: work === "work_unknown"
+      ? "The runner could not confirm it is idle. Continuing may interrupt sessions."
+      : "Continuing will interrupt active work.",
+  };
+}
 
 app.post("/api/boxes/:id/restart-runner", async (req, reply) => {
   const id = (req.params as { id: string }).id;
@@ -3858,7 +3863,7 @@ app.post("/api/boxes/:id/restart-runner", async (req, reply) => {
     force.force, "restart", sessionId => db.canAccessSession(principal, sessionId));
   if (!decision.ok) return reply.code(409).send(decision.conflict);
   const result = await orchestrator.replaceService(id, force.force);
-  if (result === "active") return reply.code(409).send(unknownSshWork);
+  if (result === "active" || result === "work_unknown") return reply.code(409).send(sshWorkConflict(result));
   if (result !== "started") return reply.code(409).send({
     error: result === "stop_failed" ? db.getBox(id)?.lastError ?? "Restart failed." : "Another machine operation is in progress.",
   });
@@ -3925,7 +3930,7 @@ app.post("/api/boxes/:id/update-runner", async (req, reply) => {
   );
   if (!decision.ok) return reply.code(409).send(decision.conflict);
   const status = await orchestrator.startPreparedRunnerUpdate(prepared, force.force);
-  if (status === "active") return reply.code(409).send(unknownSshWork);
+  if (status === "active" || status === "work_unknown") return reply.code(409).send(sshWorkConflict(status));
   if (status === "stop_failed" && box.background) return reply.code(409).send({
     error: db.getBox(id)?.lastError ?? "Update failed. Check Connection Details for recovery status.",
   });

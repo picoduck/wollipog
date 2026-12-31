@@ -1120,6 +1120,9 @@ const client = {
   },
   rediscover: async () => ({ ok: true as const }),
   restartBoxRunner: async (_boxId: string, force = false) => {
+    if (!force && fixtureParams.has("unansweredProbe")) {
+      throw new ApiError("Work status unknown", 409, "BOX_HAS_ACTIVE_SESSIONS", { workUnknown: true });
+    }
     if (busyMachine && !force) throw activeSessionsConflict();
     return { ok: true as const };
   },

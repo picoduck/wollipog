@@ -1466,7 +1466,7 @@ export class BoxOrchestrator {
   async startPreparedRunnerUpdate(
     prepared: PreparedRunnerUpdate,
     force = false,
-  ): Promise<"started" | "superseded" | "in_progress" | "stop_failed" | "active"> {
+  ): Promise<"started" | "superseded" | "in_progress" | "stop_failed" | "active" | "work_unknown"> {
     if ((this.runtimes.get(prepared.boxId)?.epoch ?? -1) !== prepared.startEpoch) {
       this.log(`${prepared.boxId} update superseded by a newer reconnect/update — skipping its reconnect`);
       return "superseded";
@@ -1479,14 +1479,16 @@ export class BoxOrchestrator {
   }
 
   /** Missing, stale and malformed answers all require explicit interruption consent. */
-  private async backgroundIdle(runnerId: string): Promise<boolean> {
+  private async backgroundWork(runnerId: string): Promise<"idle" | "active" | "work_unknown"> {
     const { db, hub } = this.deps;
-    if (!runnerSupportsProtocol(hub.runnerProtocolVersion(runnerId), "backgroundSshLifecycle")) return false;
+    if (!runnerSupportsProtocol(hub.runnerProtocolVersion(runnerId), "backgroundSshLifecycle")) return "work_unknown";
     const requestId = randomUUID();
     const result = await hub.requestFromRunner(runnerId, requestId, { type: "ssh_work_probe", requestId }, 5_000)
       .catch(() => null);
-    return result?.type === "ssh_work_result" && result.active === false &&
-      decideScopedBoxLifecycleForRunners(db.listSessions({ includeArchived: true }), [runnerId], false, "update", () => false).ok;
+    if (result?.type !== "ssh_work_result" || typeof result.active !== "boolean") return "work_unknown";
+    if (result.active) return "active";
+    return decideScopedBoxLifecycleForRunners(db.listSessions({ includeArchived: true }), [runnerId], false, "update", () => false).ok
+      ? "idle" : "active";
   }
 
   async replaceService(boxId: string, force: boolean, update?: PreparedRunnerUpdate) {
@@ -1507,7 +1509,7 @@ export class BoxOrchestrator {
     let epoch = rt.epoch;
     let interrupted = false;
     try {
-      if (!force && !this.deps.hub.isRunnerOnline(runnerId)) return "active";
+      if (!force && !this.deps.hub.isRunnerOnline(runnerId)) return "work_unknown";
       const path = contentAddressedRunnerPath(binding.sha256);
       if (!await this.remoteRunnerMatches(cfg, binding.sha256)) throw new Error("Cannot verify the previous SSH runner.");
       const state = await serviceState(cfg, path, "status");
@@ -1518,7 +1520,10 @@ export class BoxOrchestrator {
         await checkServiceBinary(cfg, candidate.runnerPath);
       }
       if (!this.live(rt, epoch)) return "superseded";
-      if (!force && !await this.backgroundIdle(runnerId)) return "active";
+      if (!force) {
+        const work = await this.backgroundWork(runnerId);
+        if (work !== "idle") return work;
+      }
       if (!this.live(rt, epoch) || rt.serviceOperation) return "superseded";
       const { db } = this.deps;
       if (!db.serviceCredentialAccepted(runnerId, binding.credentialId)) {

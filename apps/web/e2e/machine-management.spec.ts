@@ -2079,12 +2079,19 @@ for (const width of [1280, 390]) test(`background SSH restart and unconfirmed re
   await remove.getByRole("button", { name: "Delete Machine" }).click();
   const warning = page.getByRole("dialog", { name: "Remove Machine Anyway" });
   await expect(warning).toContainText("may still be working");
+  await expect(warning).toContainText("revokes access immediately");
   await expect(warning).toContainText("--ssh-service uninstall");
   await expectFullyInViewport(warning.getByRole("button", { name: "Remove Anyway" }));
   await expectNoHorizontalOverflow(warning);
   await warning.getByRole("button", { name: "Cancel" }).click();
   await menu("Connection Details…");
   await expect(page.getByRole("dialog", { name: "Connection Details" })).toContainText("Restart Runner applies");
+  await page.goto(`/machine-management-e2e.html?ssh=online&background&unansweredProbe&${DESIGN_WORKSTATION}`);
+  await menu("Restart Runner");
+  const unknown = page.getByRole("dialog", { name: "Interrupt Sessions and Restart" });
+  await expect(unknown).toContainText("The runner could not confirm it is idle. Restarting this runner may interrupt active work.");
+  await expectNoHorizontalOverflow(unknown);
+  await unknown.getByRole("button", { name: "Cancel" }).click();
 });
 
 test("an SSH machine's busy update asks to interrupt its sessions, and Connection Details copies every fact (#2988)", async ({ page, context }) => {
