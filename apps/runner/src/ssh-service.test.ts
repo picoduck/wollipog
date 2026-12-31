@@ -1,0 +1,146 @@
+import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, resolve } from "node:path";
+import { test, type TestContext } from "node:test";
+import { defaultServiceHost } from "./service-cli.js";
+import { runSshService } from "./ssh-service.js";
+import { resolveRunnerEntry } from "./runner-entry.js";
+import { VERSION } from "./version.js";
+
+const box = "box-12345678";
+const credential = "rcred_" + "a".repeat(32);
+const digest = "b".repeat(64);
+const linux = { skip: process.platform !== "linux" || process.getuid?.() === 0 };
+
+function fixture(t: TestContext) {
+  const home = mkdtempSync(join(tmpdir(), "ssh-service-"));
+  t.after(() => rmSync(home, { recursive: true, force: true }));
+  const unit = join(home, ".config/systemd/user/wollipog-ssh-" + box + ".service");
+  const source = join(home, ".agent-manager/credentials", credential);
+  const dir = join(home, ".agent-manager/ssh-services", box);
+  const token = join(dir, "token");
+  mkdirSync(join(home, ".agent-manager/credentials"), { recursive: true, mode: 0o700 });
+  writeFileSync(source, "fixture-secret", { mode: 0o600 });
+  const host = defaultServiceHost();
+  host.home = home;
+  host.execPath = join(home, ".agent-manager/runners", digest, "wollipog-runner");
+  host.isSea = true;
+  host.env = { ANTHROPIC_API_KEY: "only-in-shell" };
+  const calls: string[][] = [];
+  const writes: string[] = [];
+  let running = false;
+  let linger = false;
+  let refuse = "";
+  host.exec = async (command, args) => {
+    calls.push([command, ...args]);
+    if (refuse && (command.endsWith(refuse) || args.includes(refuse))) {
+      return { code: 1, stdout: "", stderr: "fixture-secret" };
+    }
+    let stdout = "";
+    if (args.includes("enable-linger")) linger = true;
+    if (args.includes("show-user")) stdout = linger ? "yes" : "no";
+    if (args.includes("start")) running = true;
+    if (args.includes("stop")) running = false;
+    if (args.includes("show")) stdout = [
+      "LoadState=loaded", "ActiveState=" + (running ? "active" : "inactive"),
+      "MainPID=" + (running ? 123 : 0), "FragmentPath=" + unit, "Result=success",
+    ].join("\n");
+    return { code: 0, stdout, stderr: "" };
+  };
+  const { ensureDir, writeFile, removeFile } = host;
+  host.ensureDir = (path, mode) => { writes.push(path); return ensureDir(path, mode); };
+  host.writeFile = (path, data, mode) => { writes.push(path); writeFile(path, data, mode); };
+  host.removeFile = path => { writes.push(path); removeFile(path); };
+  t.after(() => {
+    for (const path of writes) assert.ok(resolve(path).startsWith(home + "/"));
+    for (const [command, ...args] of calls) {
+      assert.ok(["/usr/bin/systemctl", "/usr/bin/systemd-run", "/usr/bin/loginctl"].includes(command!));
+      assert.ok(args.includes("--no-ask-password"));
+      if (command !== "/usr/bin/loginctl") assert.ok(args.includes("--user"));
+      assert.doesNotMatch(args.join(" "), /\b(sudo|pkexec|su)\b|fixture-secret|only-in-shell/u);
+    }
+  });
+  const run = (action: string) => runSshService(host, "/bin/bash", [action, box, ...(action === "install" ? [credential, "31234"] : [])]);
+  return { home, unit, source, token, dir, host, calls, writes, run, refuse: (name: string) => { refuse = name; } };
+}
+
+test("SSH service mode is opt-in and only selected at the entry position", () => {
+  assert.equal(resolveRunnerEntry(["runner", "runner", "--ssh-service", "status"]).mode, "--ssh-service");
+  assert.equal(resolveRunnerEntry(["runner", "runner", "--runner-id", "--ssh-service"]).mode, "daemon");
+});
+
+test("user service lifecycle is repeatable, retains a private credential and preserves neighboring data", linux, async t => {
+  const { home, run, calls, unit, token, source, dir } = fixture(t);
+  const first = await run("install");
+  assert.equal(first.ok, true);
+  assert.deepEqual(await run("install"), first);
+  assert.equal(calls.filter(args => args.includes("enable-linger")).length, 1);
+  const contents = readFileSync(unit, "utf8");
+  assert.doesNotMatch(contents, /fixture-secret|only-in-shell|credentials\/|\b(sudo|su|pkexec)\b/u);
+  for (const setting of ["Delegate=yes", "OOMPolicy=continue", "KillMode=control-group", "TimeoutStopSec=30s",
+    "SendSIGKILL=yes", "StartLimitBurst=5", "Restart=on-failure", "WOLLIPOG_SSH_REQUIRE_CGROUP=1", ".bashrc", token]) {
+    assert.ok(contents.includes(setting), setting);
+  }
+  assert.equal(statSync(token).mode & 0o777, 0o600);
+  assert.equal(statSync(dir).mode & 0o777, 0o700);
+  rmSync(source);
+  const [one, two] = await Promise.all([run("start"), run("start")]);
+  assert.deepEqual(two, { ok: false, reason: "service-busy" });
+  assert.deepEqual(one, { ok: true, installed: true, running: true, transitioning: false, pid: 123, version: VERSION, sha256: digest, lastStop: null });
+  assert.deepEqual(await run("start"), one);
+  assert.equal(calls.filter(args => args.includes("start")).length, 1);
+  assert.equal(readFileSync(token, "utf8"), "fixture-secret");
+  writeFileSync(join(dir, "last-stop"), "signal\n", { mode: 0o600 });
+  assert.deepEqual(await run("status"), { ...one, lastStop: "signal" });
+  writeFileSync(join(dir, "last-stop"), "fixture-secret");
+  assert.deepEqual(await run("status"), one);
+  assert.deepEqual(await run("stop"), await run("stop"));
+  const other = unit.replace(box, "box-87654321");
+  writeFileSync(other, "other");
+  const sessions = join(home, ".agent-manager/runner-data", box);
+  mkdirSync(sessions, { recursive: true });
+  const absent = { ok: true, installed: false, running: false };
+  assert.deepEqual(await run("uninstall"), absent);
+  assert.deepEqual(await run("uninstall"), absent);
+  assert.deepEqual(await run("status"), absent);
+  assert.ok(!existsSync(unit) && !existsSync(token) && existsSync(sessions) && existsSync(other));
+  assert.ok(!calls.some(args => args.includes("disable-linger")));
+});
+
+for (const [command, reason] of Object.entries({
+  systemctl: "user-manager-unavailable", "systemd-run": "cgroup-delegation-unavailable", "enable-linger": "linger-refused",
+})) test("install makes no persistent writes on " + reason, linux, async t => {
+  const { run, refuse, writes } = fixture(t);
+  refuse(command);
+  assert.deepEqual(await run("install"), { ok: false, reason });
+  assert.deepEqual(writes, []);
+});
+
+test("failed enable leaves no new unit and restores the previous credential on refresh", linux, async t => {
+  const { run, refuse, source, token, unit } = fixture(t);
+  refuse("enable");
+  assert.deepEqual(await run("install"), { ok: false, reason: "enable-failed" });
+  assert.ok(!existsSync(unit) && !existsSync(token));
+  refuse("");
+  assert.equal((await run("install")).ok, true);
+  writeFileSync(source, "replacement");
+  refuse("enable");
+  assert.equal((await run("install")).ok, false);
+  assert.equal(readFileSync(token, "utf8"), "fixture-secret");
+  refuse("");
+  assert.equal((await run("start")).ok, true);
+  assert.deepEqual(await run("install"), { ok: false, reason: "stop-before-refresh" });
+  assert.equal(readFileSync(token, "utf8"), "fixture-secret");
+});
+
+test("unsafe inputs, broad credential permissions and redirected unit paths fail closed", linux, async t => {
+  const { host, run, source, home, writes } = fixture(t);
+  assert.equal((await runSshService(host, "/bin/bash", ["uninstall", "../other"])).ok, false);
+  chmodSync(source, 0o644);
+  assert.equal((await run("install")).ok, false);
+  chmodSync(source, 0o600);
+  symlinkSync(home, join(home, ".config"));
+  assert.equal((await run("install")).ok, false);
+  assert.deepEqual(writes, []);
+});

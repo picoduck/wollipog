@@ -1,0 +1,184 @@
+import { lstatSync } from "node:fs";
+import { createServer } from "node:net";
+import { userInfo } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { providerContainmentIdentity } from "./linux-cgroup.js";
+import { defaultServiceHost, type ServiceHost } from "./service-cli.js";
+import { execQuote, parseSystemctlShow, runnerShutdown, unitPath, unitQuote } from "./systemd-service.js";
+import { VERSION } from "./version.js";
+
+const marker = "# Wollipog SSH service ";
+const fail = (reason: string) => ({ ok: false as const, reason });
+class UnsafePath extends Error {}
+
+function render(host: ServiceHost, shell: string, box: string, dir: string, port: string) {
+  // Read startup files at each boot. Quote separately for the login shell and systemd.
+  const words = [
+    "/usr/bin/env", "-u", "WOLLIPOG_SSH_SUPERVISED", "-u", "BASH_ENV",
+    "WOLLIPOG_SSH_REQUIRE_CGROUP=1", host.execPath, "--runner-id", box,
+    "--control-plane-url", `ws://127.0.0.1:${port}/runner`, "--token-file", join(dir, "token"),
+    "--data-dir", join(host.home, ".agent-manager/runner-data", box),
+  ];
+  const command = "exec " + words.map(word => "'" + word.replace(/'/gu, "'\\''") + "'").join(" ");
+  const digest = basename(dirname(host.execPath));
+  return [
+    marker + box, `# Build ${VERSION} ${/^[a-f0-9]{64}$/u.test(digest) ? digest : "-"}`,
+    "[Unit]", "Description=Wollipog SSH Runner " + box,
+    "StartLimitIntervalSec=300", "StartLimitBurst=5",
+    "[Service]", "Type=exec", "Delegate=yes", "OOMPolicy=continue",
+    "Restart=on-failure", "RestartSec=5s", ...runnerShutdown,
+    `WorkingDirectory=${unitPath(dir)}`,
+    ...(basename(shell) === "bash" ? [`Environment=${unitQuote("BASH_ENV=" + join(host.home, ".bashrc"))}`] : []),
+    `ExecStart=${execQuote(shell)} -lc ${execQuote(command)}`,
+    // Result resets across automatic restarts. Keep only systemd's reason, never journal text.
+    "ExecStopPost=:/bin/sh -c " + unitQuote('f=$(mktemp ./stop.XXXXXX) && echo "$SERVICE_RESULT" > "$f" && mv -f "$f" last-stop'),
+    "[Install]", "WantedBy=default.target", "",
+  ].join("\n");
+}
+
+// Check each existing path component before recursive mkdir, read or replacement.
+function checkPath(host: ServiceHost, path: string, file = false, privateMode = false): void {
+  if (path === host.home) return;
+  checkPath(host, dirname(path));
+  if (!host.exists(path)) return;
+  const stat = lstatSync(path);
+  if (stat.uid !== host.uid || (file ? !stat.isFile() || stat.nlink !== 1 : !stat.isDirectory()) ||
+      (stat.mode & (privateMode ? 0o077 : 0o022))) throw new UnsafePath();
+}
+
+const results = new Set(["success", "resources", "protocol", "timeout", "exit-code", "signal",
+  "core-dump", "watchdog", "start-limit-hit", "oom-kill", "exec-condition", "condition", "assert"]);
+
+async function manage(host: ServiceHost, shell: string, action: string, box: string, args: string[]) {
+  const unit = `wollipog-ssh-${box}.service`;
+  const file = join(host.home, ".config/systemd/user", unit);
+  const dir = join(host.home, ".agent-manager/ssh-services", box);
+  const token = join(dir, "token");
+  const last = join(dir, "last-stop");
+  const ctl = (...args: string[]) => host.exec("/usr/bin/systemctl", ["--user", "--no-ask-password", ...args], { timeoutMs: 45_000 });
+  if ((await ctl("show", "--property=Version")).code !== 0) return fail("user-manager-unavailable");
+
+  checkPath(host, file, true);
+  checkPath(host, dir, false, true);
+  checkPath(host, token, true, true);
+  checkPath(host, last, true);
+  const installed = host.exists(file) ? host.readFile(file) : null;
+  if (installed !== null && !installed.startsWith(marker + box + "\n")) return fail("unit-conflict");
+  const absent = { ok: true, installed: false, running: false };
+  if (installed === null && action !== "install") return action === "start" ? fail("not-installed") : absent;
+
+  async function inspect() {
+    const reply = await ctl("show", "--property=LoadState,ActiveState,MainPID,Result,FragmentPath", unit);
+    if (reply.code !== 0 || !reply.stdout.split("\n").includes("FragmentPath=" + file)) throw new Error("unknown unit");
+    const state = parseSystemctlShow(unit, reply.stdout);
+    if (state.loadState !== "loaded") throw new Error("unit unavailable");
+    const build = /^# Build ([\w.+-]+) ([a-f0-9]{64}|-)$/mu.exec(host.readFile(file));
+    const result = /^Result=(.+)$/mu.exec(reply.stdout)?.[1];
+    const reason = result && result !== "success" ? result : host.exists(last) ? host.readFile(last).trim() : "";
+    return {
+      ok: true, installed: true, running: state.activeState === "active" && state.mainPid !== null,
+      pid: state.mainPid, version: build?.[1] ?? null, sha256: build?.[2] === "-" ? null : build?.[2] ?? null,
+      lastStop: results.has(reason) ? reason : null,
+      transitioning: !["active", "failed", "inactive"].includes(state.activeState),
+    };
+  }
+
+  const state = installed === null ? null : await inspect();
+  if (action === "status") return state ?? absent;
+  if (action === "start") {
+    if (state?.running) return state;
+    if ((await ctl("start", unit)).code !== 0) return fail("start-failed");
+    const started = await inspect();
+    return started.running ? started : fail("start-failed");
+  }
+  if (action === "stop" || action === "uninstall") {
+    if ((await ctl("stop", unit)).code !== 0) return fail("stop-failed");
+    if (action === "stop") return inspect();
+    if ((await ctl("disable", unit)).code !== 0) return fail("disable-failed");
+    host.removeFile(file);
+    host.removeFile(token);
+    host.removeFile(last);
+    if ((await ctl("daemon-reload")).code !== 0) return fail("reload-failed");
+    return absent;
+  }
+
+  const [credential, port] = args;
+  if (!credential || !/^rcred_[a-f0-9]{32}$/u.test(credential) ||
+      !port || !/^[1-9]\d{0,4}$/u.test(port) || Number(port) > 65535) return fail("invalid-arguments");
+  const source = join(host.home, ".agent-manager/credentials", credential);
+  checkPath(host, source, true, true);
+  if (!host.exists(source)) return fail("credential-unavailable");
+  const secret = host.readFile(source).trim();
+  if (!secret) return fail("credential-unavailable");
+  const contents = render(host, shell, box, dir, port);
+  if (state?.running || state?.transitioning) {
+    return installed === contents && host.readFile(token) === secret ? state : fail("stop-before-refresh");
+  }
+  // Probe the daemon's actual native helper and delegation in a transient user unit.
+  const probe = await host.exec("/usr/bin/systemd-run", ["--user", "--wait", "--collect", "--quiet",
+    "--no-ask-password", "--property=Delegate=yes", "--setenv=TMPDIR=" + host.home,
+    "--", host.execPath, "--ssh-service", "probe"], { timeoutMs: 30_000 });
+  if (probe.code !== 0) return fail("cgroup-delegation-unavailable");
+  const login = (...args: string[]) => host.exec("/usr/bin/loginctl", ["--no-ask-password", ...args], { timeoutMs: 10_000 });
+  const linger = await login("show-user", String(host.uid), "--property=Linger", "--value");
+  if (linger.code !== 0 || (linger.stdout.trim() !== "yes" &&
+      (await login("enable-linger")).code !== 0)) return fail("linger-refused");
+
+  host.ensureDir(dir, 0o700);
+  host.ensureDir(dirname(file), 0o700);
+  // A failed enable must not make a later reconnect mistake a partial install for
+  // a stopped service. Keep the previous credential paired with its old unit.
+  const previous = host.exists(token) ? host.readFile(token) : null;
+  try {
+    host.writeFile(token, secret, 0o600);
+    host.writeFile(file, contents, 0o600);
+    if ((await ctl("daemon-reload")).code !== 0 || (await ctl("enable", unit)).code !== 0) {
+      throw new Error("enable failed");
+    }
+    return await inspect();
+  } catch {
+    if (installed === null) {
+      await ctl("disable", unit);
+      host.removeFile(file);
+    } else host.writeFile(file, installed, 0o600);
+    if (previous === null) host.removeFile(token);
+    else host.writeFile(token, previous, 0o600);
+    await ctl("daemon-reload");
+    return fail("enable-failed");
+  }
+}
+
+export async function runSshService(host: ServiceHost, shell: string, argv: string[]) {
+  const [action, box, ...args] = argv;
+  if (host.platform !== "linux" || !host.uid || !host.isSea || resolve(host.home) !== host.home || host.home === "/") {
+    return fail("unsupported-host");
+  }
+  if (!action || !["install", "start", "stop", "status", "uninstall"].includes(action) ||
+      !box || !/^box-[a-f0-9]{8}$/u.test(box) || args.length !== (action === "install" ? 2 : 0)) return fail("invalid-arguments");
+  // Abstract Linux sockets have no filesystem residue and release on process death.
+  const lock = createServer(socket => socket.destroy());
+  try {
+    await new Promise<void>((resolve, reject) => {
+      lock.once("error", reject);
+      lock.listen(`\0wollipog-ssh-${host.uid}-${box}`, resolve);
+    });
+  } catch { return fail("service-busy"); }
+  try {
+    return await manage(host, shell, action, box, args);
+  } catch (error) { return fail(error instanceof UnsafePath ? "unsafe-path" : "service-error"); }
+  finally { lock.close(); }
+}
+
+export async function sshServiceMain(args: string[]) {
+  if (args.length === 1 && args[0] === "probe") {
+    process.exitCode = providerContainmentIdentity() ? 0 : 1;
+    return;
+  }
+  const account = userInfo();
+  const host = defaultServiceHost();
+  host.home = account.homedir;
+  process.env.XDG_RUNTIME_DIR ||= `/run/user/${account.uid}`;
+  const result = await runSshService(host, account.shell ?? "/bin/sh", args);
+  console.log(JSON.stringify(result));
+  if (!result.ok) process.exitCode = 1;
+}
