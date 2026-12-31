@@ -8,6 +8,8 @@ const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f
 const MAX_RESPONSE_BYTES = 4_096;
 const SHA256_HEX = /^[a-f0-9]{64}$/u;
 
+export class MachineRemoved extends Error {}
+
 export class ControlPlaneAttestationError extends Error {
   constructor(message: string, readonly retryable: boolean) {
     super(message);
@@ -117,6 +119,7 @@ export async function attestRunnerControlPlane(
     } catch (error) {
       throw new ControlPlaneAttestationError(`control-plane attestation unavailable: ${(error as Error).message}`, true);
     }
+    if (response.status === 410) throw new MachineRemoved("SSH machine removed");
     if (response.status === 401 || response.status === 403) {
       throw new ControlPlaneAttestationError(
         "control-plane attestation rejected the runner credential or is not supported; verify the runner URL and credential",

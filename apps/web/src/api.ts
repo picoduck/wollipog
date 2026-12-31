@@ -1916,6 +1916,11 @@ export function createApiClient(transport: ApiTransport) {
       body: JSON.stringify({ force }),
     }),
 
+  restartBoxRunner: (boxId: string, force = false) =>
+    req<{ ok: true }>(`/api/boxes/${encodeURIComponent(boxId)}/restart-runner`, {
+      method: "POST", body: JSON.stringify({ force }),
+    }),
+
   reconnectBox: (boxId: string, force = false) =>
     req<{ ok: true; forced?: boolean }>(`/api/boxes/${encodeURIComponent(boxId)}/reconnect`, {
       method: "POST",
@@ -1931,7 +1936,9 @@ export function createApiClient(transport: ApiTransport) {
       },
     ),
 
-  removeBox: (boxId: string) => req<void>(`/api/boxes/${encodeURIComponent(boxId)}`, { method: "DELETE" }),
+  removeBox: (boxId: string, removeAnyway = false) => req<void>(`/api/boxes/${encodeURIComponent(boxId)}`, {
+    method: "DELETE", ...(removeAnyway ? { body: JSON.stringify({ removeAnyway }) } : {}),
+  }),
 
   sshConfigHosts: () => req<{ hosts: SshConfigHost[] }>("/api/ssh-config-hosts"),
 

@@ -1695,6 +1695,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   452,
   // v453 slot
   // v454 slot
+  // 454: Background SSH work probe and explicit machine removal (#5568).
+  454,
   // v455 slot
   // v456 slot
   // v457 slot

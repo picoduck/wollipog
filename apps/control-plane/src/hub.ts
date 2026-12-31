@@ -155,6 +155,7 @@ export interface Socket {
   readonly open?: boolean;
   /** Production ws sends complete asynchronously. Synchronous test doubles omit this. */
   readonly asyncDelivery?: boolean;
+  onceClosed?(done: () => void): void;
   close?(code?: number, reason?: string): void;
   /** Force-drop the transport without a close handshake. Used to reap a half-open runner socket: a
    * graceful close() waits on a peer reply that a dead connection never sends (~30s ws timeout),
@@ -420,6 +421,7 @@ export type UiSubscriptionApplyResult =
 /** Correlated runner replies the hub awaits (all carry `requestId`). A skills_state is only
  * correlatable when it echoes a solicited sync's requestId; unsolicited ones never enter here. */
 export type RunnerRequestResult =
+  | Extract<import("@wollipog/protocol").RunnerToControlPlane, { type: "ssh_work_result" }>
   | import("@wollipog/protocol").HarnessUpdateResultMessage
   | import("@wollipog/protocol").CampaignLaunchInspectionResult
   | import("@wollipog/protocol").SessionLocationSwitchResultMessage
@@ -783,6 +785,20 @@ export class Hub {
     const socket = this.runnerSockets.get(runnerId);
     if (socket && this.runnerProtocolVersions.has(socket)) return this.runnerProtocolVersions.get(socket);
     return this.db.getRunner?.(runnerId)?.protocolVersion;
+  }
+
+  /** Revocation has already committed. Keep the SSH forward through the close handshake
+   * so it can deliver the final removal notice, even when remote uninstall failed. */
+  async notifySshRemoval(runnerId: string, removedBy: string): Promise<void> {
+    const socket = this.runnerSockets.get(runnerId);
+    if (!socket) return;
+    const closed = socket.onceClosed && new Promise<void>(resolve => {
+      const timer = setTimeout(resolve, 5_000);
+      socket.onceClosed!(() => { clearTimeout(timer); resolve(); });
+    });
+    this.sendToRunner(runnerId, { type: "register_rejected", reason: "machine removed", removedBy });
+    this.closeRunner(runnerId, "machine removed");
+    await closed;
   }
 
   /** Immediately sever the current connection — after credential revocation, or when a liveness

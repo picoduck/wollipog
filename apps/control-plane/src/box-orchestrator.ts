@@ -34,12 +34,12 @@ import { join } from "node:path";
 import { pipeline } from "node:stream/promises";
 import { get as httpsGet } from "node:https";
 import { decideScopedBoxLifecycleForRunners } from "./box-lifecycle.js";
-import type { BoxStatus, BoxView, RunnerCredentialSecret } from "@wollipog/protocol";
+import { runnerSupportsProtocol, type BoxStatus, type BoxView, type RunnerCredentialSecret } from "@wollipog/protocol";
 import type { BoxConfig, ControlPlaneDb } from "./db.js";
 import { readCompatibleEnv, type Environment } from "./env-compat.js";
 import type { Hub } from "./hub.js";
 import { localSshSupportsStdinNull, SSH_BASE_OPTS, SSH_TEARDOWN_TIMEOUT_MS, sshLaunchDiagnostic, supervisedSshCommand } from "./ssh-runner-launch.js";
-import { backgroundTunnel, checkServiceSupport, CredentialRejected, serviceState, ServiceUnavailable } from "./background-ssh.js";
+import { backgroundTunnel, checkInstalledService, checkServiceBinary, checkServiceSupport, CredentialRejected, serviceCommand, serviceState, ServiceUnavailable } from "./background-ssh.js";
 import { privateTunnelFailure } from "./ssh-runner-launch.js";
 import { runnerHarnessReadiness } from "./host-admin-route.js";
 
@@ -1073,6 +1073,8 @@ function downloadFollowingRedirects(
 /* ----------------------------- orchestrator ----------------------------- */
 
 interface BoxRuntime {
+  serviceNotice?: string;
+  trial?: { digest: string; timer: ReturnType<typeof setTimeout> };
   privateTunnel?: boolean;
   installingService?: boolean;
   serviceOperation?: boolean;
@@ -1274,7 +1276,8 @@ export class BoxOrchestrator {
    * subsequent reconnects until the operator explicitly updates or reconnects. */
   prepareDesktopRestart(): boolean {
     const { db } = this.deps;
-    const boxes = db.listBoxConfigs();
+    // Background services own their build across desktop restarts, even after a rejoin.
+    const boxes = db.listBoxConfigs().filter(box => !box.service);
     const idle = decideScopedBoxLifecycleForRunners(db.listSessions({ includeArchived: true }),
       boxes.map(box => box.runnerId), false, "update", () => false);
     if (!idle.ok || this.lifecycleOperations.size || this.legacyAccountOperations.size) return false;
@@ -1316,7 +1319,8 @@ export class BoxOrchestrator {
   reconnect(boxId: string, reviewed?: PreparedRunnerUpdate): Promise<ManagedBoxReconnectResult> {
     const cfg = this.deps.db.getBoxConfig(boxId);
     if (!cfg) return Promise.resolve("not_found");
-    if (this.runtimes.get(boxId)?.serviceOperation || (reviewed && cfg.service)) return Promise.resolve("in_progress");
+    if (this.runtimes.get(boxId)?.serviceOperation || this.runtimes.get(boxId)?.trial ||
+        (reviewed && cfg.service)) return Promise.resolve("in_progress");
     const accountKey = managedBoxSshAccountKey(cfg);
     const pendingAdoption = this.pendingLegacyAccountAdoption(cfg);
     if (this.legacyAccountOperations.has(accountKey) || (pendingAdoption && pendingAdoption.boxId !== boxId)) {
@@ -1461,13 +1465,140 @@ export class BoxOrchestrator {
   /** Start a prepared update only if no newer lifecycle operation superseded its artifact check. */
   async startPreparedRunnerUpdate(
     prepared: PreparedRunnerUpdate,
-  ): Promise<"started" | "superseded" | "in_progress" | "stop_failed"> {
+    force = false,
+  ): Promise<"started" | "superseded" | "in_progress" | "stop_failed" | "active" | "work_unknown"> {
     if ((this.runtimes.get(prepared.boxId)?.epoch ?? -1) !== prepared.startEpoch) {
       this.log(`${prepared.boxId} update superseded by a newer reconnect/update — skipping its reconnect`);
       return "superseded";
     }
+    if (this.deps.db.getBoxConfig(prepared.boxId)?.service) {
+      return this.replaceService(prepared.boxId, force, prepared);
+    }
     const result = await this.reconnect(prepared.boxId, prepared);
     return result === "not_found" ? "superseded" : result;
+  }
+
+  /** Missing, stale and malformed answers all require explicit interruption consent. */
+  private async backgroundWork(runnerId: string): Promise<"idle" | "active" | "work_unknown"> {
+    const { db, hub } = this.deps;
+    if (!runnerSupportsProtocol(hub.runnerProtocolVersion(runnerId), "backgroundSshLifecycle")) return "work_unknown";
+    const requestId = randomUUID();
+    const result = await hub.requestFromRunner(runnerId, requestId, { type: "ssh_work_probe", requestId }, 5_000)
+      .catch(() => null);
+    if (result?.type !== "ssh_work_result" || typeof result.active !== "boolean") return "work_unknown";
+    if (result.active) return "active";
+    return decideScopedBoxLifecycleForRunners(db.listSessions({ includeArchived: true }), [runnerId], false, "update", () => false).ok
+      ? "idle" : "active";
+  }
+
+  async replaceService(boxId: string, force: boolean, update?: PreparedRunnerUpdate) {
+    const cfg = this.deps.db.getBoxConfig(boxId);
+    if (!cfg?.service || this.stopping) return "superseded";
+    const rt = this.runtimeFor(boxId);
+    if (this.lifecycleOperations.has(boxId) || rt.serviceOperation || rt.trial || cfg.service.candidate ||
+        cfg.service.replacing || this.legacyAccountOperations.has(managedBoxSshAccountKey(cfg))) return "in_progress";
+    const operation = this.replaceServiceOnce(cfg, rt, force, update);
+    this.lifecycleOperations.set(boxId, operation);
+    try { return await operation; }
+    finally { this.lifecycleOperations.delete(boxId); }
+  }
+
+  private async replaceServiceOnce(cfg: BoxConfig, rt: BoxRuntime, force: boolean, update?: PreparedRunnerUpdate) {
+    const { boxId, runnerId } = cfg;
+    const binding = cfg.service!;
+    let epoch = rt.epoch;
+    let interrupted = false;
+    try {
+      if (!force && !this.deps.hub.isRunnerOnline(runnerId)) return "work_unknown";
+      const path = contentAddressedRunnerPath(binding.sha256);
+      if (!await this.remoteRunnerMatches(cfg, binding.sha256)) throw new Error("Cannot verify the previous SSH runner.");
+      const state = await serviceState(cfg, path, "status");
+      if (!state.installed || state.sha256 !== binding.sha256) throw new Error("The installed service build changed.");
+      await checkInstalledService(cfg, path);
+      if (update) {
+        const candidate = await this.ensureBinary(cfg, update.triple, rt, epoch, update);
+        await checkServiceBinary(cfg, candidate.runnerPath);
+      }
+      if (!this.live(rt, epoch)) return "superseded";
+      if (!force) {
+        const work = await this.backgroundWork(runnerId);
+        if (work !== "idle") return work;
+      }
+      if (!this.live(rt, epoch) || rt.serviceOperation) return "superseded";
+      const { db } = this.deps;
+      if (!db.serviceCredentialAccepted(runnerId, binding.credentialId)) {
+        if (update) throw new Error("Restart Runner to refresh the credential before updating.");
+        const secret = this.deps.issueCredential(runnerId);
+        await this.deployTokenFile(cfg, secret);
+        if (!this.live(rt, epoch)) return "superseded";
+        db.bindBackgroundService(boxId, { ...binding, replacing: binding.credentialId, credentialId: secret.credential.credentialId });
+      } else if (update) {
+        const previous = db.getRunner(runnerId);
+        const baseline = rt.readiness?.baseline ?? (previous ? runnerHarnessReadiness(previous) : undefined);
+        db.bindBackgroundService(boxId, { ...binding, candidate: update.sha256, baseline });
+      }
+      interrupted = true;
+      rt.serviceNotice = undefined;
+      this.setStatus(boxId, "deploying");
+      const drain = this.stopRuntime(boxId);
+      this.deps.hub.closeRunner(runnerId, "SSH service restarting");
+      epoch = rt.epoch;
+      await drain;
+      if (!this.live(rt, epoch)) return "superseded";
+      await serviceState(cfg, path, "stop", binding.credentialId);
+      if (!this.live(rt, epoch)) return "superseded";
+      const fresh = db.getBoxConfig(boxId)!;
+      const target = update ? { ...fresh, service: { ...binding, lifecycle: true, sha256: update.sha256, baseline: fresh.service?.baseline } } : fresh;
+      const targetPath = contentAddressedRunnerPath(target.service!.sha256);
+      const installed = await serviceState(target, targetPath, "install", binding.credentialId);
+      if (installed.sha256 !== target.service!.sha256) throw new Error("Unexpected installed runner build.");
+      if (!this.live(rt, epoch)) return "superseded";
+      if (update) {
+        // Independent deadline: disconnects cancel the ordinary discovery timer.
+        const timer = setTimeout(() => this.rollbackService(boxId, rt, "readiness timeout"), 90_000);
+        timer.unref();
+        rt.trial = { digest: update.sha256, timer };
+      }
+      await this.joinService(target, rt, epoch);
+      return this.live(rt, epoch) ? "started" : "superseded";
+    } catch (error) {
+      if (!this.live(rt, epoch)) return "superseded";
+      if (interrupted && update) this.rollbackService(boxId, rt, "replacement failed");
+      else {
+        this.setStatus(boxId, !interrupted && this.deps.hub.isRunnerOnline(runnerId) ? "online" : "failed", (error as Error).message);
+        if (interrupted) this.start(this.deps.db.getBoxConfig(boxId)!);
+      }
+      return "stop_failed";
+    }
+  }
+
+  private rollbackService(boxId: string, rt: BoxRuntime, reason: string) {
+    const cfg = this.deps.db.getBoxConfig(boxId);
+    if (!cfg?.service?.candidate || this.stopping || rt.removed) return;
+    rt.serviceNotice = "Update failed (" + reason + "). Restored the previous runner build.";
+    void this.stopRuntime(boxId);
+    this.start(cfg);
+  }
+
+  canRemoveService(boxId: string) {
+    const rt = this.runtimes.get(boxId);
+    return !this.lifecycleOperations.has(boxId) && !rt?.trial && !rt?.serviceOperation && !this.stopping;
+  }
+
+  async uninstallService(cfg: BoxConfig) {
+    if (!this.canRemoveService(cfg.boxId)) return "busy";
+    const binding = cfg.service!;
+    const path = contentAddressedRunnerPath(binding.sha256);
+    const instance = this.deps.db.instanceId();
+    const command = serviceCommand(cfg, path, "uninstall", binding.credentialId, instance);
+    const operation = this.remoteRunnerMatches(cfg, binding.sha256);
+    this.lifecycleOperations.set(cfg.boxId, operation);
+    try {
+      if (!await operation) return command;
+      await serviceState(cfg, path, "uninstall", binding.credentialId, instance);
+      return null;
+    } catch { return command; }
+    finally { this.lifecycleOperations.delete(cfg.boxId); }
   }
 
   remove(boxId: string): void {
@@ -1537,6 +1668,18 @@ export class BoxOrchestrator {
     this.log(JSON.stringify({ event: "ssh_runner_readiness", boxId, epoch: rt.epoch, outcome: problem ? "failed" : "ready", reason: problem ?? null, transport: "online" }));
     this.deps.db.setBoxHarnessReadiness(boxId, { state: problem ? "failed" : "ready", checkedAt: Date.now(), ...(problem ? { reason: problem } : {}) });
     this.deps.hub.boxChanged(boxId);
+    if (rt.trial) {
+      if (problem) {
+        this.rollbackService(boxId, rt, problem);
+        return;
+      }
+      const binding = this.deps.db.getBoxConfig(boxId)?.service;
+      if (binding?.candidate !== rt.trial.digest) return;
+      this.deps.db.bindBackgroundService(boxId, { ...binding, lifecycle: true, sha256: rt.trial.digest, candidate: undefined, baseline: undefined });
+      clearTimeout(rt.trial.timer);
+      rt.trial = undefined;
+      this.deps.hub.boxChanged(boxId);
+    }
     if (!problem) rt.readiness = undefined;
   }
 
@@ -1547,6 +1690,10 @@ export class BoxOrchestrator {
     const rt = this.runtimes.get(boxId);
     if (rt?.privateTunnel && rt.activeCredentialId &&
         !this.deps.db.serviceCredentialAccepted(runnerId, rt.activeCredentialId)) {
+      if (rt.trial) {
+        this.rollbackService(boxId, rt, "credential rejected");
+        return;
+      }
       void this.stopRuntime(boxId);
       this.setStatus(boxId, "failed", "Runner credential rejected. Restart the service with a new credential.");
       return;
@@ -1680,8 +1827,29 @@ export class BoxOrchestrator {
     const binding = cfg.service!;
     const path = contentAddressedRunnerPath(binding.sha256);
     if (!await this.remoteRunnerMatches(cfg, binding.sha256)) throw new Error("Unable to verify the installed SSH service binary.");
-    let state = await serviceState(cfg, path, "status");
+    // A crash may leave either build installed, stopped or already running. Recover
+    // the old build before admitting this tunnel. Never launch a second unit.
+    let state = await serviceState(cfg, path, "status").catch(async error => {
+      if (!(error instanceof CredentialRejected) || !binding.replacing || !this.live(rt, epoch)) throw error;
+      const prior = { ...cfg, service: { ...binding, credentialId: binding.replacing } };
+      await serviceState(prior, path, "stop", binding.replacing);
+      if (!this.live(rt, epoch)) throw error;
+      return serviceState(cfg, path, "install", binding.replacing);
+    });
     if (!this.live(rt, epoch)) return;
+    if (binding.replacing) this.deps.db.bindBackgroundService(cfg.boxId, { ...binding, replacing: undefined });
+    if (binding.candidate) {
+      if (state.installed && state.sha256 !== binding.sha256) {
+        if (state.sha256 !== binding.candidate) throw new Error("Unknown SSH service build.");
+        await serviceState(cfg, path, "stop", binding.credentialId);
+        if (!this.live(rt, epoch)) return;
+        state = await serviceState(cfg, path, "install", binding.credentialId);
+        if (state.sha256 !== binding.sha256) throw new Error("Could not restore previous SSH service.");
+      }
+      if (!this.live(rt, epoch)) return;
+      this.deps.db.bindBackgroundService(cfg.boxId, { ...binding, candidate: undefined, baseline: undefined });
+      rt.serviceNotice ??= "Update interrupted. Restored the previous runner build.";
+    }
     if (!this.deps.db.serviceCredentialAccepted(cfg.runnerId, binding.credentialId)) {
       throw new CredentialRejected("Runner credential rejected. Restart the service with a new credential.");
     }
@@ -1701,7 +1869,9 @@ export class BoxOrchestrator {
     }
     rt.installingService = false;
     if (!this.live(rt, epoch)) return;
+    if (state.sha256 != null && state.sha256 !== binding.sha256) throw new Error("Unexpected SSH service build.");
     if (!state.running) state = await serviceState(cfg, path, "start");
+    if (state.sha256 != null && state.sha256 !== binding.sha256) throw new Error("Unexpected running SSH service build.");
     if (!state.running) throw new Error("SSH service did not start.");
     if (!this.live(rt, epoch)) return;
     const args = await backgroundTunnel(cfg, this.deps.cpPort, await localSshSupportsStdinNull());
@@ -1770,7 +1940,7 @@ export class BoxOrchestrator {
       if (!fresh) return;
       if (rt.installingService && binaryReadiness.sha256) {
         stage = "install";
-        const service = { sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
+        const service = { lifecycle: true, sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
         this.deps.db.bindBackgroundService(cfg.boxId, service);
         await this.joinService({ ...fresh, service }, rt, epoch);
         return;
@@ -1806,7 +1976,7 @@ export class BoxOrchestrator {
     privateArgs?: string[],
   ): void {
     const controlPlaneUrl = `ws://127.0.0.1:${rt.remotePort}/runner`;
-    const baseline = rt.readiness?.baseline;
+    const baseline = cfg.service?.baseline ?? rt.readiness?.baseline;
     if (rt.readiness) clearTimeout(rt.readiness.timer);
     const previous = this.deps.db.getRunner(cfg.runnerId);
     this.deps.db.setBoxHarnessReadiness(cfg.boxId, { state: "checking", checkedAt: Date.now() });
@@ -1923,6 +2093,7 @@ export class BoxOrchestrator {
   }
 
   private scheduleReconnect(cfg: BoxConfig, rt: BoxRuntime, epoch: number): void {
+    if (rt.trial) return;
     if (!this.live(rt, epoch) || !cfg.autoReconnect || rt.reconnectTimer) return;
     const delay = rt.backoffMs;
     rt.backoffMs = Math.min(rt.backoffMs * 2, MAX_BACKOFF_MS);
@@ -1930,6 +2101,10 @@ export class BoxOrchestrator {
     rt.reconnectTimer = setTimeout(() => {
       rt.reconnectTimer = null;
       if (!this.live(rt, epoch)) return;
+      if (cfg.service && this.lifecycleOperations.has(cfg.boxId)) {
+        this.scheduleReconnect(cfg, rt, epoch);
+        return;
+      }
       const fresh = this.deps.db.getBoxConfig(cfg.boxId);
       if (fresh) void this.bootstrap(fresh, rt, epoch, rt.activeAdoptionEpoch); // same epoch — continuation of this attempt chain
     }, delay);
@@ -1937,13 +2112,16 @@ export class BoxOrchestrator {
 
   private setStatus(boxId: string, status: BoxStatus, error: string | null = null): void {
     const fallback = this.runtimes.get(boxId)?.fallback;
-    this.deps.db.setBoxStatus(boxId, status, Date.now(), error, fallback && fallback + " Using a connection-tied runner.");
+    this.deps.db.setBoxStatus(boxId, status, Date.now(), error,
+      fallback ? fallback + " Using a connection-tied runner." : this.runtimes.get(boxId)?.serviceNotice);
     this.deps.hub.boxChanged(boxId);
   }
 
   private stopRuntime(boxId: string): Promise<void> {
     const rt = this.runtimes.get(boxId);
     if (!rt) return Promise.resolve();
+    if (rt.trial) clearTimeout(rt.trial.timer);
+    rt.trial = undefined;
     if (rt.readiness) clearTimeout(rt.readiness.timer);
     rt.readiness = undefined;
     rt.epoch++; // supersede any in-flight attempt and pending reconnect timers
@@ -1995,11 +2173,12 @@ export class BoxOrchestrator {
     triple: string,
     rt: BoxRuntime,
     epoch: number,
+    candidate?: PreparedRunnerUpdate,
   ): Promise<BinaryReadiness> {
     // A desktop restart may bring a different build. Reattach the previously
     // attested binary until the operator reviews that build or reconnects explicitly.
     const held = this.deps.db.desktopRunnerHold(cfg.boxId);
-    if (held && !rt.reviewed) {
+    if (held && !rt.reviewed && !candidate) {
       if (!/^[a-f0-9]{64}$/.test(held) || !binaryIsCurrent(cfg.deployedVersion, held.slice(0, 16)) || !await this.remoteRunnerMatches(cfg, held)) {
         throw new Error("Recheck the previous runner in Connections before reconnecting.");
       }
@@ -2009,7 +2188,7 @@ export class BoxOrchestrator {
     try {
       local = await this.deps.resolveBinary(triple);
     } catch (err) {
-      if (rt.reviewed) throw err;
+      if (rt.reviewed || candidate) throw err;
       // No local binary to deploy — fall back to whatever is already on the box (best effort; we
       // can't verify its launch-contract compatibility, but it beats failing the box outright).
       const existing = await this.probeRemoteRunner(cfg);
@@ -2019,14 +2198,14 @@ export class BoxOrchestrator {
       }
       throw err;
     }
-    const reviewed = rt.reviewed;
+    const reviewed = candidate ?? rt.reviewed;
     if (reviewed && (reviewed.triple !== triple || reviewed.sha256 !== local.sha256 || reviewed.source !== local.source)) {
       throw new Error("The runner build changed. Review the new update before deploying.");
     }
     const deployIdentity = binaryDeployIdentity(local);
     const runnerPath = contentAddressedRunnerPath(local.sha256);
     const recordDeployment = () => {
-      if (!this.live(rt, epoch)) return;
+      if (candidate || !this.live(rt, epoch)) return;
       if (reviewed) this.deps.db.setReviewedBoxDeployment(cfg.boxId, local.sha256, Date.now());
       else if (!binaryIsCurrent(cfg.deployedVersion, deployIdentity)) {
         this.deps.db.setBoxDeployedVersion(cfg.boxId, deployIdentity, Date.now());

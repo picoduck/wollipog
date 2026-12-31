@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 import { privateTunnelDirectory } from "@wollipog/protocol/ssh-tunnel";
 import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
 import { hashToken } from "../../control-plane/src/auth.js";
-import { checkServiceSupport, ServiceUnavailable } from "../../control-plane/src/background-ssh.js";
+import { backgroundTunnel, checkServiceSupport, ServiceUnavailable } from "../../control-plane/src/background-ssh.js";
 import { ControlPlaneDb } from "../../control-plane/src/db.js";
 import { PERSONAL_ORGANIZATION_ID } from "../../control-plane/src/identity.js";
 import { contentAddressedRunnerPath, managedBoxRunnerDataDir } from "../../control-plane/src/box-orchestrator.js";
@@ -51,7 +51,7 @@ echo '{"ok":true,"installed":false,"running":false}'
     writeFileSync(join(dir, "version"), "0.1.0");
     await assert.rejects(checkServiceSupport(cfg, "./runner", 12345),
       e => e instanceof ServiceUnavailable && /lacks background SSH/.test(e.message));
-    writeFileSync(join(dir, "version"), "ssh-tunnel-v1");
+    writeFileSync(join(dir, "version"), "ssh-tunnel-v2");
     await assert.rejects(checkServiceSupport(cfg, "./runner", 12345),
       e => e instanceof ServiceUnavailable && /refused Unix socket forwarding/.test(e.message));
     assert.deepEqual(readFileSync(join(dir, "calls"), "utf8").trim().split("\n"), [
@@ -89,7 +89,9 @@ echo '{"ok":true,"installed":true,"running":true,"credentialId":"${credential.cr
   const binary = join(dir, contentAddressedRunnerPath(sha256));
   mkdirSync(dirname(binary), { recursive: true });
   writeFileSync(binary, executable, { mode: 0o700 });
-  db.bindBackgroundService(id, { port: sshPort, sha256, credentialId: credential.credentialId });
+  db.bindBackgroundService(id, { lifecycle: true, port: sshPort, sha256, credentialId: credential.credentialId });
+  const binding = db.getBoxConfig(id)!;
+  const instance = db.instanceId();
   const legacyPort = db.raw().prepare("SELECT ssh_port FROM boxes").get()?.ssh_port;
   assert.equal(legacyPort, 0);
   assert.throws(() => ssh.run(["-p", String(legacyPort), "--", sshTarget, "true"]), /Bad port/);
@@ -294,4 +296,36 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
   await until("credential rejection", async () => (await api("boxes")).boxes[0].status === "failed");
   assert.match(JSON.stringify(await api("boxes")), /credential rejected.*Restart the service/i);
   assert.equal(read(join(dir, "tunnels")), tunnels);
+
+  // No control channel exists. Removing without acknowledgement must leave the entry intact.
+  const remove = (removeAnyway: boolean) => fetch(cp!.origin + "/api/boxes/" + id, {
+    method: "DELETE", headers: { authorization: "Bearer " + owner, "content-type": "application/json" },
+    body: JSON.stringify({ removeAnyway }),
+  });
+  const warning = await remove(false);
+  assert.equal(warning.status, 409);
+  const { cleanupCommand } = await warning.json() as { cleanupCommand: string };
+  assert.equal(cleanupCommand, contentAddressedRunnerPath(sha256) + " --ssh-service uninstall " + id + " " + credential.credentialId + " " + instance);
+  assert.ok(!cleanupCommand.includes(token));
+  assert.equal((await api("boxes")).boxes.length, 1);
+  assert.equal((await remove(true)).status, 204);
+  await cp.stop();
+  cp = await start();
+  // Simulate a lingering forward coming back. The receipt survives control plane death.
+  const original = process.env.PATH;
+  try {
+    process.env.PATH = dir + ":" + original;
+    const args = await backgroundTunnel(binding, Number(new URL(cp.origin).port), false);
+    const forward = ssh.spawn(args);
+    await until("removed runner drains", () => runner.exitCode === 0);
+    assert.match(output, /SSH machine removed/);
+    assert.equal((await api("boxes")).boxes.length, 0);
+    const reboot = launch();
+    try {
+      await until("removed runner exits before admission", () => reboot.exitCode === 0);
+    } finally {
+      await stopProcess(reboot);
+      await stopProcess(forward);
+    }
+  } finally { process.env.PATH = original; }
 });

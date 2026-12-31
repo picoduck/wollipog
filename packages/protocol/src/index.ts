@@ -665,6 +665,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * the control plane before each request and reports its usage marked, so neither happens with an
    * older peer, which would count that usage as part of a turn. */
   promptSuggestionRequests: 450,
+  backgroundSshLifecycle: 454,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -10970,6 +10971,8 @@ export interface RunnerProcessingAckMessage {
 export type RunnerToControlPlane =
   | { type: "provider_baseline_authorization"; requestId: string; sessionId: string; recoveryRequestId: string; optionId: string; ownerUserId: string }
   | RunnerProcessingBarrierMessage
+  // Ephemeral reply to one live request. An absent answer blocks interruption.
+  | { type: "ssh_work_result"; requestId: string; active: boolean }
   | AssistantCredentialMessage
   | { type: "media_review_stop_acknowledged"; receipt: import("./media-active-stop.js").MediaActiveStopAcknowledgement }
   | { type: "media_review_never_dispatched"; receipt: import("./media-dispatch-fence.js").MediaNeverDispatchedFence;
@@ -11152,6 +11155,8 @@ export interface ConfigureHarnessInstallationChoicesMessage {
 
 export interface RegisterRejectedMessage {
   type: "register_rejected";
+  /** Only for a deleted background machine presenting its own retired credential. */
+  removedBy?: string;
   reason: string;
 }
 
@@ -13293,6 +13298,7 @@ export interface GitActionResultMessage {
 export type ControlPlaneToRunner =
   | { type: "provider_baseline_authorization_result"; requestId: string; allowed: boolean }
   | RunnerProcessingAckMessage
+  | { type: "ssh_work_probe"; requestId: string }
   | AssistantCredentialRegisteredMessage
   | AssistantCredentialRevokedMessage
   | { type: "media_review_stop"; request: import("./media-active-stop.js").MediaActiveStopRequest }

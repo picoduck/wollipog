@@ -1636,6 +1636,8 @@ mod tests {
             (Method::POST, "/api/sessions/s_1/worktrees"),
             (Method::POST, "/api/sessions/s_1/worktrees/retry-setup"),
             (Method::POST, "/api/boxes/b_1/update-runner"),
+            (Method::POST, "/api/boxes/b_1/restart-runner"),
+            (Method::DELETE, "/api/boxes/b_1"),
             (Method::POST, "/api/runners/r_1/skills/sync"),
             (Method::POST, "/api/skill-machine/m_1/adopt"),
             (Method::POST, "/api/skill-drift/d_1/import"),

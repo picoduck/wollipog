@@ -45,6 +45,15 @@ test("runner lifecycle conflicts stay useful when the server omits session detai
   assert.equal(conflict.detailRowsOverflow, 0);
 });
 
+test("only an explicit unknown work status warns that the runner could not confirm it is idle", () => {
+  for (const workUnknown of [false, true]) {
+    const error = new ApiError("work conflict", 409, "BOX_HAS_ACTIVE_SESSIONS", { workUnknown });
+    assert.equal(lifecycleConflictPresentation(error, "restart").message, workUnknown
+      ? "The runner could not confirm it is idle. Restarting this runner may interrupt active work."
+      : "Restarting this runner will interrupt active work.");
+  }
+});
+
 test("legacy adoption conflict copy preserves the explicit migration action", () => {
   const conflict = lifecycleConflictPresentation(
     new ApiError("active sessions", 409, "BOX_HAS_ACTIVE_SESSIONS", { activeSessionCount: 1 }),
