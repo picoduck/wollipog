@@ -8,7 +8,6 @@ import { api, ApiError, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
-import { promptSuggestionAgents } from "../prompt-suggestion-agents.js";
 import { PromptSuggestionSettings, PROMPT_SUGGESTIONS_UNSUPPORTED, promptSuggestionDescription } from "./PromptSuggestionSettings.js";
 
 const dom = new Window({ url: "http://localhost/" });
@@ -27,12 +26,12 @@ const echo: Write = async (input) => input;
 const clientOf = (read: Read, write: Write) =>
   ({ ...api, promptSuggestionSettings: read, updatePromptSuggestionSettings: write }) as unknown as ApiClient;
 
-async function render(read: Read, write: Write = echo, agents?: readonly string[]) {
+async function render(read: Read, write: Write = echo) {
   const container = document.createElement("div");
   document.body.append(container);
   const root = createRoot(container);
   const draw = (client: ApiClient) => act(async () => root.render(
-    <ApiProvider client={client}><PromptSuggestionSettings agents={agents} /></ApiProvider>));
+    <ApiProvider client={client}><PromptSuggestionSettings /></ApiProvider>));
   await draw(clientOf(read, write));
   return {
     container,
@@ -75,10 +74,7 @@ test("the description names the agents in the list, and none when it is empty", 
   assert.equal(promptSuggestionDescription([]), sentence);
   assert.equal(promptSuggestionDescription(["Claude Code"]), `${sentence} Works with Claude Code.`);
   assert.equal(promptSuggestionDescription(["Claude Code", "Codex"]), `${sentence} Works with Claude Code and Codex.`);
-  const order = ["Claude Code", "Codex", "Pi", "Antigravity"];
-  assert.deepEqual(promptSuggestionAgents, order.filter((name) => promptSuggestionAgents.includes(name)));
-  for (const name of ["Claude Code", "Codex", "Antigravity"]) assert.ok(promptSuggestionAgents.includes(name), name);
-  const view = await render(async () => ({ enabled: false }), echo, ["Claude Code", "Codex", "Pi", "Antigravity"]);
+  const view = await render(async () => ({ enabled: false }));
   try {
     const described = document.getElementById(view.toggle().getAttribute("aria-describedby")!);
     assert.equal(described?.textContent, `${sentence} Works with Claude Code, Codex, Pi and Antigravity.`);

@@ -348,9 +348,10 @@ Set `supportsPromptSuggestions` in the installation's capabilities, and add the 
 turn also implements `providerActivitySettled(signal)`, which answers only once it knows: a check that timed
 out, failed or returned something unexpected is no answer, and until a later one tells, an automatic turn gets
 no suggestion. `signal` aborts when that turn's offer is withdrawn: answer true then and drop the wait.
-A driver whose provider may not cache a repeated conversation also implements `promptSuggestionModel()`.
-After two requests in a row for one model that report no cached input, the session makes no more until that
-model changes, also after a relaunch.
+A driver that sends the whole conversation again, to a provider that may not cache it, also implements
+`promptSuggestionModel()`. After two requests in a row for one model that report no cached input, the session
+makes no more until that model changes, also after a relaunch. Antigravity's requests never read the cache,
+but they send only a short excerpt, so its driver leaves this out.
 
 The request needs protocol 450 on both ends:
 
