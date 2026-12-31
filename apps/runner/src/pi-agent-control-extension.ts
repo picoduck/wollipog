@@ -54,7 +54,7 @@ export const PI_AGENT_CONTROL_ENV_KEYS = [
 export function piAgentControlProbeSource(nonce: string): string {
   return `import { realpathSync } from "node:fs";
 import { pathToFileURL } from "node:url";
-${LOAD_CONVERT_TO_LLM}
+${LOAD_PI}
 export default function (pi) {
   let projectTrustObserved = false;
   if (typeof pi.registerCommand !== "function" || typeof pi.registerTool !== "function" ||
@@ -92,26 +92,28 @@ export default function (pi) {
 /** An `.mjs` extension runs outside Pi's own module aliases, so Pi's package name doesn't resolve in it. Pi's
  * public module lies beside its executable instead, both as published and bundled. Neither lies beside a
  * standalone binary or another program that starts Pi, so there this finds nothing. */
-const LOAD_CONVERT_TO_LLM = `
-/** Pi's own message conversion, or null when this Pi is not one suggestions were verified with. */
-async function loadConvertToLlm() {
+const LOAD_PI = `
+/** Pi's public module, or null when this Pi is not one suggestions were verified with. */
+async function loadPi() {
   try {
     const executable = realpathSync(process.argv[1]);
     if (!/[\\\\/]@earendil-works[\\\\/]pi-coding-agent[\\\\/]dist[\\\\/](bundle[\\\\/])?[\\w-]+\\.js$/.test(executable)) return null;
-    const { convertToLlm, VERSION } = await import(new URL("./index.js", pathToFileURL(executable)).href);
+    const module = await import(new URL("./index.js", pathToFileURL(executable)).href);
     const wanted = ${JSON.stringify(MIN_VERIFIED_PI_SUGGESTION_VERSION.split(".").map(Number))};
-    const version = /^(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(String(VERSION))?.slice(1).map(Number);
+    const version = /^(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(String(module.VERSION))?.slice(1).map(Number);
     const differs = version ? version.findIndex((part, index) => part !== wanted[index]) : -1;
     if (!version || (differs >= 0 && version[differs] < wanted[differs])) return null;
-    return typeof convertToLlm === "function" ? convertToLlm : null;
+    return ["convertToLlm", "parseArgs", "getAgentDir", "DefaultPackageManager"].every((name) => typeof module[name] === "function") &&
+      typeof module.SettingsManager?.create === "function" ? module : null;
   } catch { return null; }
 }
 
-/** Whether this Pi has everything a suggested follow-up needs, as its message conversion or null. */
+/** Pi's public module when this Pi has everything a suggested follow-up needs, or null. */
 async function suggestionSupport(pi, ctx) {
   return typeof pi.getSettings === "function" && typeof ctx.sessionManager?.buildSessionProjection === "function" &&
-    typeof ctx.modelRegistry?.streamSimple === "function" && typeof ctx.modelRegistry.find === "function"
-    ? loadConvertToLlm() : null;
+    typeof ctx.modelRegistry?.streamSimple === "function" && typeof ctx.modelRegistry.find === "function" &&
+    typeof ctx.isProjectTrusted === "function"
+    ? loadPi() : null;
 }
 `;
 
@@ -123,7 +125,7 @@ const SUGGESTION_PREFIX = ${JSON.stringify(PI_SUGGESTION_PREFIX)};
 const SUGGESTION_STATUS_KEY = ${JSON.stringify(PI_SUGGESTION_STATUS_KEY)};
 const SUGGESTION_ANSWER_LIMIT = 4000;
 
-${LOAD_CONVERT_TO_LLM}
+${LOAD_PI}
 function suggestions(pi) {
   let convertToLlm = null;
   let sent;
@@ -133,6 +135,27 @@ function suggestions(pi) {
   const encode = (value) => Buffer.from(JSON.stringify(value), "utf8").toString("base64url");
   const dialog = (ctx, nonce, value, signal) =>
     ctx.ui.input(SUGGESTION_TITLE + "\\n" + SUGGESTION_PREFIX + nonce + "." + encode(value), undefined, { signal });
+  /** The finished reply that ends this session, if one does. */
+  const finalReply = (messages) => {
+    const reply = messages.at(-1);
+    return reply?.role === "assistant" && reply.stopReason === "stop" ? reply : null;
+  };
+
+  /** Whether Pi loaded no extension but this one, going by the arguments and settings it chooses them from. Any
+   * other could replace a request on its way out, and Pi shows no extension what it sent in the end. */
+  const alone = async ({ parseArgs, getAgentDir, SettingsManager, DefaultPackageManager }, ctx) => {
+    const { extensions, noExtensions } = parseArgs(process.argv.slice(2));
+    if (extensions?.length !== 1) return false;
+    if (noExtensions) return true;
+    const place = { cwd: ctx.cwd, agentDir: getAgentDir() };
+    const settingsManager = SettingsManager.create(place.cwd, place.agentDir, { projectTrusted: ctx.isProjectTrusted() });
+    // A package can hold extensions, and resolving one can run npm.
+    if ([settingsManager.getGlobalSettings(), settingsManager.getProjectSettings()].some(({ packages }) => packages?.length)) return false;
+    if (settingsManager.drainErrors().length) return false;
+    const resolved = await new DefaultPackageManager({ ...place, settingsManager }).resolve(async () => "error");
+    return !resolved.extensions.some(({ enabled }) => enabled);
+  };
+
   /** What Pi builds for a provider from this session, without sending it. */
   const build = async (ctx, model, messages, options) => {
     const built = {};
@@ -146,8 +169,8 @@ function suggestions(pi) {
   /** The session's last request continued by its reply and the prompt, or null when it can't be repeated. */
   const nextRequest = async (ctx, request, prompt, signal) => {
     const messages = convertToLlm(ctx.sessionManager.buildSessionProjection().messages);
-    const reply = messages.at(-1);
-    if (reply?.role !== "assistant" || reply.stopReason !== "stop") return null;
+    const reply = finalReply(messages);
+    if (!reply) return null;
     const model = ctx.model?.provider === reply.provider && ctx.model?.id === reply.model
       ? ctx.model : ctx.modelRegistry.find(reply.provider, reply.model);
     if (!model) return null;
@@ -162,8 +185,8 @@ function suggestions(pi) {
       maxRetries: 0,
       signal,
     };
-    // Building the last request again must give what was sent. Otherwise an extension changed it, Pi compacted
-    // the conversation or left images out: this request would miss the cache, and could send what was taken out.
+    // Building the last request again must give what was sent. Otherwise Pi compacted the conversation or left
+    // images out: this request would miss the cache, and could send what was taken out.
     const again = await build(ctx, model, messages.slice(0, -1), options);
     if (signal.aborted || JSON.stringify(again) !== JSON.stringify(request)) return null;
     return { model, options, context: { messages: [...messages,
@@ -172,16 +195,18 @@ function suggestions(pi) {
 
   const offer = async (ctx, request) => {
     const nonce = process.env.${PI_SECURITY_REQUEST_NONCE_ENV};
-    if (!nonce || !ctx.model || !ctx.hasUI) return;
+    const reply = finalReply(ctx.sessionManager.buildSessionProjection().messages);
+    if (!nonce || !reply || !ctx.hasUI) return;
     const controller = current = new AbortController();
     const { signal } = controller;
-    const answer = await dialog(ctx, nonce, { offer: ctx.model.provider + "/" + ctx.model.id }, signal);
+    const answer = await dialog(ctx, nonce, { offer: reply.provider + "/" + reply.model }, signal);
     if (typeof answer !== "string" || signal.aborted) return;
     const { id, prompt } = JSON.parse(answer);
     const result = { id, text: null };
     try {
       const next = await nextRequest(ctx, request, prompt, signal);
-      if (next) {
+      // The runner can cancel while that is built, and is asked before anything is sent.
+      if (next && await dialog(ctx, nonce, { ready: id }, signal) === "send" && !signal.aborted) {
         const finished = new AbortController();
         void dialog(ctx, nonce, { running: id }, AbortSignal.any([signal, finished.signal]))
           .then(() => { if (!finished.signal.aborted) controller.abort(); }, () => {});
@@ -199,8 +224,7 @@ function suggestions(pi) {
     }
   };
 
-  // The request itself, not a copy: a later extension that edits it in place shows here too. One that returns
-  // another payload does not, and Pi offers no way to see it. A provider without the payload hook is never asked.
+  // A provider without the payload hook is never asked.
   pi.on("before_provider_headers", (event) => { sent = convertToLlm ? { headers: event.headers } : undefined; });
   pi.on("before_provider_request", (event) => { if (sent) sent.payload = event.payload; });
   pi.on("agent_start", stop);
@@ -214,7 +238,12 @@ function suggestions(pi) {
   });
   pi.on("session_shutdown", stop);
 
-  return async (ctx) => { convertToLlm = await suggestionSupport(pi, ctx); };
+  return async (ctx) => {
+    try {
+      const module = await suggestionSupport(pi, ctx);
+      convertToLlm = module && await alone(module, ctx) ? module.convertToLlm : null;
+    } catch { convertToLlm = null; }
+  };
 }
 `;
 
@@ -469,8 +498,10 @@ export default function (pi) {
       ctx.ui.setStatus(PROJECT_TRUST_STATUS_KEY, launchNonce + "." + state + "." +
         Buffer.from(declinedProjectCwd ?? "", "utf8").toString("base64url"));
     }
+    // Asked first, while what Pi loaded its extensions from is least likely to have changed.
+    const suggestionsEnabled = enableSuggestions(ctx);
     await start(ctx);
-    await enableSuggestions(ctx);
+    await suggestionsEnabled;
   });
   pi.on("session_shutdown", async () => {
     failPending(new Error("Pi session closed"));

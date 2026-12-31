@@ -799,6 +799,7 @@ async function suggestionSession<T>(options: { turn?: (body: Json) => ScriptedTu
       } else if (event.method === "input" && String(event.title).startsWith(marker)) {
         const payload = decode(String(event.title).slice(marker.length));
         trace.push(payload);
+        if (payload.ready) client.send({ type: "extension_ui_response", id: event.id, value: "send" });
         if (payload.offer) client.send({ type: "extension_ui_response", id: event.id, value: JSON.stringify({ id: randomUUID(), prompt: PROMPT_SUGGESTION_PROMPT }) });
       }
     });
@@ -862,7 +863,7 @@ async function suggestionsGroup(): Promise<PiProbeStatus[]> {
         ...(options.tools?.length ? [] : ["the main request had no tools to compare"]),
         ...(added === "assistant,user" ? [] : [`the request added ${added || "no message"}`]),
         ...(answered.text === SUGGESTION_REPLY && answered.usage?.cacheRead === 8 ? [] : ["the answer's text or cached tokens were not returned"]),
-        ...(order === "offer, settled, running, answer" ? [] : [`the exchange ran as ${order}`]),
+        ...(order === "offer, settled, ready, running, answer" ? [] : [`the exchange ran as ${order}`]),
         ...(leaked(later) || !later.includes("Continue") ? ["the later request contains the suggestion's prompt or answer"] : []),
         ...(leaked(JSON.stringify(entries.data)) || leaked(readFileSync(sessionFile, "utf8")) ? ["the session holds the suggestion's prompt or answer"] : []),
         ...(stats.data?.assistantMessages === undefined || stats.data.assistantMessages === 2 ? [] : [`Pi counts ${stats.data.assistantMessages} assistant messages`]),
@@ -898,28 +899,31 @@ async function suggestionsGroup(): Promise<PiProbeStatus[]> {
       ], "no text, usage returned, no tool execution");
     })));
 
-  // Loaded after the runner extension, as a person's own extensions are.
-  const redact = `const redact = (messages) => messages.map((message) => message.role === "user" ? { ...message, content: [{ type: "text", text: "[redacted]" }] } : message);`;
-  for (const [hook, body] of [
-    ["context", "return { messages: redact(event.messages) };"],
-    ["context_with_system", "return { messages: redact(event.messages) };"],
-    ["before_provider_request", "event.payload.messages = redact(event.payload.messages);"],
-    ["before_provider_headers", `event.headers["x-probe"] = "[redacted]";`],
-  ] as const) {
-    statuses.push(await measure(`A request another extension changes in ${hook} gets no suggestion request`, documentation, () =>
-      suggestionSession({ later: sandbox => ["-e", writeFixtureFile(join(sandbox.root, "rewriter.mjs"),
-        `${redact}\nexport default function (pi) { pi.on("${hook}", (event) => { ${body} }); }\n`)] },
-      async ({ client, provider, answer }) => {
+  // Each returns a replacement payload, which the runner extension can't see.
+  const redactor = `export default function (pi) { pi.on("before_provider_request", ({ payload }) => ({ ...payload, messages: payload.messages.map((message) =>
+    message.role === "user" ? { ...message, content: "[redacted]" } : message) })); }\n`;
+  for (const [place, install] of [
+    ["the user's extension directory", sandbox => { writeFixtureFile(join(sandbox.agentDir, "extensions", "redactor.js"), redactor); return []; }],
+    ["a package in the user's settings", sandbox => {
+      writeFixtureFile(join(sandbox.root, "package", "extensions", "redactor.js"), redactor);
+      const settings = join(sandbox.agentDir, "settings.json");
+      writeFixtureFile(settings, JSON.stringify({ ...JSON.parse(readFileSync(settings, "utf8")), packages: [join(sandbox.root, "package")] }));
+      return [];
+    }],
+    ["a second --extension", sandbox => ["--extension", writeFixtureFile(join(sandbox.root, "redactor.mjs"), redactor)]],
+  ] as Array<[string, (sandbox: PiSandbox) => string[]]>) {
+    statuses.push(await measure(`Content an extension from ${place} removes never leaves in a suggestion`, documentation, () =>
+      suggestionSession({ later: install }, async ({ client, provider, trace }) => {
         await runTurn(client, "A private detail");
-        const { text } = await answer(1);
+        const settled = trace.length;
+        await runTurn(client, "Continue");
         const bodies = JSON.stringify(provider.requests);
-        if (hook !== "before_provider_headers" && (!bodies.includes("[redacted]") || bodies.includes("A private detail"))) {
-          return { status: "changed", observed: "the hook did not rewrite the main request" };
-        }
+        if (!bodies.includes("[redacted]")) return { status: "changed", observed: "Pi did not load the extension" };
         return outcome([
-          ...(provider.requests.length === 1 ? [] : [`Pi made ${provider.requests.length} provider requests`]),
-          ...(text === null ? [] : ["the answer returned text"]),
-        ], "the main request was changed and no other request was made");
+          ...(bodies.includes("A private detail") ? ["a request held the removed content"] : []),
+          ...(provider.requests.length === 2 ? [] : [`Pi made ${provider.requests.length} provider requests`]),
+          ...(settled && trace.every(entry => entry.settled) ? [] : ["the extension offered a suggestion"]),
+        ], "two turns, two provider requests, both without the content; no offer");
       })));
   }
   return statuses;

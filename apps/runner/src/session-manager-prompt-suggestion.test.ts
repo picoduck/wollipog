@@ -1232,6 +1232,19 @@ asks("cached input, and a request that counted no input, never add up to the cut
   assert.equal(await suggestedTurn(h), false);
 });
 
+asks("the count and the usage it came from are saved together or not at all", async (h) => {
+  h.provider.model = "a";
+  const patch = h.store.patchMeta.bind(h.store);
+  h.store.patchMeta = (id, change) => {
+    if ("promptSuggestionUsage" in change) throw new Error("disk full");
+    return patch(id, change);
+  };
+  assert.equal(await suggestedTurn(h, UNCACHED), true);
+  h.store.patchMeta = patch;
+  const meta = h.store.readMeta(ID)!;
+  assert.deepEqual([meta.promptSuggestionUsage, meta.uncachedPromptSuggestions], [undefined, undefined]);
+});
+
 asks("a provider that names no model has no cutoff", async (h) => {
   for (let i = 0; i < 4; i++) assert.equal(await suggestedTurn(h, UNCACHED), true);
 });

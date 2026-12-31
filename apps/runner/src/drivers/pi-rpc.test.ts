@@ -1059,12 +1059,13 @@ test("Pi RPC cancels a suggestion without delaying the next turn, and still retu
     const { driver } = await suggesting(t, "suggestion-held");
     const abort = new AbortController();
     const answer = driver.requestPromptSuggestion({ prompt: "Suggest", signal: abort.signal });
-    if (when === "while it runs") await driver.setConfig({ model: "openai/mini" });
+    // Two exchanges: Pi asks whether to send it, then says that it runs.
+    if (when === "while it runs") for (const model of ["openai/mini", "openai/mini"]) await driver.setConfig({ model });
     abort.abort();
     assert.equal(driver.canRequestPromptSuggestion(), false);
     assert.equal(await driver.prompt("next"), "end_turn");
     assert.equal((await answer).text, null, when);
-    assert.deepEqual((await answer).usage?.inputTokens, 5);
+    assert.equal((await answer).usage?.inputTokens, when === "while it runs" ? 5 : undefined, "nothing was sent for one canceled earlier");
     assert.equal(driver.canRequestPromptSuggestion(), true, "the next turn has its own offer");
   }
   const { driver } = await suggesting(t, "suggestion-held-uncounted");

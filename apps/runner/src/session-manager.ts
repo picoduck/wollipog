@@ -15360,13 +15360,13 @@ export class SessionManager {
   private recordSuggestionUsage(sessionId: string, usage: PromptSuggestionUsage, model?: string | null): void {
     const meta = this.store.readMeta(sessionId);
     if (!meta) return;
-    // A request stopped before its provider counted any input says nothing about the cache.
-    if (model && (usage.inputTokens || usage.cachedInputTokens || usage.cacheCreationInputTokens)) {
-      const prior = meta.uncachedPromptSuggestions;
-      this.store.patchMeta(sessionId, { uncachedPromptSuggestions: usage.cachedInputTokens ? undefined
-        : { model, count: prior?.model === model ? prior.count + 1 : 1 } });
-    }
-    this.store.patchMeta(sessionId, { promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, id: randomUUID(), at: Date.now() }] });
+    const prior = meta.uncachedPromptSuggestions;
+    this.store.patchMeta(sessionId, {
+      promptSuggestionUsage: [...(meta.promptSuggestionUsage ?? []), { ...usage, id: randomUUID(), at: Date.now() }],
+      // A request stopped before its provider counted any input says nothing about the cache.
+      ...(model && (usage.inputTokens || usage.cachedInputTokens || usage.cacheCreationInputTokens)
+        ? { uncachedPromptSuggestions: usage.cachedInputTokens ? undefined : { model, count: prior?.model === model ? prior.count + 1 : 1 } } : {}),
+    });
     this.store.flush(sessionId);
     if (isTerminal(meta.status)) this.reportSuggestionUsage(sessionId);
   }
@@ -21078,6 +21078,7 @@ export class SessionManager {
         costUsd: 0,
         ratePricedUsage: [],
         promptSuggestionUsage: undefined,
+        uncachedPromptSuggestions: undefined,
         acknowledgedCostUsd: undefined,
         acknowledgedSuggestionCost: undefined,
         costReconciliationRevision: undefined,

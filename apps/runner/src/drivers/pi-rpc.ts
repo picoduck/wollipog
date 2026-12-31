@@ -77,7 +77,7 @@ interface PendingAgentControlBridge {
 /** A suggested follow-up the extension was asked for (#5540), until it answers. */
 interface PendingPiSuggestion {
   model: string;
-  /** The open dialog whose answer cancels the request; absent until the extension starts it. */
+  /** The open dialog whose answer cancels the request; absent until the extension sends it. */
   runningDialogId?: string;
   cancelled: boolean;
   resolve(answer: PromptSuggestionAnswer): void;
@@ -1131,7 +1131,7 @@ export class PiRpcDriver implements Driver {
       const suggestion: PendingPiSuggestion = { model: offer.model, cancelled: false, resolve, reject };
       const cancel = () => {
         suggestion.cancelled = true;
-        // Otherwise the extension has not started yet, and its dialog is answered as it opens.
+        // Otherwise the extension has sent nothing yet, and its next dialog is dismissed.
         if (suggestion.runningDialogId) this.dismissDialog(suggestion.runningDialogId);
       };
       const abandon = setTimeout(() => reject(new Error("Pi did not answer a suggestion request")), PI_SUGGESTION_ABANDON_MS);
@@ -1171,8 +1171,10 @@ export class PiRpcDriver implements Driver {
     if (event.method !== "input" || typeof event.title !== "string" || !event.title.startsWith(marker) || !dialogId) return false;
     const payload = decodeEnvelope(event.title.slice(marker.length));
     const model = string(payload?.offer);
+    const ready = this.suggestions.get(String(payload?.ready));
     const running = this.suggestions.get(String(payload?.running));
     if (model) this.suggestionOffer = { dialogId, model };
+    else if (ready && !ready.cancelled) this.peer?.send({ type: "extension_ui_response", id: dialogId, value: "send" });
     else if (running && !running.cancelled) running.runningDialogId = dialogId;
     else this.dismissDialog(dialogId);
     return true;

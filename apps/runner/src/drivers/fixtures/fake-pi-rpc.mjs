@@ -117,13 +117,14 @@ if (agentControlReadyNonce && scenario !== "agent-control-no-readiness" &&
     statusText: agentControlReadyNonce });
 }
 
-// The runner extension's suggested follow-ups (#5540): an offer just before a run settles, a dialog that can
-// cancel the accepted request, and its answer.
+// The runner extension's suggested follow-ups (#5540): an offer just before a run settles, a dialog that asks
+// whether to send the accepted request, one that can cancel it, and its answer.
 const suggestionEnvelope = (value) =>
   `${process.env.WOLLIPOG_PI_SECURITY_REQUEST_NONCE}.${Buffer.from(JSON.stringify(value)).toString("base64url")}`;
 const suggestionDialog = (id, value) => send({ type: "extension_ui_request", id, method: "input",
   title: `Wollipog Suggested Follow-Up\nwollipog-suggestion-v1:${suggestionEnvelope(value)}` });
 let suggestionId;
+let suggestionPrompt;
 let suggestionRuns = 0;
 
 function answerSuggestion(text, usage) {
@@ -134,12 +135,14 @@ function answerSuggestion(text, usage) {
 function handleSuggestion(request) {
   if (request.id.startsWith("offer-")) {
     if (request.value === undefined) return;
-    const { id, prompt } = JSON.parse(request.value);
-    suggestionId = id;
+    ({ id: suggestionId, prompt: suggestionPrompt } = JSON.parse(request.value));
     if (scenario === "suggestion-exit") process.exit(9);
-    suggestionDialog("running", { running: id });
+    suggestionDialog("ready", { ready: suggestionId });
+  } else if (request.id === "ready") {
+    if (request.value !== "send") return answerSuggestion(null);
+    suggestionDialog("running", { running: suggestionId });
     if (!scenario.startsWith("suggestion-held")) {
-      answerSuggestion(`Asked: ${prompt}`, { input: 5, output: 2, cacheRead: 100, cacheWrite: 1, cost: { total: 0.01 } });
+      answerSuggestion(`Asked: ${suggestionPrompt}`, { input: 5, output: 2, cacheRead: 100, cacheWrite: 1, cost: { total: 0.01 } });
     }
   } else if (request.cancelled) {
     const counted = scenario === "suggestion-held" ? 5 : 0;
