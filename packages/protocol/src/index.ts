@@ -303,6 +303,7 @@ export interface RunnerControlPlaneAttestation {
  * Keep this table aligned with the version history in ./protocol-version.ts. Missing protocol metadata means the
  * runner predates v15, so support cannot be proven and callers must fail closed. */
 export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
+  backgroundApprovalPolicies: 452,
   historicalEvidence: 432,
   historicalEvidenceAccess: 433,
   historicalEvidenceStanding: 434,
@@ -6942,7 +6943,7 @@ export type SessionEventPayload =
   | PolicyHookDecisionEvent
   | WorkflowActionAdmissionArmedEvent
   | ({ kind: "review_decision" } & ReviewDecision)
-  | { kind: "permission_request"; requestId: string; occurrenceId?: string; title: string; options: PermissionOption[]; context?: ApprovalContext; purpose?: "authentication"; ownerToolUseId?: string; requestSource?: CampaignRequestSource }
+  | { kind: "permission_request"; disconnectedPolicy?: "settled" | "awaiting"; requestId: string; occurrenceId?: string; title: string; options: PermissionOption[]; context?: ApprovalContext; purpose?: "authentication"; ownerToolUseId?: string; requestSource?: CampaignRequestSource }
   | {
       kind: "permission_resolved";
       requestId: string;
@@ -10985,6 +10986,7 @@ export type RunnerToControlPlane =
   | HeartbeatMessage
   | SessionStatusMessage
   | StopSessionResultMessage
+  | { type: "disconnected_policy_decision"; decision: DisconnectedPolicyDecision; waiting?: true }
   | PolicyHookCredentialMessage
   | PolicyHookDecisionRecordedMessage
   | WorkflowActionAdmissionRecordedMessage
@@ -11090,7 +11092,29 @@ export interface PendingSkillReportRequest {
   remainingMs: number;
 }
 
+/** A complete replacement for one session, issued by its control plane only. */
+export interface BackgroundApprovalSnapshot {
+  sessionId: string;
+  campaign: boolean;
+  policies: GovernancePolicy[];
+}
+
+/** No command, answer, credential, or raw tool input travels in a replay receipt. */
+export interface DisconnectedPolicyDecision {
+  id: string;
+  sessionId: string;
+  requestId: string;
+  kind: "permission" | "policy_hook";
+  policyId: string;
+  outcome: "allowed" | "denied" | "asked" | "timed_out";
+  timestamp: number;
+  toolName?: string;
+  fingerprint?: string;
+  expiresAt?: number;
+}
+
 export interface RegisteredMessage {
+  backgroundApprovalSnapshots?: BackgroundApprovalSnapshot[];
   type: "registered";
   ok: true;
   serverTime: number;
@@ -13285,6 +13309,8 @@ export type ControlPlaneToRunner =
   | RegisteredMessage
   | ConfigureHarnessInstallationChoicesMessage
   | RegisterRejectedMessage
+  | { type: "background_approval_snapshot"; snapshot: BackgroundApprovalSnapshot }
+  | { type: "disconnected_policy_ack"; id: string }
   | PolicyHookCredentialRegisteredMessage
   | RecordPolicyHookDecisionMessage
   | RecordWorkflowActionAdmissionMessage

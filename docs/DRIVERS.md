@@ -847,6 +847,29 @@ well as during live polling. Expiry denies with a distinct `timed_out` audit out
 session/runner state aborts every open hook decision fail-closed. Terminal decision-cache rows are
 pruned after seven days; the content-minimized governance audit remains append-only.
 
+**Background Linux SSH (v452).** Only an opted-in service with a policy snapshot for the
+session evaluates requests locally during an outage. The control plane filters the rules by
+organization, machine, workspace and agent, sends replacements at registration and launch,
+and refreshes connected runners when rules change. The runner keeps that last copy in memory.
+Editing or deleting a rule during a partition cannot revoke an offline allow until rejoin.
+A connected control plane remains authoritative. Older peers, connection-tied runners and
+sessions without a snapshot keep the transport behavior below.
+
+Codex and Claude provider requests use one-time options only. An unmatched request or an
+ask stays with the original provider. Authentication and campaign permissions that need a
+fresh check cannot be granted from the cache. A Claude hook uses its session credential at
+the private tunnel even when the provider starts offline. A local deny stays in force on
+every invocation. No match defers to Claude, except that campaign shell tools must wait
+for the control plane to check merge holds. Fixed-rule asks poll on the same invocation
+through the outage. A lost connection alone does not abandon a pending card. Explicit
+deadlines still deny, and stopping the session ends the wait.
+
+The runner saves decision receipts in its private data directory before answering. It
+replays them on registration before buffered permission events and removes them after
+acknowledgment. Decision History identifies decisions made while disconnected. The
+control plane deduplicates repeated receipts and only restores a waiting hook for a live
+invocation.
+
 Acknowledged `PreToolUse` transport/malformed failures return a structured deny. `PostToolUse` and
 `UserPromptSubmit` failures return an empty non-blocking response. Three consecutive transport
 failures open a per-session circuit: the triggering pre-tool call still fails closed, then later

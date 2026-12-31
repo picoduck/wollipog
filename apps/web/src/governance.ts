@@ -216,6 +216,7 @@ function projectDecisions(
     const kind = entry.approvalKind;
     decisions.push({
       ...outcome,
+      ...(entry.auditId.startsWith("disconnected_") ? { detail: outcome.detail + " The runner decided while disconnected." } : {}),
       auditId: entry.auditId,
       requestId: entry.requestId,
       ...(entry.governancePolicyId ? { policyId: entry.governancePolicyId } : {}),

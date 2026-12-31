@@ -113,21 +113,52 @@ export async function startPrivateSshTunnel(boxId: string) {
     return probe = result;
   }
 
+  type LocalHook = (sessionId: string, token: string, unreachable: boolean) => ((body: unknown) => unknown) | undefined;
+  let localHook: LocalHook | undefined;
+  let managed = (_sessionId: string) => false;
   const server = createServer((req, res) => {
     const refuse = (code: number, error: string) => {
       if (res.headersSent) res.destroy();
       else res.writeHead(code, { "content-type": "application/json", connection: "close" }).end(JSON.stringify({ error }));
     };
     if (!allowed(req, boxId)) return refuse(403, "Route or credential not accepted by the SSH tunnel.");
+    const id = req.headers[WOLLIPOG_POLICY_HOOK_SESSION_HEADER];
+    const hook = typeof id === "string" && id.length <= 256 && managed(id) &&
+      req.method === "POST" && req.url === "/api/sessions/" + encodeURIComponent(id) + "/policy-hook";
+    const checkLocal = (unreachable: boolean) => {
+      const evaluate = hook && localHook?.(id, req.headers.authorization!.slice(7), unreachable);
+      if (evaluate) {
+        void (async () => {
+          let body = "";
+          req.setEncoding("utf8");
+          for await (const chunk of req) {
+            body += chunk;
+            if (body.length > 128 * 1024) throw new Error("Oversized policy request");
+          }
+          res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(evaluate(JSON.parse(body))));
+        })().catch(() => {
+          if (!res.headersSent) res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ decision: "deny", reason: "Cannot complete disconnected policy check." }));
+        });
+        return true;
+      }
+      return false;
+    };
+    if (checkLocal(!current())) return;
     if (!current()) return refuse(503, TUNNEL_UNREACHABLE);
     let upstream: ReturnType<typeof request> | undefined;
+    // A hook has a shorter deadline than ordinary tunnel traffic. Limit only the
+    // pre-dispatch probe, never re-evaluate a POST the control plane may have received.
+    let probeDeadline: ReturnType<typeof setTimeout> | undefined;
     const finish = () => {
       if (!pending.delete(cancel)) return false;
+      clearTimeout(probeDeadline);
       upstream?.destroy();
       return true;
     };
     const cancel = () => {
       if (!finish()) return;
+      if (!upstream && checkLocal(true)) return;
       refuse(503, upstream && req.method !== "GET"
         ? TUNNEL_UNREACHABLE + " The request may have been applied. Check its result before retrying."
         : TUNNEL_UNREACHABLE);
@@ -137,6 +168,7 @@ export async function startPrivateSshTunnel(boxId: string) {
     const send = (ok: boolean) => {
       if (!ok || !current()) return cancel();
       if (!pending.has(cancel)) return;
+      clearTimeout(probeDeadline);
       upstream = request({ socketPath, path: req.url, method: req.method, agent: false, headers: forwardHeaders(req) }, response => {
         response.on("error", cancel);
         res.writeHead(response.statusCode!, response.headers);
@@ -145,6 +177,7 @@ export async function startPrivateSshTunnel(boxId: string) {
       upstream.on("error", cancel);
       req.pipe(upstream);
     };
+    if (hook) probeDeadline = setTimeout(cancel, 900);
     void reachable().then(send);
   });
 
@@ -187,6 +220,10 @@ export async function startPrivateSshTunnel(boxId: string) {
   const timer = setInterval(() => { if (pending.size) current(); }, 250);
   return {
     controlPlaneUrl: `ws://127.0.0.1:${address.port}/runner`,
+    setPolicyHook(handler: LocalHook, enabled: (sessionId: string) => boolean) {
+      localHook = handler;
+      managed = enabled;
+    },
     close() {
       clearInterval(timer);
       for (const cancel of pending) cancel();

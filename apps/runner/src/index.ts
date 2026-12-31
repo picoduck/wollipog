@@ -1,3 +1,4 @@
+import { BackgroundPolicies } from "./background-policies.js";
 import { runAdministration } from "./remote-administration.js";
 import { projectMemoryAgentVersion } from "./project-memory.js";
 import { assertLegacyReviewsDrained, retiredReviewReceipt } from "./retired-review-jobs.js";
@@ -1062,8 +1063,13 @@ let parkDisconnected: ReturnType<typeof setInterval> | undefined;
 let controlPlaneProtocolVersion: number | null = null;
 let republishWindow: ProcessingWindow | null = null;
 let policyHookRegistrationGeneration = 0;
-const registerPolicyHookCredential = (sessionId: string, tokenHash: string) =>
+const registerPolicyHookCredential = (sessionId: string, tokenHash: string) => {
+  if (backgroundPolicies?.offline(sessionId)) {
+    markClaudeHookCredentialReady(claudeHookHost.configDir, sessionId, tokenHash, true);
+    return;
+  }
   sendUp({ type: "policy_hook_credential", sessionId, tokenHash });
+};
 /** Re-send every current policy-hook registration still unacknowledged after `minAgeMs`. A frame
  * lost in a reconnect is otherwise never sent again, and every hook call from that provider then
  * fails its acknowledgement fence, as Agent Control's did before #1841. */
@@ -1349,6 +1355,19 @@ const providerLoginSupervisor: ProviderLoginSupervisor = new ProviderLoginSuperv
 // guard abandoned by a process that died inside its guard section.
 const store = new SessionStore(resolve(config.dataDir, "sessions"), undefined, undefined, true);
 providerAccountSessionStore = store;
+const backgroundPolicies = tunnel ? new BackgroundPolicies(config.dataDir, store,
+  () => registered && ws?.readyState === WebSocket.OPEN) : undefined;
+tunnel?.setPolicyHook((id, token, unreachable) => {
+  if (!backgroundPolicies?.has(id)) return;
+  const hash = createHash("sha256").update(token).digest("hex");
+  if (!isCurrentPolicyHookCredential(claudeHookHost.configDir, id, hash)) {
+    return () => ({ decision: "deny", reason: "Unknown policy hook credential." });
+  }
+  // A failed preflight did not dispatch the POST. Retire a half-open WebSocket first,
+  // so a subsequent rejoin must refresh rules and drain the receipts.
+  if (unreachable) ws?.terminate();
+  if (backgroundPolicies.intercept(id)) return body => backgroundPolicies.hook(id, body);
+}, id => !!backgroundPolicies?.has(id));
 // Full Control screens resolved targets against the directories this runner knows hold
 // credentials (#2940). Read on each request, so accounts added at runtime are covered.
 setCampaignCredentialRoots(() => {
@@ -1932,6 +1951,7 @@ sessions.setManagedWorktreeGuardRefresh((meta, protections) => {
   }
   return outcome;
 });
+sessions.backgroundPolicies = backgroundPolicies;
 sessions.reconcileStore(!!tunnel); // demote stale sessions and replay cleanup only after shell retirement is wired
 
 // Buffer outbound events while the control-plane socket is down or mid-reconnect so a terminal
@@ -2030,6 +2050,7 @@ function sendUp(msg: RunnerToControlPlane): void {
     msg = { ...msg, reviewSession: reviewSessionCapability() ?? null };
   }
   if (msg.type === "session_status" && ["completed", "failed", "stopped"].includes(msg.status)) {
+    backgroundPolicies?.stop(msg.sessionId);
     removeAgentControlFiles(msg.sessionId, agentControlHost.configDir);
     void agentControlRelays.close(msg.sessionId);
     void agentControlFifoRelays?.close(msg.sessionId);
@@ -2976,6 +2997,8 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       clearInterval(parkDisconnected);
       parkDisconnected = undefined;
       controlPlaneProtocolVersion = msg.protocolVersion ?? null;
+      backgroundPolicies?.replace(runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundApprovalPolicies")
+        ? msg.backgroundApprovalSnapshots : undefined);
       // Before anything that can throw (session recovery writes metadata): a setup that changed
       // after the register frame was built must still reach this control plane.
       publishAntigravitySetupOnRegistration();
@@ -3016,6 +3039,10 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         controlPlaneProtocolVersion, harnessInstallationChoices, automaticAccountSwitchConfigurationSynchronized));
       log(`registered (heartbeat every ${msg.heartbeatIntervalMs}ms)`);
       if (ws) startHeartbeat(ws, msg.heartbeatIntervalMs);
+      if (msg.backgroundApprovalSnapshots && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundApprovalPolicies")) {
+        // Dedicated durable receipts precede buffered provider permission events.
+        backgroundPolicies?.replay(message => ws!.send(JSON.stringify(message)));
+      }
       flushOutbox();
       // Whatever registration the previous socket lost, this control plane has not seen (#1841).
       if (runnerSupportsProtocol(controlPlaneProtocolVersion, "agentControlRecovery")) {
@@ -3089,6 +3116,12 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       break;
     case "runner_processing_ack":
       if (Number.isSafeInteger(msg.barrierId)) republishWindow?.acknowledge(msg.barrierId);
+      break;
+    case "background_approval_snapshot":
+      if (runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundApprovalPolicies")) backgroundPolicies?.update(msg.snapshot);
+      break;
+    case "disconnected_policy_ack":
+      backgroundPolicies?.acknowledge(msg.id);
       break;
     case "policy_hook_credential_registered":
       try {
@@ -3613,6 +3646,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       sessions.syncPricedSessionCost(msg.sessionId, msg.costUsd, msg.costReconciliationRevision, msg.costReconciliationDeltaUsd, msg);
       break;
     case "delete_session":
+      backgroundPolicies?.stop(msg.sessionId);
       preferenceSyncQueue.dropSession(msg.sessionId);
       sessionStarts.cancel(msg.sessionId);
       void sessions.delete(msg.sessionId).catch((error) => {

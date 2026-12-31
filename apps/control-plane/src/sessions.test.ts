@@ -61,6 +61,8 @@ import {
 } from "@wollipog/protocol";
 import { dispatch as dispatchManagerTool } from "../../runner/src/session-management-mcp.js";
 import { ControlPlaneDb, campaignRequestToken } from "./db.js";
+import { BackgroundPolicies } from "../../runner/src/background-policies.js";
+import type { SessionMeta } from "../../runner/src/session-store.js";
 import { WITHHELD_RUNNER_ERROR, issueClosureBindingSnapshot, issueClosureChildren, normalizeIssueClosureSnapshot } from "./github-issue-closure.js";
 import { scopeCompatibility, scopeView } from "./campaign-issue-scope.js";
 import { CAMPAIGN_WORK_LEDGER_SCHEMA } from "./campaign-work-ledger-store.js";
@@ -17571,6 +17573,124 @@ test("scoped allow policy auto-resolves a matching permission with durable polic
   assert.equal(audit[1]!.scope.organizationId, "local");
   assert.equal(audit[1]!.scope.path, "/repos/demo/src/a.ts");
   assert.deepEqual(audit[2]!.actor, { kind: "policy", id: "allow-scoped-shell" });
+});
+
+test("background hook parity, disconnected asks and receipt idempotency across reconnect", t => {
+  const { db, hub, svc } = makeHarness();
+  const id = seedSession(svc, hub);
+  const root = mkdtempSync(join(tmpdir(), "policy-"));
+  t.after(() => { db.close(); rmSync(root, { recursive: true, force: true }); });
+  db.updateSessionStatus(id, "running", Date.now());
+  const actual = new Hub(db);
+  assert.equal(actual.backgroundApprovalSnapshots(RUNNER_ID), undefined);
+  db.isBackgroundRunner = () => true;
+  db.registerRunner(runnerMeta(), Date.now(), 450);
+  assert.equal(actual.backgroundApprovalSnapshots(RUNNER_ID), undefined);
+  db.registerRunner(runnerMeta(), Date.now(), PROTOCOL_VERSION);
+  const engine = new BackgroundPolicies(root, {
+    readMeta: () => ({ status: "running", costUsd: 0 } as SessionMeta), toolCallIds: () => [],
+  }, () => false);
+  const request = (toolUseId: string, toolName = "Read") => ({
+    hookEventName: "PreToolUse", providerSessionId: "p", permissionMode: "plan", toolUseId, context: { toolName },
+  });
+  const rule = { name: "Policy", priority: 1, enabled: true, scope: { workspaceId: WORKSPACE_ID, toolName: "Read" } };
+  for (const effect of ["allow", "deny", "ask"] as const) {
+    assert.ok(svc.upsertGovernancePolicy({ ...rule, effect, policyId: "current" }).ok);
+    assert.ok(svc.upsertGovernancePolicy({ ...rule, effect: "deny", policyId: "other", priority: 2,
+      scope: { workspaceId: "unrelated" } }).ok);
+    const snapshots = actual.backgroundApprovalSnapshots(RUNNER_ID)!;
+    assert.ok(!JSON.stringify(snapshots).includes("unrelated"));
+    engine.replace(snapshots);
+    assert.equal(engine.hook(id, request("unmatched", "Write")).decision,
+      svc.evaluatePolicyHook(id, request("other", "Write"), true).data?.decision);
+    if (effect === "ask") break;
+    const expected = svc.evaluatePolicyHook(id, request("connected-" + effect), true).data;
+    for (let i = 0; i < 20; i++) assert.equal(engine.hook(id, request(effect + i)).decision, expected?.decision);
+    assert.equal(engine.hook(id, { ...request("tampered"), policies: [] }).decision, "deny");
+  }
+  const ask = engine.hook(id, request("wait"));
+  assert.equal(ask.decision, "ask");
+  const poll = { ...request("wait"), approvalRequestId: ask.approvalRequestId };
+  assert.equal(engine.hook(id, poll).decision, "ask");
+  assert.ok(svc.deleteGovernancePolicy("current").ok);
+  engine.replace(actual.backgroundApprovalSnapshots(RUNNER_ID));
+  for (let i = 0; i < 2; i++) engine.replay(frame => {
+    assert.equal(frame.type, "disconnected_policy_decision");
+    assert.equal(svc.replayDisconnectedDecision("wrong", frame.decision, !!frame.waiting), false);
+    assert.equal(svc.replayDisconnectedDecision(RUNNER_ID, frame.decision, !!frame.waiting), true);
+    if (i) engine.acknowledge(frame.decision.id);
+  });
+  const offline = svc.governanceAudit(id).filter(row => row.auditId.startsWith("disconnected_"));
+  assert.equal(offline.length, 41);
+  assert.equal(offline.filter(row => row.outcome === "allowed").length, 20);
+  assert.equal(offline.filter(row => row.outcome === "denied").length, 20);
+  assert.equal(new Set(offline.map(row => row.requestId)).size, 41);
+  assert.equal(db.listOpenPolicyHookApprovals(id).length, 1);
+  assert.equal(svc.evaluatePolicyHook(id, poll, true).data?.decision, "ask");
+  hub.online = false;
+  svc.reconcilePolicyHookTimeouts(Date.now() + 90_000);
+  assert.equal(db.listOpenPolicyHookApprovals(id).length, 1);
+  hub.online = true;
+  db.resumeBackgroundHookPolling(RUNNER_ID, Date.now());
+  assert.ok(svc.approve(id, ask.approvalRequestId!, "allow").ok);
+  assert.equal(svc.evaluatePolicyHook(id, poll, true).data?.decision, "allow");
+  assert.equal(engine.hook(id, request("deleted")).decision, "defer");
+  engine.update({ sessionId: id, campaign: true, policies: [] });
+  assert.equal(engine.hook(id, request("held", "Bash")).decision, "ask");
+  engine.stop(id);
+  assert.equal(engine.intercept(id), false);
+});
+
+test("disconnected permission replay cannot re-apply a newer policy or answer a reused provider id", t => {
+  const { db, hub, svc } = makeHarness();
+  t.after(() => db.close());
+  const sessionId = seedSession(svc, hub);
+  db.isBackgroundRunner = () => true;
+  db.updateSessionStatus(sessionId, "running", Date.now());
+  assert.ok(svc.upsertGovernancePolicy({ policyId: "changed", name: "Changed", priority: 1,
+    enabled: true, effect: "allow", scope: { toolName: "Read" } }).ok);
+  const event = { kind: "permission_request" as const, title: "Read", requestId: "reused",
+    context: { toolName: "Read" }, options: [{ optionId: "yes", kind: "allow_once", name: "Allow" }] };
+  for (const outcome of ["allowed", "denied"] as const) {
+    const receipt = { id: (outcome === "allowed" ? "a" : "b").repeat(64), sessionId, requestId: event.requestId,
+      policyId: "original", kind: "permission" as const, outcome, timestamp: Date.now() };
+    for (let i = 0; i < 2; i++) assert.ok(svc.replayDisconnectedDecision(RUNNER_ID, receipt, false));
+    svc.onSessionEvent(sessionId, { ...event, disconnectedPolicy: "settled" });
+  }
+  assert.equal(hub.sentOfType("resolve_permission").length, 0);
+  assert.deepEqual(svc.governanceAudit(sessionId).filter(row => row.governancePolicyId === "original")
+    .map(row => row.outcome).sort(), ["allowed", "denied"]);
+  svc.onSessionEvent(sessionId, { ...event, disconnectedPolicy: "awaiting" });
+  assert.equal(hub.sentOfType("resolve_permission").length, 0);
+  assert.equal(db.getSession(sessionId)?.pendingApproval?.requestId, event.requestId);
+  assert.ok(svc.approve(sessionId, event.requestId, "yes").ok);
+  assert.equal(hub.sentOfType("resolve_permission").length, 1);
+});
+
+test("disconnected background hooks respect deadlines, prior cards and session stop", t => {
+  const { db, hub, svc } = makeHarness();
+  t.after(() => db.close());
+  db.isBackgroundRunner = () => true;
+  const id = seedSession(svc, hub);
+  db.updateSessionStatus(id, "running", Date.now());
+  const request = { hookEventName: "PreToolUse", providerSessionId: "p", permissionMode: "plan",
+    toolUseId: "open", context: { toolName: "Read" } };
+  const rule = { policyId: "ask", name: "Ask", enabled: true, priority: 1, effect: "ask" as const,
+    scope: { toolName: "Read" } };
+  assert.ok(svc.upsertGovernancePolicy({ ...rule, askTimeout: 1 }).ok);
+  const prior = svc.evaluatePolicyHook(id, request, true).data!;
+  hub.online = false;
+  svc.reconcilePolicyHookTimeouts(Date.now() + 60_000);
+  assert.equal(db.getPolicyHookApproval(id, prior.approvalRequestId!)?.status, "timed_out");
+  assert.ok(svc.upsertGovernancePolicy(rule).ok);
+  hub.online = true;
+  const next = svc.evaluatePolicyHook(id, { ...request, toolUseId: "prior" }, true).data!;
+  assert.equal(next.decision, "ask");
+  hub.online = false;
+  svc.reconcilePolicyHookTimeouts(Date.now() + 90_000);
+  assert.equal(db.listOpenPolicyHookApprovals(id).length, 1);
+  svc.stop(id);
+  assert.equal(db.listOpenPolicyHookApprovals(id).length, 0);
 });
 
 test("Claude policy hook defers on no match and durably resolves non-interactive asks", () => {

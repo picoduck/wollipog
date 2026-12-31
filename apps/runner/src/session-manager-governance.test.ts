@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ANTIGRAVITY_AGENT_ID, PROTOCOL_VERSION, type RunnerToControlPlane, type SessionConfig, type SessionEventPayload } from "@wollipog/protocol";
+import { BackgroundPolicies } from "./background-policies.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 import { claudeProjectPathKey } from "./claude-background-work.js";
@@ -85,6 +86,52 @@ function harness(config: SessionConfig, appServer = false) {
     prompts: () => prompts,
     cleanup: () => rmSync(root, { recursive: true, force: true }),
   };
+}
+
+for (const appServer of [true, false]) {
+  test((appServer ? "Codex" : "Claude") + " resolves disconnected provider permissions exactly once", async t => {
+    const h = harness({}, appServer);
+    t.after(h.cleanup);
+    const sessionId = "s_governance";
+    const responses: Array<[string, string]> = [];
+    h.entry.client.resolvePermission = (id: string, option: string) => { responses.push([id, option]); return true; };
+    let online = true;
+    const policies = h.sm.backgroundPolicies = new BackgroundPolicies(h.root, h.store, () => online);
+    const allow = { policyId: "read", name: "", effect: "allow" as const, priority: 1, enabled: true,
+      scope: { toolName: "Read" }, createdAt: 0, updatedAt: 0 };
+    const snapshot = { sessionId, campaign: false, policies: [allow, { ...allow, policyId: "write",
+      effect: "deny" as const, scope: { toolName: "Write" } }] };
+    policies.replace([snapshot]);
+    const request = async (requestId: string, toolName: string) => {
+      (h.sm as any).onDriverEvent(sessionId, { kind: "permission_request", requestId, title: "Request",
+        options: [{ optionId: "forever", kind: "allow_always" }, { optionId: "yes", kind: "allow_once" },
+          { optionId: "no", kind: "reject_once" }], context: { toolName, input: "never-journal-this" } });
+      await Promise.resolve();
+    };
+    online = false;
+    await request("one", "Read");
+    await request("two", "Write");
+    assert.equal(h.store.readMeta(sessionId)?.pendingApproval, null);
+    assert.deepEqual(responses, [["one", "yes"], ["two", "no"]]);
+    await request("other", "Unmatched");
+    assert.equal(h.store.readMeta(sessionId)?.pendingApproval?.requestId, "other");
+    policies.update({ ...snapshot, campaign: true });
+    await request("held", "Read");
+    online = true;
+    policies.update(snapshot);
+    await request("connected", "Read");
+    policies.replace(undefined);
+    online = false;
+    await request("legacy", "Read");
+    assert.equal(responses.length, 2);
+    const restarted = new BackgroundPolicies(h.root, h.store, () => true);
+    const replay: RunnerToControlPlane[] = [];
+    restarted.replay(m => replay.push(m));
+    assert.equal(replay.length, 2);
+    assert.doesNotMatch(JSON.stringify(replay), /never-journal-this/);
+    for (const m of replay) if (m.type === "disconnected_policy_decision") restarted.acknowledge(m.decision.id);
+    restarted.replay(() => assert.fail("an acknowledged decision was sent twice"));
+  });
 }
 
 test("App Server action admission distinguishes the runner turn from the provider turn", () => {

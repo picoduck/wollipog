@@ -1,3 +1,4 @@
+import { policyHookFingerprint, policyHookRequestId } from "@wollipog/protocol/approval-policy";
 import { isManagedModelChoice, resolveManagedModelChoice } from "@wollipog/protocol";
 import { EVIDENCE_LINK_PROBLEM_TEXT, parseEvidenceLink, signedLinkHasRawCharacter, unavailableEvidence, unavailableEvidenceSentence } from "@wollipog/protocol";
 import { ANTIGRAVITY_AGENT_ID, ANTIGRAVITY_AUTO_MODE, ANTIGRAVITY_FULL_PERMISSIONS_MODE, managedWorktreeUnsupportedReason } from "@wollipog/protocol";
@@ -2509,24 +2510,6 @@ function approvalScope(session: SessionView, request: Pick<PendingApproval, "con
   };
 }
 
-function policyHookFingerprint(request: PolicyHookEvaluationRequest): string {
-  return createHash("sha256").update(JSON.stringify({
-    hookEventName: request.hookEventName,
-    providerSessionId: request.providerSessionId,
-    permissionMode: request.permissionMode ?? null,
-    toolUseId: request.toolUseId ?? null,
-    context: request.context ?? null,
-  })).digest("hex");
-}
-
-function policyHookRequestId(sessionId: string, request: PolicyHookEvaluationRequest): string {
-  return `hook_${createHash("sha256").update(JSON.stringify([
-    sessionId,
-    request.providerSessionId,
-    request.toolUseId,
-  ])).digest("base64url").slice(0, 32)}`;
-}
-
 function optionForPolicy(approval: PendingApproval, effect: "allow" | "deny") {
   const kind = effect === "allow" ? "allow_once" : "reject_once";
   return approval.options.find((option) => option.kind === kind);
@@ -2812,6 +2795,50 @@ export class SessionsService {
 
   governancePolicies(): GovernancePolicy[] {
     return [sessionSpawnSafetyPolicy(), ...this.db.listGovernancePolicies()];
+  }
+
+  replayDisconnectedDecision(runnerId: string, receipt: import("@wollipog/protocol").DisconnectedPolicyDecision, waiting: boolean): boolean {
+    if (!receipt || typeof receipt.id !== "string" || !/^[a-f0-9]{64}$/.test(receipt.id) ||
+        typeof receipt.sessionId !== "string" || typeof receipt.requestId !== "string" ||
+        !receipt.requestId || receipt.requestId.length > 1024 ||
+        !["permission", "policy_hook"].includes(receipt.kind) ||
+        typeof receipt.policyId !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(receipt.policyId) ||
+        !["allowed", "denied", "asked", "timed_out"].includes(receipt.outcome) ||
+        !Number.isSafeInteger(receipt.timestamp) ||
+        (receipt.expiresAt !== undefined && !Number.isSafeInteger(receipt.expiresAt)) ||
+        (receipt.toolName !== undefined && (typeof receipt.toolName !== "string" || receipt.toolName.length > 4096))) return false;
+    const { sessionId, requestId, policyId, toolName } = receipt;
+    const session = this.db.getSession(sessionId);
+    if (!session) return this.db.isTombstoned(sessionId);
+    if (session.runnerId !== runnerId) return false;
+    const now = Date.now();
+    const hookAsk = receipt.kind === "policy_hook" && receipt.outcome === "asked";
+    const context = toolName ? { toolName } : undefined;
+    if (hookAsk && waiting && !isTerminal(session.status) && session.status !== "idle" &&
+        (receipt.expiresAt === undefined || receipt.expiresAt > now)) {
+      if (session.driver !== "claude-code" || !/^hook_[A-Za-z0-9_-]{32}$/.test(requestId) ||
+          typeof receipt.fingerprint !== "string" || !/^[a-f0-9]{64}$/.test(receipt.fingerprint)) return false;
+      const approval: PendingApproval = {
+        requestId, occurrenceId: "policy_hook_" + requestId, kind: "policy_hook", governancePolicyId: policyId,
+        title: (toolName ?? "Tool") + " requires approval.", context, expiresAt: receipt.expiresAt,
+        options: [{ optionId: "allow", name: "Allow", kind: "allow_once" },
+          { optionId: "deny", name: "Deny", kind: "reject_once" }],
+      };
+      const begun = this.db.beginPolicyHookApproval({ sessionId, requestId, requestFingerprint: receipt.fingerprint,
+        governancePolicyId: policyId, approval, now, expiresAt: receipt.expiresAt });
+      if (begun.kind === "conflict") return false;
+      if (begun.kind === "created" && begun.approval.status === "pending") {
+        this.notifyTransition(session, sessionId);
+        this.hub.sessionChangedById(sessionId);
+      }
+    }
+    const outcome = hookAsk && receipt.expiresAt !== undefined && receipt.expiresAt <= now ? "timed_out" : receipt.outcome;
+    const audit = this.governanceAuditRecord(session, { requestId, kind: receipt.kind, context },
+      outcome === "asked" || (outcome === "denied" && receipt.kind === "policy_hook") ? "policy_decision" : "resolution",
+      outcome, { kind: "policy", id: policyId }, receipt.timestamp, { governancePolicyId: policyId });
+    this.db.appendGovernanceAudit(audit, "disconnected_" + createHash("sha256")
+      .update(JSON.stringify([sessionId, receipt.id])).digest("hex"));
+    return true;
   }
 
   /** Authenticated, content-minimized transport endpoint used by the runner's Claude hook. */
@@ -3436,6 +3463,11 @@ export class SessionsService {
       now - SPAWN_APPROVAL_ABANDONMENT_MS,
     )) {
       const before = this.db.getSession(abandoned.sessionId);
+      // A background hook still polls the runner during a partition. Explicit expiry above
+      // remains binding. Spawn requests have their own liveness contract.
+      if (before && abandoned.requestId.startsWith("hook_") && this.db.isBackgroundRunner?.(before.runnerId) &&
+          runnerSupportsProtocol(this.db.getRunner(before.runnerId)?.protocolVersion, "backgroundApprovalPolicies") &&
+          !this.hub.isRunnerOnline(before.runnerId)) continue;
       rememberCampaign(before);
       const resolved = this.db.resolvePolicyHookApproval(
         abandoned.sessionId,
@@ -3716,12 +3748,16 @@ export class SessionsService {
   ): ServiceResult<GovernancePolicy> {
     const invalid = validateGovernancePolicy(input);
     if (invalid) return fail(invalid, 400);
-    return ok(this.db.upsertGovernancePolicy(input, Date.now()));
+    const policy = this.db.upsertGovernancePolicy(input, Date.now());
+    this.hub.refreshBackgroundPolicies?.();
+    return ok(policy);
   }
 
   deleteGovernancePolicy(policyId: string): ServiceResult<{ deleted: true }> {
     if (policyId.startsWith("builtin:")) return fail("built-in policies cannot be deleted", 409);
-    return this.db.deleteGovernancePolicy(policyId) ? ok({ deleted: true }) : fail("policy not found", 404);
+    if (!this.db.deleteGovernancePolicy(policyId)) return fail("policy not found", 404);
+    this.hub.refreshBackgroundPolicies?.();
+    return ok({ deleted: true });
   }
 
   private recordGovernanceAudit(
@@ -25558,10 +25594,14 @@ export class SessionsService {
       ...(payload.async ? { async: true } : {}),
       ...(payload.async && payload.occurrenceId ? { recoveryId: payload.occurrenceId } : {}),
     } : null;
+    const disconnected = payload.kind === "permission_request" && payload.purpose !== "authentication" &&
+      payload.disconnectedPolicy && this.db.isBackgroundRunner?.(head.runnerId) &&
+      runnerSupportsProtocol(this.db.getRunner(head.runnerId)?.protocolVersion, "backgroundApprovalPolicies")
+      ? payload.disconnectedPolicy : undefined;
     const permissionDecision = payload.kind === "permission_request" ? (() => {
       const approval = incomingRequest!;
       const escalatedBy = reviewerForAudit(payload.context?.escalatedBy);
-      const policyDecision = approval.kind === "authentication"
+      const policyDecision = disconnected || approval.kind === "authentication"
         ? { effect: "ask" as const, policy: null, matchedPolicyIds: [] }
         : evaluateApprovalPolicies(
             {
@@ -25757,6 +25797,8 @@ export class SessionsService {
 
     if (payload.kind === "permission_request") {
       const approval = incomingRequest!;
+      // Already resolved by this provider occurrence. Never answer a reused request id.
+      if (disconnected === "settled") return;
       const { escalatedBy, policyDecision, policyOption, effectiveEffect } = permissionDecision!;
       if (escalatedBy) {
         this.recordGovernanceAudit(
