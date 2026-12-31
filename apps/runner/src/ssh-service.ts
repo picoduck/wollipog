@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
@@ -107,6 +107,13 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
     // Complete partial installs and interrupted uninstalls even without the unit.
     host.removeFile(token);
     host.removeFile(last);
+    // ServiceHost.writeFile stages before rename. A crash can leave a private
+    // copy behind. Only unlink its exact staging names inside this checked box.
+    if (host.exists(dir)) {
+      for (const name of readdirSync(dir)) {
+        if (/^token\.tmp-\d+$/u.test(name)) host.removeFile(join(dir, name));
+      }
+    }
     if (installed !== null) host.removeFile(file);
     if ((await ctl("daemon-reload")).code !== 0) return fail("reload-failed");
     return absent;

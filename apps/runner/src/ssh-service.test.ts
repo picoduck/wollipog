@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync } from "@wollipog/test-support/bounded-child-process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -168,9 +168,13 @@ test("uninstall completes interrupted removal and retries a failed manager reloa
   const { token, unit, run, refuse, calls } = fixture(t);
   assert.equal((await run("install")).ok, true);
   rmSync(unit);
+  writeFileSync(token + ".tmp-999", "fixture-secret", { mode: 0o600 });
+  writeFileSync(token + ".unrelated", "preserve", { mode: 0o600 });
   refuse("daemon-reload");
   assert.deepEqual(await run("uninstall"), { ok: false, reason: "reload-failed" });
   assert.equal(existsSync(token), false);
+  assert.equal(existsSync(token + ".tmp-999"), false);
+  assert.equal(existsSync(token + ".unrelated"), true);
   calls.length = 0;
   refuse("");
   assert.equal((await run("uninstall")).ok, true);
