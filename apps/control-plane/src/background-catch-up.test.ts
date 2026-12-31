@@ -248,6 +248,32 @@ test("negotiated history resumes after a mid-page disconnect and matches uninter
   assert.deepEqual(await run(true), await run(false));
 });
 
+test("a budget crossed offline produces one input alert even when registration parks the card before the runner notice", t => {
+  const { db, hub, svc, pushes } = fixture();
+  t.after(() => db.close());
+  const socket = { send() {} };
+  const running = { ...base, config: { costBudgetUsd: 1 } };
+  const idle = { ...running, status: "idle" as const, costUsd: 1.25 };
+  hub.attachRunner("r", socket, PROTOCOL_VERSION);
+  svc.hydrateRunnerSessions("r", [running]);
+  db.updateSessionCostBudget(base.id, 1, Date.now());
+  for (let attempt = 0; attempt < 2; attempt++) {
+    hub.detachRunner("r", socket);
+    hub.attachRunner("r", socket, PROTOCOL_VERSION);
+    svc.hydrateRunnerSessions("r", [idle]);
+    const parked = db.getSession(base.id)?.pendingApproval;
+    assert.equal(parked?.kind, "cost_budget");
+    svc.onGovernanceTripped("r", { type: "governance_tripped", sessionId: base.id,
+      tripId: "cost", kind: "cost_budget", threshold: 1, observed: 1.25 });
+    svc.applySessionRuntimeUpdates("r", [idle]);
+    const session = db.getSession(base.id)!;
+    assert.equal(session.status, "input_required");
+    assert.equal(session.pendingApproval?.runnerGuardrail?.tripId, "cost");
+    assert.equal(session.pendingApproval?.requestId, parked?.requestId);
+    assert.deepEqual(pushes, ["Offline needs your input"]);
+  }
+});
+
 test("full background inventory matches live delivery after overflow, restart and repeated replay", async t => {
   const ids = ["one", "two", "three"];
   const payloads: SessionEventPayload[] = [

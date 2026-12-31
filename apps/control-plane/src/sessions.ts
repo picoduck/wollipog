@@ -26516,6 +26516,9 @@ export class SessionsService {
       const chunk = snapshots.slice(offset, offset + 32).map(s =>
         catchUp && s.pendingApproval ? this.backgroundAnswers.project(runnerId, s) : s);
       const existingById = new Map<string, SessionView | null>();
+      // Applying usage can create a control-plane card even when the incoming
+      // snapshot has no request and its busy status has not changed.
+      const parked = new Set<string>();
       const supportsRetirementProof = runnerSupportsProtocol(
         this.runnerProtocolVersion(runnerId),
         "campaignProviderRetirementProof",
@@ -26605,7 +26608,7 @@ export class SessionsService {
                   this.hub.sessionEventsReset(snap.id, this.db.listEvents(snap.id), reset.eventEpoch ?? 0);
                   if (snap.seq > 0) this.rehydrate.add(snap.id);
                 }
-                this.gateOnPolicy(snap.id, now);
+                if (this.gateOnPolicy(snap.id, now)) parked.add(snap.id);
                 this.restorePendingWorkflowDecisionCards(snap.id);
                 // Policy evaluation can create new work after admission. Keep the original
                 // post-update delivery path, with its own FULL writes, for that fresh work.
@@ -26698,7 +26701,7 @@ export class SessionsService {
         // A provisional disconnect clears projected cards while durable policy state survives.
         // Hydration is the settle-like moment that re-derives guardrails and restores typed cards.
         // gateOnPolicy is idempotent and no-ops when a runner card holds the slot or nothing is tripped.
-        this.gateOnPolicy(snap.id, now);
+        if (this.gateOnPolicy(snap.id, now)) parked.add(snap.id);
         this.restorePendingWorkflowDecisionCards(snap.id);
         this.deliverHeldWorkflowDecisionResumes(snap.id, now);
         this.deliverHeldRestartNotices(snap.id, now);
@@ -26713,7 +26716,8 @@ export class SessionsService {
         this.settleCampaignUsage(snap.id);
         const before = existingById.get(snap.id);
         if (catchUp && before?.runnerId === runnerId && !before.archived && !this.db.isTombstoned(snap.id) &&
-            (before.status !== snap.status || before.pendingApproval?.occurrenceId !== snap.pendingApproval?.occurrenceId)) {
+            (parked.has(snap.id) || before.status !== snap.status ||
+              before.pendingApproval?.occurrenceId !== snap.pendingApproval?.occurrenceId)) {
           this.notifyTransition(before, snap.id);
         }
       }
