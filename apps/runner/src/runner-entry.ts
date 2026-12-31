@@ -1,4 +1,5 @@
 export type RunnerEntryMode =
+  | "--ssh-service"
   | "--state-doctor"
   | "--policy-hook"
   | "--agent-control-mcp"
@@ -8,6 +9,7 @@ export type RunnerEntryMode =
   | "daemon";
 
 const INTERNAL_MODES = new Set<RunnerEntryMode>([
+  "--ssh-service",
   "--state-doctor",
   "--policy-hook",
   "--agent-control-mcp",

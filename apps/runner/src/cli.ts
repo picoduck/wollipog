@@ -12,7 +12,12 @@ import { resolveRunnerEntry } from "./runner-entry.js";
 
 const entry = resolveRunnerEntry(process.argv);
 
-if (entry.mode === "--state-doctor") {
+if (entry.mode === "--ssh-service") {
+  void import("./ssh-service.js").then(m => m.sshServiceMain(process.argv.slice(entry.modeIndex + 1))).catch(() => {
+    console.log(JSON.stringify({ ok: false, reason: "service-error" }));
+    process.exitCode = 1;
+  });
+} else if (entry.mode === "--state-doctor") {
   void import("./state-doctor.js").then((m) => m.runStateDoctor(process.argv)).catch((error) => {
     console.error(`[state-doctor] ${error instanceof Error ? error.message : String(error)}`);
     process.exitCode = 1;
