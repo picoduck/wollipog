@@ -3029,11 +3029,14 @@ CREATE INDEX IF NOT EXISTS idx_usage_session_suggestions_spent ON usage_session_
 
 -- While a replaced history is read again: what is known of the session's turns and the new log has not shown yet (#5539).
 -- Up to where that log went when it came, its turns are that usage until it is used up, and new from there. Cache
--- tokens are those of records priced by rate, NULL if not all are known.
+-- tokens are those of records priced by rate, NULL if not all are known. Input tokens are NULL once something new
+-- was read: all of it is new from there, but a running request may still have been shown before. An event read once
+-- more, as after a clear, uses up nothing: used_seq is the last one that did.
 CREATE TABLE IF NOT EXISTS usage_session_replay (
   session_id    TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
   through_seq   INTEGER NOT NULL,
-  input_tokens  INTEGER NOT NULL,
+  used_seq      INTEGER NOT NULL,
+  input_tokens  INTEGER,
   output_tokens INTEGER NOT NULL,
   cache_tokens  INTEGER
 ) WITHOUT ROWID;
@@ -5168,7 +5171,7 @@ const USAGE_LEDGER_V103_COLUMNS = [
 const USAGE_LEDGER_ACCUMULATE_SQL = USAGE_LEDGER_V103_COLUMNS
   .map((column) => `${column}=${column}+excluded.${column}`).join(",\n                     ");
 /** Known usage a replaced history has not shown again yet (#5539). */
-type ReplayedUsage = { input: number; output: number; cache: number | null };
+type ReplayedUsage = { input: number | null; output: number; cache: number | null };
 /** `usage_session_rate_priced` columns, in `RATE_PRICED_USAGE_BUCKETS` order. */
 const RATE_PRICED_COLUMNS = [
   "input_tokens", "net_input_tokens", "output_tokens", "cached_input_tokens", "cache_creation_tokens", "reasoning_tokens",
@@ -18519,7 +18522,7 @@ export class ControlPlaneDb {
   private replayUsageInTransaction(sessionId: string, receivedSeq = 0): void {
     const suggestions = this.sessionSuggestionUsage(sessionId);
     this.stmt(`INSERT OR REPLACE INTO usage_session_replay
-      SELECT u.session_id, MAX(?, s.runner_history_tail_seq), MAX(0, u.input_tokens-?), MAX(0, u.output_tokens-?),
+      SELECT u.session_id, MAX(?, s.runner_history_tail_seq), 0, MAX(0, u.input_tokens-?), MAX(0, u.output_tokens-?),
         CASE u.rate_priced_status WHEN 0 THEN (SELECT COALESCE(SUM(cached_input_tokens+cache_creation_tokens), 0) FROM usage_session_rate_priced WHERE session_id=u.session_id) END
       FROM usage_session_state u JOIN sessions s ON s.id=u.session_id WHERE u.session_id=?`)
       .run(receivedSeq, suggestions.tokensIn, suggestions.tokensOut, sessionId);
@@ -18537,14 +18540,14 @@ export class ControlPlaneDb {
   /** What a replaced history shows with this event (#5539): usage already counted, or something new. In doubt it was
    * counted: the next cumulative snapshot adds what is missing. An event that a snapshot covers uses up what is known
    * like any other. Nothing tells whether a running request was shown before, so only its settlement is new usage. */
-  private replayedUsageInTransaction(sessionId: string, payload: TokenUsagePayload, left: ReplayedUsage): "counted" | "shown" | "new" {
+  private replayedUsageInTransaction(sessionId: string, payload: TokenUsagePayload, runnerSeq: number, left: ReplayedUsage): "counted" | "shown" | "new" {
     if (payload.liveUsage === "provisional") return left.input || left.output || left.cache ? "counted" : "shown";
     const inputTokens = ControlPlaneDb.usageToken(payload.inputTokens), outputTokens = ControlPlaneDb.usageToken(payload.outputTokens);
-    if (!ControlPlaneDb.accruesUsage(payload)) return "new";
+    if (left.input === null || !ControlPlaneDb.accruesUsage(payload)) return "new";
     const rated = ratePricedUsageRecord(payload), cacheTokens = rated ? rated.cachedInputTokens + rated.cacheCreationInputTokens : 0;
     if (!left.input && !left.output && (inputTokens || outputTokens || (cacheTokens && left.cache === 0))) return "new";
-    this.stmt(`UPDATE usage_session_replay SET input_tokens=MAX(0, input_tokens-?), output_tokens=MAX(0, output_tokens-?),
-      cache_tokens=MAX(0, cache_tokens-?) WHERE session_id=?`).run(inputTokens, outputTokens, cacheTokens, sessionId);
+    this.stmt(`UPDATE usage_session_replay SET used_seq=?, input_tokens=MAX(0, input_tokens-?), output_tokens=MAX(0, output_tokens-?),
+      cache_tokens=MAX(0, cache_tokens-?) WHERE session_id=?`).run(runnerSeq, inputTokens, outputTokens, cacheTokens, sessionId);
     return "counted";
   }
 
@@ -18597,15 +18600,15 @@ export class ControlPlaneDb {
       }
       const replay = payload.kind === "token_usage"
         ? this.stmt(`SELECT input_tokens AS input, output_tokens AS output, cache_tokens AS cache
-            FROM usage_session_replay WHERE session_id=? AND through_seq>=?`).get(sessionId, source.runnerSeq) as ReplayedUsage | undefined
+            FROM usage_session_replay WHERE session_id=? AND through_seq>=? AND used_seq<?`).get(sessionId, source.runnerSeq, source.runnerSeq) as ReplayedUsage | undefined
         : undefined;
-      if (replay) replayed = this.replayedUsageInTransaction(sessionId, payload as TokenUsagePayload, replay);
+      if (replay) replayed = this.replayedUsageInTransaction(sessionId, payload as TokenUsagePayload, source.runnerSeq, replay);
       if (source.runnerSeq <= state.covered_through_seq) return false;
     }
     let real = false;
     const closesLiveUsage = payload.kind === "token_usage" && payload.liveUsage === "settled";
     const accrues = payload.kind === "token_usage" && ControlPlaneDb.accruesUsage(payload);
-    if (accrues && replayed === "new") this.stmt("DELETE FROM usage_session_replay WHERE session_id=?").run(sessionId);
+    if (accrues && replayed === "new") this.stmt("UPDATE usage_session_replay SET input_tokens=NULL, cache_tokens=NULL WHERE session_id=?").run(sessionId);
     if (payload.kind === "token_usage" && payload.liveUsage !== undefined) {
       // Live Claude usage (#3086). A provisional request is shown, rate-priced, but never accrued:
       // the checkpoint or republished record that closes its window accounts the same request. One read again

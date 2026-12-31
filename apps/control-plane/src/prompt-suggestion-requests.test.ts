@@ -2310,6 +2310,62 @@ test("a database from before suggestions reads a replaced history like any other
   });
 });
 
+test("a new turn in a replaced history ends nothing: a running request after it still waits for its settlement", () => {
+  const usage = (inputTokens: number, liveUsage: "provisional" | "settled", extra = {}) => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0, liveUsage, ...extra }) as SessionEventPayload;
+  const old = usage(10, "settled", { costUsd: 0.01 }), open = usage(20, "provisional"), closed = usage(20, "settled", { costUsd: 0.02 });
+  const paid = usage(0, "settled", { costUsd: 0.02 });
+  // Beyond the end that was known, a running request is new. After a new turn, so is a record with a cost only.
+  for (const [end, payload, waits] of [[4, open, true], [3, open, false], [4, paid, false]] as const) {
+    const { h, page, look, close } = sharedDay();
+    const label = `${(payload as { liveUsage?: string }).liveUsage} at 4 of ${end}`;
+    try {
+      h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
+      h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running", config: { model: "rated" }, ratePricedUsage: [] }, NOW);
+      page("t", 1, old);
+      assert.equal(h.db.reconcileRunnerHistory("t", 21, end)!.reset, true);
+      [old, open, closed].forEach((one, index) => page("t", index + 1, one, NOW, 21));
+      h.svc.onSessionEvent("s", ratedSuggestion(960, NOW), 1, NOW, "r");
+      assert.deepEqual(look(), [0.99, 0.96, null], label);
+      page("t", 4, payload, NOW, 21);
+      h.svc.onPromptSuggestionReady("r", "s", "t1", false);
+      assert.deepEqual(h.asked(), [], `${label}: the whole total refuses the next suggestion`);
+      assert.deepEqual([near9(h.db.ownerLiveCostUsd(h.local.organizationId, h.local.userId, NOW)), ...look()],
+        payload === open ? [0.02, 0.99, waits ? 0.96 : 0, waits ? null : "daily_budget"] : [0, 1.01, 0, "daily_budget"], label);
+      if (payload !== open) continue;
+      page("t", 5, closed, NOW, 21);
+      assert.deepEqual([near9(h.db.getSession("t")!.costUsd), ...look()], [0.05, 1.01, 0, "daily_budget"], label);
+    } finally { close(); }
+  }
+});
+
+test("a replaced history cleared while it is read again uses up nothing twice", () => {
+  const usage = (inputTokens: number) => ({ kind: "token_usage", model: "rated", inputTokens, outputTokens: 0, liveUsage: "settled", costUsd: inputTokens / 1_000 }) as SessionEventPayload;
+  const log = [10, 20, 5, 7].map(usage), costs = [0, 0.01, 0.03, 0.035, 0.042];
+  // How many of them were counted before, and how far the new history was read when it was cleared.
+  for (const known of [1, 2, 3]) for (const stops of [[1], [2], [3], [4], [1, 1], [2, 1], [3, 2]]) {
+    const { h, page, look, close } = sharedDay();
+    const label = `${known} counted, cleared after ${stops}`;
+    try {
+      h.db.raw().prepare("UPDATE sessions SET driver='claude-code' WHERE id='t'").run();
+      h.db.updateSessionFromSnapshot("t", { ...SNAPSHOT, id: "t", driver: "claude-code", status: "running", config: { model: "rated" }, ratePricedUsage: [] }, NOW);
+      const read = (count: number, epoch: number) => log.slice(0, count).forEach((one, index) => page("t", index + 1, one, NOW, epoch));
+      read(known, 20);
+      h.svc.onSessionEvent("s", ratedSuggestion(100, NOW), 1, NOW, "r");
+      assert.equal(h.db.reconcileRunnerHistory("t", 21, 4)!.reset, true);
+      for (const stop of stops) {
+        read(stop, 21);
+        h.db.clearSessionEvents("t");
+        h.db.reconcileRunnerHistory("t", 21, 4);
+      }
+      read(known, 21);
+      const counted = Math.max(known, ...stops);
+      assert.deepEqual([near9(h.db.getSession("t")!.costUsd), look()[1]], [costs[counted], counted > known ? 0 : 0.1], label);
+      for (let seq = known + 1; seq <= 4; seq++) page("t", seq, log[seq - 1]!, NOW, 21);
+      assert.deepEqual([near9(h.db.getSession("t")!.costUsd), look()[1]], [0.042, 0], label);
+    } finally { close(); }
+  }
+});
+
 test("a request shown live is not new again in a replaced history after a snapshot cleared it", () => {
   const open = { kind: "token_usage", model: "rated", inputTokens: 20, outputTokens: 0, liveUsage: "provisional" } as SessionEventPayload;
   const { h, page, look, close } = sharedDay();
