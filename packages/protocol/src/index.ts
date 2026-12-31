@@ -666,6 +666,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * older peer, which would count that usage as part of a turn. */
   promptSuggestionRequests: 450,
   backgroundSshLifecycle: 454,
+  sshModeChange: 456,
   backgroundSessionCatchUp: 455,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
@@ -4020,6 +4021,9 @@ export type BoxStatus = "bootstrapping" | "deploying" | "online" | "offline" | "
  * tunnel) it appears in the runner list under `runnerId`, so the UI correlates the two by id.
  */
 export interface BoxView {
+  disconnectMode?: "service" | "until_reboot" | "supervised";
+  disconnectReason?: string;
+  modeChange?: "waiting" | "changing";
   background?: boolean;
   connectionNotice?: string;
   boxId: string;
@@ -13308,7 +13312,7 @@ export type ControlPlaneToRunner =
   | { type: "worktree_refusal_ack"; sessionId: string; refusalId: string }
   | { type: "provider_baseline_authorization_result"; requestId: string; allowed: boolean }
   | RunnerProcessingAckMessage
-  | { type: "ssh_work_probe"; requestId: string }
+  | { type: "ssh_work_probe"; requestId: string; modeChange?: true }
   | AssistantCredentialRegisteredMessage
   | AssistantCredentialRevokedMessage
   | { type: "media_review_stop"; request: import("./media-active-stop.js").MediaActiveStopRequest }

@@ -533,7 +533,9 @@ if (sshState && runner) {
     createdAt: 1, deployedVersion: "0.42.0+fixture", triple: "x86_64-pc-windows-msvc",
     ...(sshState === "legacy" ? { runnerDataLayout: "legacy" as const, legacyDataAccountStatus: "unclaimed" as const } : {}),
   };
-  if (fixtureParams.has("background")) {
+  if (fixtureParams.has("background") || fixtureParams.has("supervised")) {
+    box.disconnectMode = fixtureParams.has("untilReboot") ? "until_reboot" : box.background ? "service" : "supervised";
+    if (fixtureParams.has("waiting")) box.modeChange = "waiting";
     runner.os = "linux";
     box.triple = "x86_64-unknown-linux-gnu";
   }
@@ -1119,6 +1121,13 @@ const client = {
     return { version: agent.version };
   },
   rediscover: async () => ({ ok: true as const }),
+  changeDisconnectMode: async (_boxId: string, _background: boolean, when: "now" | "idle" | "cancel") => {
+    if (!box) throw new Error("Missing SSH fixture");
+    if (when === "now" && busyMachine) throw new ApiError("Wait for work to finish or choose When Idle.", 409);
+    box.modeChange = when === "idle" ? "waiting" : undefined;
+    socket?.push({ type: "box_upsert", box: structuredClone(box) });
+    return { ok: true as const };
+  },
   restartBoxRunner: async (_boxId: string, force = false) => {
     if (!force && fixtureParams.has("unansweredProbe")) {
       throw new ApiError("Work status unknown", 409, "BOX_HAS_ACTIVE_SESSIONS", { workUnknown: true });

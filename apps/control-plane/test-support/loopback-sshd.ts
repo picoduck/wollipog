@@ -56,7 +56,7 @@ PermitUserRC no
 PermitTTY no
 AllowAgentForwarding no
 AllowStreamLocalForwarding ${allowForwarding ? "remote" : "no"}
-SetEnv HOME=${dir} ZDOTDIR=${dir}
+SetEnv HOME=${dir} ZDOTDIR=${dir} XDG_RUNTIME_DIR=${dir} DBUS_SESSION_BUS_ADDRESS=unix:path=${dir}/no-bus
 ForceCommand cd ${dir} && exec /bin/sh -c "$SSH_ORIGINAL_COMMAND"
 `);
   const knownHosts = join(dir, "known_hosts");

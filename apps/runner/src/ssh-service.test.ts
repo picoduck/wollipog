@@ -68,6 +68,16 @@ function fixture(t: TestContext) {
   return { home, unit, source, token, dir, host, calls, writes, run, refuse: (name: string) => { refuse = name; } };
 }
 
+test("a previously adopted account uses its owner-aware home root without adopting twice", linux, async t => {
+  const { host, unit } = fixture(t);
+  const installed = await runSshService(host, "/bin/bash", ["install", box, credential, "ssh-tunnel", credential,
+    "--adopted", Buffer.from("home:.").toString("base64url")]);
+  assert.ok(installed.ok);
+  const contents = readFileSync(unit, "utf8");
+  assert.ok(contents.includes("--data-dir' '" + host.home + "/.agent-manager'"));
+  assert.doesNotMatch(contents, /--adopt-legacy-data-dir/);
+});
+
 test("private SSH service uses the stable tunnel and reports its credential identity", linux, async t => {
   const { host, unit, run } = fixture(t);
   const installed = await runSshService(host, "/bin/bash", ["install", box, credential, "ssh-tunnel"]);

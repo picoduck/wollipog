@@ -315,6 +315,17 @@ function adoptionDb(): ControlPlaneDb {
   return db;
 }
 
+test("shared legacy data cannot be moved or queued before adoption", async () => {
+  const db = adoptionDb();
+  const orchestrator = adoptionOrchestrator(db);
+  for (const when of ["now", "idle"] as const) {
+    assert.match(await orchestrator.changeMode("box-0123abcd", true, when) ?? "", /Adopt/);
+    assert.equal(db.sshChange("box-0123abcd"), null);
+  }
+  await orchestrator.shutdown();
+  db.close();
+});
+
 function adoptionOrchestrator(
   db: ControlPlaneDb,
   stopManagedChild?: (child: ChildProcess) => Promise<void>,
@@ -1108,6 +1119,7 @@ test("background setup reserves ownership before install and only falls back on 
     });
     const harness = orchestrator as unknown as BinaryHarness & BootstrapHarness & {
       deployTokenFile(): Promise<void>;
+      joinService(cfg: NonNullable<ReturnType<typeof db.getBoxConfig>>, runtime: TestRuntime, epoch: number): Promise<void>;
       launch(...args: unknown[]): void;
     };
     const runtime = {
@@ -1126,7 +1138,7 @@ test("background setup reserves ownership before install and only falls back on 
     writeFileSync(join(dir, "ssh"), `#!/bin/sh
 for arg do command=$arg; done
 case "$command" in
-  *--version*) echo ssh-tunnel-v2 ;;
+  *--version*) echo ssh-auto-v1 ;;
   *"--ssh-service status"*) echo '{"ok":true,"installed":false,"running":false}' ;;
   *"--ssh-service install"*)
     case ${outcome} in
@@ -1147,14 +1159,24 @@ esac
     if (outcome === "refused") {
       assert.equal(launches[0]![7], undefined);
       orchestrator.onRunnerRegistered(id, runtime.activeCredentialId!);
-      assert.match(db.getBox(id)?.connectionNotice ?? "", /linger-refused/);
+      assert.match(db.getBox(id)?.connectionNotice ?? "", /run after logout/);
       assert.equal(db.getBox(id)?.lastError, null);
       orchestrator.onRunnerDisconnected(id);
       assert.equal(db.getBox(id)?.status, "offline");
       assert.equal(db.getBox(id)?.lastError, null);
       assert.equal(db.getBox(id)?.connectionNotice, undefined);
-    } else if (outcome === "installed") assert.ok(Array.isArray(launches[0]![7]));
-    else assert.equal(db.getBox(id)?.status, "failed");
+    } else if (outcome === "installed") {
+      assert.ok(Array.isArray(launches[0]![7]));
+      const cfg = db.getBoxConfig(id)!;
+      const binding = cfg.service!;
+      assert.equal(binding.installing, undefined);
+      // An update started after a lost install response joins the trial build.
+      // Starting it must preserve both the rollback digest and the pending trial.
+      const candidate = "b".repeat(64);
+      db.bindBackgroundService(id, { ...binding, installing: true, candidate });
+      await harness.joinService({ ...cfg, service: { ...binding, installing: true, sha256: candidate } }, runtime, 1);
+      assert.deepEqual(db.getBoxConfig(id)?.service, { ...binding, candidate });
+    } else assert.equal(db.getBox(id)?.status, "failed");
     await orchestrator.shutdown();
     db.close();
   }

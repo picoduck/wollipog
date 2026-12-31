@@ -14,9 +14,36 @@ The service upgrader still enforces its independent fresh-discovery baseline and
 an online transport alone does not certify an upgrade. Conservative legacy updater facts remain
 available for older peers.
 
-## Default policy: supervised tunnel mode
+## When Disconnected
 
-By default, an SSH-managed box runs in **supervised tunnel mode**. The control plane owns one local
+Open **Machines** and select the SSH machine. New connections try a Linux user service
+automatically. No administrator access or public runner address is required. The machine
+page shows what happens if the SSH tunnel closes or you quit Wollipog.
+
+- **Keeps Running** means the runner continues working without a connection. It starts
+  again after a reboot. Rebooting interrupts a running turn.
+- **Keeps Running Until Reboot** means work continues while disconnected but the runner
+  needs a new connection after reboot. This label is reserved for machines reporting that capability.
+- **Stops With Control Plane** means the SSH connection owns the runner. Check the reason
+  on the machine page. Update an older runner or adopt shared data first if prompted.
+  If the user service or private forwarding is unavailable, you can keep using this mode.
+
+Existing machines keep their setup. To switch, select **Keep Running When Disconnected**
+or **Stop With Control Plane**, then **Change Now** or **When Idle**. A scheduled change
+survives restarting Wollipog. Close open terminals and agent TUIs, finish signing in
+and wait for work to finish. Sessions that cannot resume need to be stopped first.
+Choose **Cancel Change** before the runner restarts to cancel the scheduled change.
+The runner restarts once, using the same sessions, history and worktrees. A missing
+agent or sign-in restores the previous setup and appears on the machine page.
+
+Use **Reconnect** to restore the tunnel to a background runner without interrupting it.
+**Restart Runner** interrupts active work. To test, start a long turn and quit Wollipog.
+Reopen it after the turn finishes and check the transcript. To check startup after a
+planned reboot, reconnect to the machine and check its status and earlier history.
+
+## Supervised tunnel mode
+
+A machine marked **Stops With Control Plane** runs in supervised tunnel mode. The control plane owns one local
 `ssh` child per box. That process creates the reverse tunnel and executes the runner as its remote
 command. The runner therefore lives exactly as long as that SSH connection:
 
@@ -182,19 +209,16 @@ The local artifact cache keeps the current release and one previous known-good r
 release directories are pruned only after a successful current resolution. Explicit staged builds
 are outside this managed retention policy.
 
-## Opt-in Linux background service
+## Linux background service
 
-Set `WOLLIPOG_BACKGROUND_SSH=1` on a test control plane before adding a new Linux machine
-with the default home workspace. The default is off. Existing machines and custom workspace
-launches stay connection-tied. Removing the setting stops new installations. It does not change
-ownership of a service already installed. Each service belongs to one machine and one control
+Each service belongs to one machine and one control
 plane. The service uses the private tunnel above and needs no public address or project config.
 
-The control plane verifies the binary and probes `--version --background-ssh` before sending
-service commands. New installations require `ssh-tunnel-v2`. Older builds return an earlier
+The control plane verifies the binary and probes `--version --background-ssh --automatic` before sending
+service commands. New installations require `ssh-auto-v1`. Older builds return an earlier
 marker or their ordinary version and keep the supervised launch.
 A refused user manager, delegation or lingering check during setup also retains that launch.
-Check Connection Details for the reason. An uncertain installation stays reserved for inspection.
+Check When Disconnected for the reason. An uncertain installation stays reserved for inspection.
 One nullable machine field binds the full deployment digest, credential ID and port. While bound,
 the old SSH port field holds zero, which OpenSSH refuses even on an older dashboard's forced
 reconnect. Use a current dashboard for these machines.

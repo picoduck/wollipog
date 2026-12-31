@@ -9,10 +9,8 @@
  * The runner dials the tunnel and registers via the normal `/runner` path, so a box is just a
  * runner with a persisted SSH config. The orchestrator only owns the SSH process + box status.
  *
- * Shipped supervised-tunnel scope: Unix-like targets; the runner process lifetime equals the SSH
- * session. Persisted provider sessions can hydrate/resume after reconnect, but active work does not
- * continue while disconnected. Auth: non-interactive SSH (agent/passwordless keys). See
- * docs/ssh-runner-lifecycle.md for the gated durable-service design.
+ * On eligible Linux machines the SSH child owns only the tunnel to a user service. Other
+ * machines retain supervised launch until explicitly moved. See docs/ssh-runner-lifecycle.md.
  */
 
 import { spawn, execFile, type ChildProcess } from "node:child_process";
@@ -39,7 +37,7 @@ import type { BoxConfig, ControlPlaneDb } from "./db.js";
 import { readCompatibleEnv, type Environment } from "./env-compat.js";
 import type { Hub } from "./hub.js";
 import { localSshSupportsStdinNull, SSH_BASE_OPTS, SSH_TEARDOWN_TIMEOUT_MS, sshLaunchDiagnostic, supervisedSshCommand } from "./ssh-runner-launch.js";
-import { backgroundTunnel, checkInstalledService, checkServiceBinary, checkServiceSupport, CredentialRejected, serviceCommand, serviceState, ServiceUnavailable } from "./background-ssh.js";
+import { backgroundTunnel, checkInstalledService, checkServiceBinary, checkServiceSupport, CredentialRejected, serviceCommand, serviceState, ServiceTransportError, ServiceUnavailable } from "./background-ssh.js";
 import { privateTunnelFailure } from "./ssh-runner-launch.js";
 import { runnerHarnessReadiness } from "./host-admin-route.js";
 
@@ -1073,6 +1071,7 @@ function downloadFollowingRedirects(
 /* ----------------------------- orchestrator ----------------------------- */
 
 interface BoxRuntime {
+  restoredBaseline?: ReturnType<typeof runnerHarnessReadiness>;
   serviceNotice?: string;
   trial?: { digest: string; timer: ReturnType<typeof setTimeout> };
   privateTunnel?: boolean;
@@ -1102,6 +1101,7 @@ interface BoxRuntime {
   readiness?: {
     baseline: ReturnType<typeof runnerHarnessReadiness> | null;
     registered: boolean;
+    regression?: { timer: NodeJS.Timeout; reason: string };
     timer: ReturnType<typeof setTimeout>;
   };
 }
@@ -1299,7 +1299,10 @@ export class BoxOrchestrator {
   /** Re-bootstrap persisted boxes on control-plane startup. */
   rehydrate(): void {
     for (const cfg of this.deps.db.listBoxConfigs()) {
+      if (cfg.service?.transition) this.deps.hub.fenceSshLaunches(cfg.runnerId, true);
       if (cfg.autoReconnect) this.start(cfg);
+      const ticket = this.deps.db.sshChange(cfg.boxId);
+      if (ticket) this.watchIdle(cfg.boxId, ticket);
     }
   }
 
@@ -1309,9 +1312,7 @@ export class BoxOrchestrator {
     if (!cfg) return;
     if (this.deps.backgroundSsh && !cfg.service && cfg.runnerDataDir && !cfg.deployedVersion) {
       const rt = this.runtimeFor(boxId);
-      if (cfg.workspaces.length === 1 && cfg.workspaces[0]?.id === "home" && cfg.workspaces[0].path === ".") {
-        rt.installingService = true;
-      } else rt.fallback = "Custom SSH workspaces require a connection-tied runner.";
+      rt.installingService = true;
     }
     this.start(cfg);
   }
@@ -1319,7 +1320,7 @@ export class BoxOrchestrator {
   reconnect(boxId: string, reviewed?: PreparedRunnerUpdate): Promise<ManagedBoxReconnectResult> {
     const cfg = this.deps.db.getBoxConfig(boxId);
     if (!cfg) return Promise.resolve("not_found");
-    if (this.runtimes.get(boxId)?.serviceOperation || this.runtimes.get(boxId)?.trial ||
+    if (cfg.service?.transition || this.runtimes.get(boxId)?.serviceOperation || this.runtimes.get(boxId)?.trial ||
         (reviewed && cfg.service)) return Promise.resolve("in_progress");
     const accountKey = managedBoxSshAccountKey(cfg);
     const pendingAdoption = this.pendingLegacyAccountAdoption(cfg);
@@ -1478,6 +1479,139 @@ export class BoxOrchestrator {
     return result === "not_found" ? "superseded" : result;
   }
 
+  private readonly idleTimers = new Map<string, NodeJS.Timeout>();
+
+  private watchIdle(id: string, ticket: string) {
+    const { db } = this.deps;
+    if (this.stopping || db.sshChange(id) !== ticket) return;
+    const timer = setTimeout(async () => {
+      this.idleTimers.delete(id);
+      if (this.stopping || db.sshChange(id) !== ticket) return;
+      await this.changeMode(id, !db.getBoxConfig(id)?.service, "now", ticket);
+      this.watchIdle(id, ticket);
+    }, 5000);
+    timer.unref();
+    this.idleTimers.set(id, timer);
+  }
+
+  async changeMode(id: string, background: boolean, when: "now" | "idle" | "cancel", ticket?: string) {
+    const { db, hub } = this.deps;
+    const cfg = db.getBoxConfig(id);
+    if (!cfg || this.stopping || !!cfg.service === background || cfg.service?.transition) return "Machine state changed.";
+    const queued = db.sshChange(id);
+    if (when === "cancel" && queued) {
+      clearTimeout(this.idleTimers.get(id));
+      this.idleTimers.delete(id);
+      db.queueSshChange(id, null);
+      hub.boxChanged(id);
+      return;
+    }
+    if (when === "cancel" || queued !== (ticket ?? null) || !this.canRemoveService(id) ||
+        cfg.service?.candidate || cfg.service?.replacing || this.legacyAccountOperations.has(managedBoxSshAccountKey(cfg))) {
+      return "Another machine change is in progress.";
+    }
+    if (cfg.pendingLegacyDataAdoptionEpoch || (cfg.runnerDataDir === null
+        ? cfg.legacyDataAccountStatus !== "adopted" : cfg.runnerDataDir !== managedBoxRunnerDataDir(id))) {
+      return "Adopt the shared runner data before changing this machine.";
+    }
+    if (!cfg.triple?.includes("-linux-")) return "A Linux machine is required.";
+    if (when === "idle") {
+      const key = randomUUID();
+      db.queueSshChange(id, key);
+      hub.boxChanged(id);
+      this.watchIdle(id, key);
+      return;
+    }
+    const rt = this.runtimes.get(id);
+    if (!rt?.child || !rt.activeBinarySha256 || !runnerSupportsProtocol(hub.runnerProtocolVersion(cfg.runnerId), "sshModeChange")) {
+      return "Connect and update the runner before changing this machine.";
+    }
+    const operation = this.moveIdle(cfg, rt, rt.activeBinarySha256, ticket ?? null);
+    this.lifecycleOperations.set(id, operation);
+    try { return await operation; }
+    catch (error) {
+      const reason = (error as Error).message;
+      if (db.sshChange(id) === (ticket ?? null)) {
+        if (!(error instanceof ServiceTransportError)) db.queueSshChange(id, null);
+        db.setSshReason(id, reason);
+        hub.boxChanged(id);
+      }
+      return reason;
+    } finally { this.lifecycleOperations.delete(id); }
+  }
+
+  private async moveIdle(cfg: BoxConfig, rt: BoxRuntime, sha256: string, ticket: string | null) {
+    const { db, hub } = this.deps;
+    const { boxId, runnerId, service } = cfg;
+    const epoch = rt.epoch;
+    const socket = hub.runnerConnection(runnerId);
+    const busy = () => db.listSessions({ includeArchived: true }).some(s => s.runnerId === runnerId &&
+      (s.pendingApproval || s.queued?.length || s.pendingPrompts?.some(p => p.state !== "failed") || s.backgroundWorkState === "running" ||
+        s.backgroundWorkState === "continuation_pending" || !["idle", "completed", "failed", "stopped"].includes(s.status)));
+    const wait = "Wait for work to finish or choose When Idle.";
+    const runnerIdle = async () => {
+      const requestId = randomUUID();
+      const result = await hub.requestFromRunner(runnerId, requestId, { type: "ssh_work_probe", requestId, modeChange: true }, 5000)
+        .catch(() => null);
+      return result?.type === "ssh_work_result" && result.active === false;
+    };
+    // Long-running terminals and unresumable conversations must not cause a new
+    // forwarding probe every five seconds. Recheck after the SSH round trips.
+    if (busy() || !await runnerIdle() || db.sshChange(boxId) !== ticket) return wait;
+    const path = contentAddressedRunnerPath(sha256);
+    if (!await this.remoteRunnerMatches(cfg, sha256)) throw new ServiceTransportError("Cannot verify the running binary.");
+    if (service) await checkInstalledService(cfg, path);
+    else await checkServiceSupport(cfg, path, this.deps.cpPort);
+    const stamp = hub.dispatchStamp(runnerId);
+    if (!await runnerIdle()) return wait;
+    const runner = db.getRunner(runnerId);
+    const changed = () => !socket || hub.runnerConnection(runnerId) !== socket || !this.live(rt, epoch) ||
+      !rt.child || rt.activeBinarySha256 !== sha256 || db.sshChange(boxId) !== ticket ||
+      stamp !== hub.dispatchStamp(runnerId) || busy();
+    if (!runner?.agentsRefreshed || runner.status !== "online" || changed()) return wait;
+
+    // Fence dispatch in the same turn as the idle decision. The durable service binding
+    // then owns recovery, even if the control plane dies before the SSH command returns.
+    hub.fenceSshLaunches(runnerId, true);
+    try {
+      if (service) {
+        db.bindBackgroundService(boxId, { ...service, transition: "remove" });
+      } else {
+        const baseline = runnerHarnessReadiness(runner);
+        const secret = this.deps.issueCredential(runnerId);
+        await this.deployTokenFile(cfg, secret);
+        if (changed()) return wait;
+        db.bindBackgroundService(boxId, { lifecycle: true, port: cfg.sshPort, sha256,
+          credentialId: secret.credential.credentialId, baseline, transition: "verify" });
+      }
+      rt.fallback = undefined;
+      this.setStatus(boxId, "deploying");
+      const result = await this.reconnectOnce(boxId);
+      if (result === "stop_failed") {
+        // No service command was issued. Retain the exact old launch until a
+        // successful drain, even if the transport's exit was ambiguous.
+        if (service) db.bindBackgroundService(boxId, service);
+        else db.clearBackgroundService(boxId, cfg.sshPort);
+        hub.boxChanged(boxId);
+        return "The runner did not confirm shutdown. Reconnect before retrying.";
+      }
+    } finally {
+      if (!db.getBoxConfig(boxId)?.service?.transition) hub.fenceSshLaunches(runnerId, false);
+    }
+  }
+
+  private restoreSupervised(boxId: string, reason: string) {
+    const { db } = this.deps;
+    const cfg = db.getBoxConfig(boxId);
+    if (cfg?.service?.transition !== "verify" || this.stopping) return;
+    db.bindBackgroundService(boxId, { ...cfg.service, transition: "remove", reason });
+    this.setStatus(boxId, "deploying");
+    void this.stopRuntime(boxId).then(() => {
+      const fresh = db.getBoxConfig(boxId);
+      if (fresh) this.start(fresh);
+    });
+  }
+
   /** Missing, stale and malformed answers all require explicit interruption consent. */
   private async backgroundWork(runnerId: string): Promise<"idle" | "active" | "work_unknown"> {
     const { db, hub } = this.deps;
@@ -1495,7 +1629,7 @@ export class BoxOrchestrator {
     const cfg = this.deps.db.getBoxConfig(boxId);
     if (!cfg?.service || this.stopping) return "superseded";
     const rt = this.runtimeFor(boxId);
-    if (this.lifecycleOperations.has(boxId) || rt.serviceOperation || rt.trial || cfg.service.candidate ||
+    if (this.lifecycleOperations.has(boxId) || rt.serviceOperation || rt.trial || cfg.service.transition || cfg.service.candidate ||
         cfg.service.replacing || this.legacyAccountOperations.has(managedBoxSshAccountKey(cfg))) return "in_progress";
     const operation = this.replaceServiceOnce(cfg, rt, force, update);
     this.lifecycleOperations.set(boxId, operation);
@@ -1582,7 +1716,9 @@ export class BoxOrchestrator {
 
   canRemoveService(boxId: string) {
     const rt = this.runtimes.get(boxId);
-    return !this.lifecycleOperations.has(boxId) && !rt?.trial && !rt?.serviceOperation && !this.stopping;
+    // A persisted removal may be waiting for a permanently unreachable host.
+    // Permit confirmed deletion between attempts, once no SSH command is in flight.
+    return this.deps.db.getBoxConfig(boxId)?.service?.transition !== "verify" && !this.lifecycleOperations.has(boxId) && !rt?.trial && !rt?.serviceOperation && !this.stopping;
   }
 
   async uninstallService(cfg: BoxConfig) {
@@ -1664,10 +1800,35 @@ export class BoxOrchestrator {
         : authenticatedBefore.some(account => !current.accounts?.some(next => next.id === account.id && next.authStatus === "authenticated"))
           ? "authentication_regressed"
           : undefined;
-    clearTimeout(pending.timer);
     this.log(JSON.stringify({ event: "ssh_runner_readiness", boxId, epoch: rt.epoch, outcome: problem ? "failed" : "ready", reason: problem ?? null, transport: "online" }));
     this.deps.db.setBoxHarnessReadiness(boxId, { state: problem ? "failed" : "ready", checkedAt: Date.now(), ...(problem ? { reason: problem } : {}) });
     this.deps.hub.boxChanged(boxId);
+    const moving = this.deps.db.getBoxConfig(boxId)?.service;
+    if (moving?.transition === "verify") {
+      const agent = readyBefore.find(a => !current.agents.some(n => n.id === a.id &&
+        (n.installationAvailable ?? n.available) && (!a.available || n.available)));
+      const account = authenticatedBefore.find(a => !current.accounts?.some(n => n.id === a.id && n.authStatus === "authenticated"));
+      const blocked = current.agents.find(a => a.ownershipBlocked && !previouslyBlocked.has(a.id));
+      if (account || agent || blocked) {
+        // Discovery can publish an incomplete inventory during startup. Give a
+        // subsequent snapshot time to recover, without extending the outer deadline.
+        const reason = account ? "Sign-in missing for " + account.id + "." : "Agent unavailable: " + (agent ?? blocked)!.id + ".";
+        if (pending.regression) pending.regression.reason = reason;
+        else {
+          const timer = setTimeout(() => {
+            if (rt.readiness === pending && pending.regression) this.restoreSupervised(boxId, pending.regression.reason);
+          }, 10_000);
+          timer.unref();
+          pending.regression = { timer, reason };
+        }
+        return;
+      }
+      this.deps.db.bindBackgroundService(boxId, { ...moving, transition: undefined, baseline: undefined });
+      this.deps.hub.fenceSshLaunches(runnerId, false);
+      this.deps.hub.boxChanged(boxId);
+    }
+    clearTimeout(pending.regression?.timer);
+    clearTimeout(pending.timer);
     if (rt.trial) {
       if (problem) {
         this.rollbackService(boxId, rt, problem);
@@ -1694,12 +1855,20 @@ export class BoxOrchestrator {
         this.rollbackService(boxId, rt, "credential rejected");
         return;
       }
+      if (this.deps.db.getBoxConfig(boxId)?.service?.transition === "verify") {
+        this.restoreSupervised(boxId, "Runner credential rejected.");
+        return;
+      }
       void this.stopRuntime(boxId);
       this.setStatus(boxId, "failed", "Runner credential rejected. Restart the service with a new credential.");
       return;
     }
     const pending = rt?.readiness;
-    if (pending) { pending.registered = false; clearTimeout(pending.timer); }
+    if (pending) {
+      pending.registered = false;
+      // Migration has one absolute deadline even across repeated socket churn.
+      if (this.deps.db.getBoxConfig(boxId)?.service?.transition !== "verify") clearTimeout(pending.timer);
+    }
     // Only downgrade from online; a bootstrapping/deploying/failed status is already accurate.
     if (this.deps.db.getBox(boxId)?.status === "online") this.setStatus(boxId, "offline");
   }
@@ -1708,6 +1877,8 @@ export class BoxOrchestrator {
   shutdown(): Promise<void> {
     if (this.shutdownOperation) return this.shutdownOperation;
     this.stopping = true;
+    for (const timer of this.idleTimers.values()) clearTimeout(timer);
+    this.idleTimers.clear();
     const stops = [...this.runtimes.keys()].map(id => this.stopRuntime(id));
     // Remove can already have retired a runtime while its transport is still draining.
     this.shutdownOperation = Promise.all([...stops, ...this.teardownStops]).then(() => {});
@@ -1855,12 +2026,17 @@ export class BoxOrchestrator {
     }
     if (!state.installed) {
       try {
-        state = await serviceState(cfg, path, "install");
+        state = await serviceState(cfg, path, "install", binding.lifecycle ? binding.credentialId : undefined);
       } catch (error) {
-        if (!(error instanceof ServiceUnavailable) || !rt.installingService || !this.live(rt, epoch)) throw error;
+        if (!(error instanceof ServiceUnavailable) || !(binding.installing || binding.transition === "verify") || !this.live(rt, epoch)) throw error;
         // Only a definite refusal before unit creation can go back to the supervised path.
         this.deps.db.clearBackgroundService(cfg.boxId, cfg.sshPort);
+        if (binding.transition) {
+          this.deps.db.holdDesktopRunner(cfg.boxId, binding.sha256);
+          this.deps.hub.fenceSshLaunches(cfg.runnerId, false);
+        }
         rt.installingService = false;
+        this.deps.db.setSshReason(cfg.boxId, error.message);
         rt.fallback = error.message;
         const tied = this.deps.db.getBoxConfig(cfg.boxId);
         if (tied) await this.bootstrap(tied, rt, epoch, null);
@@ -1874,6 +2050,14 @@ export class BoxOrchestrator {
     if (state.sha256 != null && state.sha256 !== binding.sha256) throw new Error("Unexpected running SSH service build.");
     if (!state.running) throw new Error("SSH service did not start.");
     if (!this.live(rt, epoch)) return;
+    if (binding.installing) {
+      // The launch target can be a trial build, or recovery may already have
+      // cleared a replacement. Only acknowledge startup on the durable binding.
+      const persisted = this.deps.db.getBoxConfig(cfg.boxId)?.service;
+      if (!persisted || persisted.credentialId !== binding.credentialId) return;
+      this.deps.db.bindBackgroundService(cfg.boxId, { ...persisted, installing: undefined });
+      this.deps.hub.boxChanged(cfg.boxId);
+    }
     const args = await backgroundTunnel(cfg, this.deps.cpPort, await localSshSupportsStdinNull());
     if (!this.live(rt, epoch)) return;
     rt.activeBinaryVerified = true;
@@ -1895,6 +2079,20 @@ export class BoxOrchestrator {
       if (!this.live(rt, epoch)) return;
       rt.serviceOperation = !!(cfg.service || rt.installingService);
       this.setStatus(cfg.boxId, "bootstrapping");
+      if (cfg.service?.transition === "remove") {
+        const { credentialId, sha256, reason } = cfg.service;
+        if (!await this.remoteRunnerMatches(cfg, sha256)) throw new Error("Cannot verify the installed runner.");
+        await serviceState(cfg, contentAddressedRunnerPath(sha256), "uninstall", credentialId);
+        if (!this.live(rt, epoch)) return;
+        this.deps.db.holdDesktopRunner(cfg.boxId, sha256);
+        this.deps.db.setSshReason(cfg.boxId, reason ?? "Background operation was turned off.");
+        this.deps.db.clearBackgroundService(cfg.boxId, cfg.sshPort);
+        this.deps.hub.fenceSshLaunches(cfg.runnerId, false);
+        rt.restoredBaseline = cfg.service.baseline;
+        rt.readiness = undefined;
+        await this.bootstrap(this.deps.db.getBoxConfig(cfg.boxId)!, rt, epoch, null);
+        return;
+      }
       if (cfg.service) {
         await this.joinService(cfg, rt, epoch);
         return;
@@ -1925,6 +2123,7 @@ export class BoxOrchestrator {
           await checkServiceSupport(cfg, binaryReadiness.runnerPath, this.deps.cpPort);
         } catch (error) {
           if (!(error instanceof ServiceUnavailable)) throw error;
+          this.deps.db.setSshReason(cfg.boxId, error.message);
           rt.fallback = error.message;
           rt.installingService = false;
         }
@@ -1940,7 +2139,7 @@ export class BoxOrchestrator {
       if (!fresh) return;
       if (rt.installingService && binaryReadiness.sha256) {
         stage = "install";
-        const service = { lifecycle: true, sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
+        const service = { installing: true as const, lifecycle: true, sha256: binaryReadiness.sha256, credentialId: secret.credential.credentialId, port: cfg.sshPort };
         this.deps.db.bindBackgroundService(cfg.boxId, service);
         await this.joinService({ ...fresh, service }, rt, epoch);
         return;
@@ -1956,6 +2155,10 @@ export class BoxOrchestrator {
       this.launch(fresh, rt, epoch, tokenFile, adoptionEpoch, binaryReadiness.runnerPath, stdinNullSupported);
     } catch (err) {
       if (!this.live(rt, epoch)) return;
+      if (cfg.service?.transition === "verify") {
+        this.restoreSupervised(cfg.boxId, (err as Error).message);
+        return;
+      }
       const msg = bootstrapFailureMessage(stage, (err as Error).message);
       this.log(`${cfg.boxId} bootstrap failed: ${msg}`);
       this.setStatus(cfg.boxId, "failed", msg);
@@ -1976,7 +2179,8 @@ export class BoxOrchestrator {
     privateArgs?: string[],
   ): void {
     const controlPlaneUrl = `ws://127.0.0.1:${rt.remotePort}/runner`;
-    const baseline = cfg.service?.baseline ?? rt.readiness?.baseline;
+    const baseline = cfg.service?.baseline ?? rt.restoredBaseline ?? rt.readiness?.baseline;
+    rt.restoredBaseline = undefined;
     if (rt.readiness) clearTimeout(rt.readiness.timer);
     const previous = this.deps.db.getRunner(cfg.runnerId);
     this.deps.db.setBoxHarnessReadiness(cfg.boxId, { state: "checking", checkedAt: Date.now() });
@@ -1985,6 +2189,7 @@ export class BoxOrchestrator {
       registered: false,
       timer: setTimeout(() => {
         if (!this.live(rt, epoch) || !rt.readiness) return;
+        if (cfg.service?.transition === "verify") return this.restoreSupervised(cfg.boxId, "Runner discovery timed out.");
         this.log(JSON.stringify({ event: "ssh_runner_readiness", boxId: cfg.boxId, epoch, outcome: "timeout" }));
         this.deps.db.setBoxHarnessReadiness(cfg.boxId, { state: "failed", reason: "report_timeout", checkedAt: Date.now() });
         if (!rt.readiness.registered) this.setStatus(cfg.boxId, "failed", "The SSH runner did not connect and report fresh harness readiness within 90 seconds.");
@@ -2094,6 +2299,10 @@ export class BoxOrchestrator {
 
   private scheduleReconnect(cfg: BoxConfig, rt: BoxRuntime, epoch: number): void {
     if (rt.trial) return;
+    if (cfg.service?.transition === "verify" && this.live(rt, epoch) &&
+        this.deps.db.getBoxConfig(cfg.boxId)?.service?.transition === "verify") {
+      return this.restoreSupervised(cfg.boxId, "The new SSH tunnel closed before verification.");
+    }
     if (!this.live(rt, epoch) || !cfg.autoReconnect || rt.reconnectTimer) return;
     const delay = rt.backoffMs;
     rt.backoffMs = Math.min(rt.backoffMs * 2, MAX_BACKOFF_MS);
@@ -2122,6 +2331,7 @@ export class BoxOrchestrator {
     if (!rt) return Promise.resolve();
     if (rt.trial) clearTimeout(rt.trial.timer);
     rt.trial = undefined;
+    clearTimeout(rt.readiness?.regression?.timer);
     if (rt.readiness) clearTimeout(rt.readiness.timer);
     rt.readiness = undefined;
     rt.epoch++; // supersede any in-flight attempt and pending reconnect timers
@@ -2283,15 +2493,20 @@ export class BoxOrchestrator {
       };
       const timer = setTimeout(() => {
         try { child.kill(); } catch { /* process already exited */ }
-        finish(new Error(`${cmd} timed out while deploying the runner credential`));
+        finish(new ServiceTransportError(`${cmd} timed out while deploying the runner credential`));
       }, 120_000);
       child.stderr?.on("data", (b: Buffer) => {
         stderr = (stderr + b.toString()).slice(-1000);
       });
-      child.on("error", (e) => finish(new Error(`${cmd} failed: ${e.message}`)));
-      child.on("exit", (code) => finish(code === 0 ? undefined : new Error(`${cmd} exited ${code}: ${stderr.trim()}`)));
-      child.stdin?.write(input);
-      child.stdin?.end();
+      child.on("error", (e) => finish(new ServiceTransportError(`${cmd} failed: ${e.message}`)));
+      child.on("exit", (code) => {
+        const Failure = code === 255 || code === null ? ServiceTransportError : Error;
+        finish(code === 0 ? undefined : new Failure(`${cmd} exited ${code}: ${stderr.trim()}`));
+      });
+      // SSH can exit before it reads stdin. Never let a broken pipe crash the
+      // control plane, or treat a partial credential write as a successful copy.
+      child.stdin?.on("error", () => finish(new ServiceTransportError("SSH closed during credential deployment.")));
+      child.stdin?.end(input);
     });
   }
 }

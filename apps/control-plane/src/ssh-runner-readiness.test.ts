@@ -10,6 +10,75 @@ import type { Hub } from "./hub.js";
 
 const agent: AgentDefinition = { id: "codex", name: "Codex", command: "codex", args: [], env: {}, available: true };
 
+test("migration records the missing authenticated account before restoring supervision", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const db = ControlPlaneDb.open(":memory:");
+  const id = "box-0123abcd";
+  const credentialId = "rcred_" + "c".repeat(32);
+  db.createBox({ boxId: id, runnerId: id, sshTarget: "fixture.invalid", sshPort: 22, workspaces: [],
+    autoReconnect: false, runnerDataDir: ".agent-manager/runner-data/" + id, now: 1 });
+  db.registerRunner({ runnerId: id, hostname: "test", os: "linux", version: "test", agents: [agent], workspaces: [] }, 2, PROTOCOL_VERSION);
+  db.updateRunnerAgents(id, [agent], 3);
+  const baseline = { connectedAt: 1, refreshed: true, agents: [{ id: agent.id, available: true, ownershipBlocked: false }],
+    accounts: [{ id: "work-codex", authStatus: "authenticated" as const }] };
+  db.bindBackgroundService(id, { port: 22, sha256: "a".repeat(64), credentialId, transition: "verify", baseline });
+  const orchestrator = new BoxOrchestrator({ db, hub: { boxChanged() {} } as unknown as Hub, cpPort: 4317,
+    issueCredential: () => { throw new Error("unexpected launch"); },
+    resolveBinary: async () => { throw new Error("unexpected launch"); } });
+  const rt = (orchestrator as unknown as { runtimeFor(id: string): object }).runtimeFor(id);
+  Object.assign(rt, { activeCredentialId: credentialId, readiness: { registered: true, baseline } });
+  orchestrator.onRunnerAgentsUpdated(id);
+  assert.equal(db.getBoxConfig(id)?.service?.transition, "verify");
+  t.mock.timers.tick(10_000);
+  assert.equal(db.getBoxConfig(id)?.service?.transition, "remove");
+  assert.match(db.getBoxConfig(id)?.service?.reason ?? "", /Sign-in missing for work-codex/);
+  await orchestrator.shutdown();
+  db.close();
+});
+
+for (const rejected of [false, true]) test("migration restores supervision after " +
+  (rejected ? "credential rejection" : "socket loss during verification"), async t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const db = ControlPlaneDb.open(":memory:");
+  const id = "box-0123abcd";
+  const credentialId = "rcred_" + "c".repeat(32);
+  db.createBox({ boxId: id, runnerId: id, sshTarget: "fixture.invalid", sshPort: 22, workspaces: [],
+    autoReconnect: false, runnerDataDir: ".agent-manager/runner-data/" + id, now: 1 });
+  db.bindBackgroundService(id, { port: 22, sha256: "a".repeat(64), credentialId, transition: "verify" });
+  const child = Object.assign(new EventEmitter(), { stdout: new EventEmitter(), stderr: new EventEmitter(),
+    kill() { return true; } }) as unknown as ChildProcess;
+  const orchestrator = new BoxOrchestrator({ db, hub: { boxChanged() {} } as unknown as Hub, cpPort: 4317,
+    issueCredential: () => { throw new Error("unexpected bootstrap"); },
+    resolveBinary: async () => { throw new Error("unexpected bootstrap"); }, spawnTunnel: () => child });
+  const internal = orchestrator as unknown as {
+    runtimeFor(id: string): { activeCredentialId: string; privateTunnel: boolean; serviceOperation?: boolean };
+    launch(cfg: unknown, runtime: unknown, epoch: number, token: string, adoption: null, path: string): void;
+    remoteRunnerMatches(): Promise<boolean>;
+  };
+  const rt = internal.runtimeFor(id);
+  rt.activeCredentialId = credentialId;
+  internal.launch(db.getBoxConfig(id), rt, 0, "", null, "runner");
+  rt.privateTunnel = true;
+  db.serviceCredentialAccepted = () => !rejected;
+  orchestrator.onRunnerRegistered(id, credentialId);
+  orchestrator.onRunnerDisconnected(id);
+  if (!rejected) {
+    orchestrator.onRunnerRegistered(id, credentialId);
+    t.mock.timers.tick(90_000);
+  }
+  const cfg = db.getBoxConfig(id)!;
+  assert.equal(cfg.service?.transition, "remove");
+  assert.match(cfg.service.reason!, rejected ? /credential rejected/ : /timed out/);
+  internal.remoteRunnerMatches = async () => false;
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.match((await orchestrator.uninstallService(cfg))!, /uninstall/);
+  assert.equal(orchestrator.canRemoveService(id), true, "confirmed deletion available between retries");
+  rt.serviceOperation = true;
+  assert.equal(orchestrator.canRemoveService(id), false);
+  await orchestrator.shutdown();
+  db.close();
+});
+
 test("SSH replacement requires fresh discovery, reports regressions, and recovers without replacing the tunnel", t => {
   const db = ControlPlaneDb.open(":memory:");
   const metadata = { runnerId: "runner", hostname: "host", os: "linux" as const, version: "test", agents: [agent], workspaces: [] };

@@ -133,7 +133,7 @@ export function AddBoxDialog({ onClose, onConnected }: {
   return (
     <Modal
       title="Connect via SSH"
-      description="Wollipog installs and starts a runner on the machine over SSH."
+      description="Wollipog installs and starts a runner over SSH. On supported Linux machines, work continues when you disconnect. Check When Disconnected on the machine page after setup."
       onClose={close}
       footer={
         <>

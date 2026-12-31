@@ -670,8 +670,6 @@ database generations for integrity and the expected rows.
 
 A runner installed by `wollipog service` is externally managed: systemd starts it at boot, restarts
 it after failure, and stops it at shutdown, independently of any dashboard. A dashboard-managed SSH
-runner (see [SSH runner lifecycle](./ssh-runner-lifecycle.md)) is supervised through a tunnel owned
-by the control plane's dashboard session and exits when that tunnel does; it is not independently
-durable. Use a native service for the always-on colocated runner and for any remote machine that
-must survive logout and reboot; use dashboard-managed SSH runners for interactive, short-lived
-boxes. The dashboard shows both, but only sends tunnel actions to runners it supervises.
+runner uses a private tunnel. Check [When Disconnected](./ssh-runner-lifecycle.md#when-disconnected)
+on the machine page. Eligible Linux machines run a user service that continues without the
+tunnel and starts again after a reboot. Supervised runners stop with the connection.

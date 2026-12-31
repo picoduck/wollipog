@@ -25,7 +25,9 @@ export function stageRunnerCredentialFile(
     : join(dataDir, "credentials", "active-runner-token");
   const dir = dirname(activePath);
   const stagedPath = join(dir, `.pending-runner-token-${process.pid}-${randomUUID()}`);
-  mkdirSync(dir, { recursive: true });
+  // A user manager can inherit umask 0002. Group-writable parents would make
+  // owner-checked SSH service cleanup unsafe, even when the token is private.
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
   writeFileSync(stagedPath, token, { mode: 0o600, flag: "wx" });
   try { chmodSync(stagedPath, 0o600); } catch { /* Windows ACLs are managed by the owning account */ }
   let staged = true;

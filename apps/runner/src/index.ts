@@ -419,7 +419,8 @@ function detectOs(): OS {
 // positional (the script path under tsx/node), so slice(1) is correct for both.
 const parsed = parseArgs(process.argv.slice(1));
 if (parsed.showVersion) {
-  console.log(process.argv[2] === "--version" && process.argv[3] === "--background-ssh" ? "ssh-tunnel-v2" : VERSION);
+  const background = process.argv[2] === "--version" && process.argv[3] === "--background-ssh";
+  console.log(background ? process.argv[4] === "--automatic" ? "ssh-auto-v1" : "ssh-tunnel-v2" : VERSION);
   process.exit(0);
 }
 
@@ -3135,9 +3136,15 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       break;
     }
     case "ssh_work_probe":
-      if (tunnel && registered && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundSshLifecycle")) {
-        const active = sessions.liveSessionIds().length > 0 ||
-          store.listSessions().some(meta => !isTerminal(meta.status));
+      if (registered && (msg.modeChange ? runnerSupportsProtocol(controlPlaneProtocolVersion, "sshModeChange")
+        : tunnel && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundSshLifecycle"))) {
+        // A parked provider can be resumed. Detached jobs and pending continuations cannot.
+        const active = msg.modeChange
+          ? sessions.hasSshMigrationWork() || sessionStarts.busy || agentTuiPreparations.busy ||
+            shells.snapshots().some(shell => shell.status !== "exited") || npmRecovery.running || harnessUpdater.running ||
+            antigravitySetup.busyWithOperation() ||
+            !!metadata.providerLogins?.some(login => ["starting", "awaiting_code", "waiting_for_provider"].includes(login.status))
+          : sessions.liveSessionIds().length > 0 || store.listSessions().some(meta => !isTerminal(meta.status));
         // Never queue or replay this answer on a replacement connection.
         ws?.send(JSON.stringify({ type: "ssh_work_result", requestId: msg.requestId, active } satisfies RunnerToControlPlane));
       }

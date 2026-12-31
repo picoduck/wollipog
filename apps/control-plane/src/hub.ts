@@ -863,8 +863,22 @@ export class Hub {
     return socket ? this.runnerFrameActivity.get(socket) ?? null : null;
   }
 
+  // Supersede an idle answer if a command was sent while the probe was in flight.
+  private readonly lastDispatch = new WeakMap<object, object>();
+  private readonly changingMode = new Set<string>();
+
+  dispatchStamp(runnerId: string) {
+    const socket = this.runnerConnection(runnerId);
+    return socket && (this.lastDispatch.get(socket) ?? socket);
+  }
+
+  fenceSshLaunches(runnerId: string, changing: boolean) {
+    if (changing) this.changingMode.add(runnerId);
+    else this.changingMode.delete(runnerId);
+  }
+
   isRunnerOnline(runnerId: string): boolean {
-    return this.runnerSockets.has(runnerId);
+    return !this.changingMode.has(runnerId) && this.runnerSockets.has(runnerId);
   }
 
   backgroundApprovalSnapshots(runnerId: string, sessionId?: string) {
@@ -1032,6 +1046,11 @@ export class Hub {
   }
 
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
+    if (this.changingMode.has(runnerId) && (msg.type === "durable_session_command" ||
+        msg.type === "shell_open" || msg.type === "start_provider_login" || msg.type === "update_harness" ||
+        msg.type === "prepare_idle_harness_update" || msg.type === "antigravity_setup" ||
+        msg.type === "start_session" || msg.type === "prompt_session" || msg.type === "fork_session" ||
+        msg.type === "steer_session" || msg.type === "invoke_session_command" || msg.type === "commit_session_role")) return false;
     const launch = msg.type === "durable_session_command" ? msg.command : msg;
     if (launch.type === "start_session") this.sendBackgroundPolicies(runnerId, launch.spec.sessionId);
     if (launch.type === "fork_session") this.sendBackgroundPolicies(runnerId, launch.targetSessionId);
@@ -1061,6 +1080,7 @@ export class Hub {
     // A closing socket is not a delivery, and its close handler is already on the way.
     if (!socket || socket.open === false) return false;
     try {
+      if (msg.type !== "ssh_work_probe") this.lastDispatch.set(socket, {});
       socket.send(JSON.stringify(msg));
       return true;
     } catch {
@@ -1092,7 +1112,8 @@ export class Hub {
     timeoutMs = 30_000,
   ): Promise<boolean> {
     const socket = this.runnerSockets.get(runnerId);
-    if (!socket) return Promise.resolve(false);
+    if (!socket || this.changingMode.has(runnerId)) return Promise.resolve(false);
+    this.lastDispatch.set(socket, {});
     const data = JSON.stringify(this.withProjectMemory(runnerId, msg));
     const bytes = Buffer.byteLength(data, "utf8");
     if ((socket.bufferedAmount ?? 0) + bytes > maxBufferedBytes) return Promise.resolve(false);

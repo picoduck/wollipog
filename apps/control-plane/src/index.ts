@@ -1333,7 +1333,7 @@ const orchestrator = new BoxOrchestrator({
   hub,
   get cpPort() { return boundPort; },
   issueCredential: makeManagedBoxRunnerCredentialIssuer(db),
-  backgroundSsh: process.env.WOLLIPOG_BACKGROUND_SSH === "1",
+  backgroundSsh: true,
   resolveBinary: makeBinaryResolver({
     repo: "picoduck/wollipog",
     releaseTag: RUNNER_RELEASE_TAG,
@@ -2561,6 +2561,7 @@ registerManagedDesktopRoutes(app, MANAGED_DESKTOP_IDENTITY, {
   sessionsForRunner: (runnerId) => managedDesktopSessionsForRunner(
     (options) => db.listSessions(options),
     runnerId,
+    db.listBoxes(),
   ),
   provisionRunner: makeManagedDesktopRunnerCredentialIssuer(db),
 });
@@ -3895,6 +3896,21 @@ function sshWorkConflict(work: "active" | "work_unknown") {
       : "Continuing will interrupt active work.",
   };
 }
+
+app.post("/api/boxes/:id/disconnect-mode", async (req, reply) => {
+  const principal = requestHuman(req) ?? localApiPrincipal().principal;
+  if (principal.role !== "owner" && principal.role !== "admin") return reply.code(403).send({ error: "Machine administrator required." });
+  const id = (req.params as { id: string }).id;
+  const { background, when } = (req.body ?? {}) as Record<string, unknown>;
+  if (typeof background !== "boolean" || (when !== "now" && when !== "idle" && when !== "cancel")) {
+    return reply.code(400).send({ error: "Invalid change." });
+  }
+  const cfg = db.getBoxConfig(id);
+  if (!cfg || !db.canAccessRunner(principal, cfg.runnerId)) return reply.code(404).send({ error: "Machine not found." });
+  const error = await orchestrator.changeMode(id, background, when);
+  if (error) return reply.code(409).send({ error });
+  return { ok: true };
+});
 
 app.post("/api/boxes/:id/restart-runner", async (req, reply) => {
   const id = (req.params as { id: string }).id;

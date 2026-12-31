@@ -11673,6 +11673,28 @@ textarea {
   gap: var(--space-4);
   min-width: 0;
 }
+.ssh-disconnect {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-2);
+  overflow-wrap: anywhere;
+}
+.ssh-disconnect-title {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1) var(--space-3);
+}
+.ssh-disconnect .actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+}
+.ssh-disconnect .btn {
+  max-width: 100%;
+  white-space: normal;
+  height: auto;
+  min-height: var(--control-h);
+}
 .machine-detail-head {
   display: grid;
   gap: var(--space-1);

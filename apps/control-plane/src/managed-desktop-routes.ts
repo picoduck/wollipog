@@ -34,12 +34,15 @@ interface ManagedSessionProjection {
 export function managedDesktopSessionsForRunner<T extends ManagedSessionProjection>(
   listSessions: (options: { includeArchived: true }) => readonly T[],
   runnerId: string,
+  boxes: readonly { runnerId: string; background?: boolean }[] = [],
 ): ManagedSessionProjection[] {
+  const tied = new Set(boxes.filter(box => !box.background).map(box => box.runnerId));
   return listSessions({ includeArchived: true })
-    .filter((session) => session.runnerId === runnerId)
+    .filter((session) => session.runnerId === runnerId || tied.has(session.runnerId))
     .map((session) => ({
       id: session.id,
-      runnerId: session.runnerId,
+      // The signed desktop close contract groups work by the owning shell's runner ID.
+      runnerId,
       status: session.status,
       pendingApproval: session.pendingApproval === null ? null : true,
     }));
