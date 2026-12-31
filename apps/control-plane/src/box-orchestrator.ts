@@ -1076,6 +1076,7 @@ interface BoxRuntime {
   serviceNotice?: string;
   trial?: { digest: string; timer: ReturnType<typeof setTimeout> };
   privateTunnel?: boolean;
+  disconnectedTimer?: ReturnType<typeof setTimeout>;
   installingService?: boolean;
   serviceOperation?: boolean;
   fallback?: string;
@@ -1550,7 +1551,8 @@ export class BoxOrchestrator {
     const busy = () => db.listSessions({ includeArchived: true }).some(s => s.runnerId === runnerId &&
       (s.pendingApproval || s.queued?.length || s.pendingPrompts?.some(p => p.state !== "failed") || s.backgroundWorkState === "running" ||
         s.backgroundWorkState === "continuation_pending" || !["idle", "completed", "failed", "stopped"].includes(s.status)));
-    const wait = "Wait for work to finish or choose When Idle.";
+    const wait = upgrade ? "Wait for work to finish before switching to a user service." :
+      "Wait for work to finish or choose When Idle.";
     const runnerIdle = async () => {
       const requestId = randomUUID();
       const result = await hub.requestFromRunner(runnerId, requestId, { type: "ssh_work_probe", requestId, modeChange: true }, 5000)
@@ -1767,6 +1769,7 @@ export class BoxOrchestrator {
     if (rt) {
       if (rt.reviewed) this.deps.db.clearDesktopRunnerHold(boxId);
       rt.reviewed = undefined;
+      clearTimeout(rt.disconnectedTimer);
       rt.backoffMs = INITIAL_BACKOFF_MS; // a healthy connection resets backoff
       rt.occupiedRemotePorts.clear(); // and ends any occupied-port recovery
     }
@@ -1883,8 +1886,27 @@ export class BoxOrchestrator {
       // Migration has one absolute deadline even across repeated socket churn.
       if (this.deps.db.getBoxConfig(boxId)?.service?.transition !== "verify") clearTimeout(pending.timer);
     }
+    if (rt?.privateTunnel && rt.child && this.deps.db.getBoxConfig(boxId)?.service?.detached) {
+      // A detached process can die without closing the independent SSH reader.
+      // Allow a transient WebSocket drop to heal before retiring only the tunnel.
+      const { epoch, child } = rt;
+      clearTimeout(rt.disconnectedTimer);
+      rt.disconnectedTimer = setTimeout(() => {
+        if (this.live(rt, epoch) && rt.child === child) this.retryDetached(boxId, rt);
+      }, 5000);
+      rt.disconnectedTimer.unref();
+    }
     // Only downgrade from online; a bootstrapping/deploying/failed status is already accurate.
     if (this.deps.db.getBox(boxId)?.status === "online") this.setStatus(boxId, "offline");
+  }
+
+  private retryDetached(boxId: string, rt: BoxRuntime) {
+    const cfg = this.deps.db.getBoxConfig(boxId);
+    if (!cfg?.autoReconnect || !cfg.service?.detached || cfg.service.transition || rt.trial ||
+        this.deps.hub.isRunnerOnline(cfg.runnerId)) return;
+    // EOF closes the remote cat. The ordinary exit/backoff path rechecks the
+    // current binding and rejoins a live runner or starts a missing one.
+    rt.child?.stdin?.end();
   }
 
   /** Graceful shutdown: stop reconnecting, kill all SSH children. Wired to signals + Fastify close. */
@@ -2080,7 +2102,7 @@ export class BoxOrchestrator {
         return this.bootstrap(this.deps.db.getBoxConfig(cfg.boxId)!, rt, epoch, null);
       }
     }
-    if (binding.installing || state.detached !== !!binding.detached) {
+    if (binding.installing || state.detached !== !!binding.detached || !!binding.allowDetached !== state.detached) {
       // The launch target can be a trial build, or recovery may already have
       // cleared a replacement. Only acknowledge startup on the durable binding.
       const persisted = this.deps.db.getBoxConfig(cfg.boxId)?.service;
@@ -2229,8 +2251,10 @@ export class BoxOrchestrator {
         if (cfg.service?.transition === "verify") return this.restoreSupervised(cfg.boxId, "Runner discovery timed out.");
         this.log(JSON.stringify({ event: "ssh_runner_readiness", boxId: cfg.boxId, epoch, outcome: "timeout" }));
         this.deps.db.setBoxHarnessReadiness(cfg.boxId, { state: "failed", reason: "report_timeout", checkedAt: Date.now() });
-        if (!rt.readiness.registered) this.setStatus(cfg.boxId, "failed", "The SSH runner did not connect and report fresh harness readiness within 90 seconds.");
-        else this.deps.hub.boxChanged(cfg.boxId);
+        if (!rt.readiness.registered) {
+          this.setStatus(cfg.boxId, "failed", "The SSH runner did not connect and report fresh harness readiness within 90 seconds.");
+          if (privateArgs) this.retryDetached(cfg.boxId, rt);
+        } else this.deps.hub.boxChanged(cfg.boxId);
       }, 90_000),
     };
     rt.readiness.timer.unref();
@@ -2371,6 +2395,7 @@ export class BoxOrchestrator {
     clearTimeout(rt.readiness?.regression?.timer);
     if (rt.readiness) clearTimeout(rt.readiness.timer);
     rt.readiness = undefined;
+    clearTimeout(rt.disconnectedTimer);
     rt.epoch++; // supersede any in-flight attempt and pending reconnect timers
     rt.activeAdoptionEpoch = null;
     rt.activeCredentialId = null;

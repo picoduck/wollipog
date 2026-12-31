@@ -307,6 +307,9 @@ exec /usr/bin/ssh ${prefix.join(" ")} "$@"
     await wait(async () => (await (await request("boxes")).text()).includes('"disconnectMode":"service"'));
     await ready(initial);
     assert.notEqual(read("running"), pid);
+    const persisted = ControlPlaneDb.open(path("db"));
+    try { assert.equal(persisted.getBoxConfig(id)?.service?.allowDetached, false); }
+    finally { persisted.close(); }
     await resume("after service switch");
     const history = await (await request("sessions/" + sid + "/events")).text();
     for (const message of ["ask permission", "after reverse", "after rollback", "after migration"]) assert.ok(history.includes(message));

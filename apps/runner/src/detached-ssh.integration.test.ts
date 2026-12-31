@@ -96,7 +96,14 @@ exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
     (await api("runners")).runners[0]?.agents.some(a => a.id === "mock" && a.available);
   await until(online);
   assert.equal((await api("boxes")).boxes[0].disconnectMode, "until_reboot");
+  // Lose the runner while the SSH reader and control plane are still up.
+  // Exercise the same disconnect without signalling any process by PID.
+  const lost = run("status");
+  assert.equal(run("stop").running, false);
+  await until(async () => !await online());
+  await until(online);
   const initial = run("status");
+  assert.notEqual(initial.generation, lost.generation);
   assert.ok(initial.detached && initial.running);
   assert.equal(statSync(path(service)).mode & 0o777, 0o700);
   for (const name of readdirSync(path(service))) {

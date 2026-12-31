@@ -56,7 +56,7 @@ for (const width of [320, 393, 1280]) test(`SSH disconnect settings are keyboard
       await expectNoHorizontalOverflow(region);
       const upgrade = region.getByRole("button", { name: "Switch to User Service" });
       await upgrade.click();
-      await expect(region.getByRole("alert")).toContainText("Wait for work to finish");
+      await expect(region.getByRole("alert")).toHaveText("Wait for work to finish before switching to a user service.");
     }
     const button = region.getByRole("button", { name: action });
     await button.press("Enter");

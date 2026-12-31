@@ -1123,9 +1123,9 @@ const client = {
     return { version: agent.version };
   },
   rediscover: async () => ({ ok: true as const }),
-  changeDisconnectMode: async (_boxId: string, _background: boolean, when: "now" | "idle" | "cancel") => {
+  changeDisconnectMode: async (_boxId: string, _background: boolean, when: "now" | "idle" | "cancel", upgrade = false) => {
     if (!box) throw new Error("Missing SSH fixture");
-    if (when === "now" && busyMachine) throw new ApiError("Wait for work to finish or choose When Idle.", 409);
+    if (when === "now" && busyMachine) throw new ApiError(upgrade ? "Wait for work to finish before switching to a user service." : "Wait for work to finish or choose When Idle.", 409);
     box.modeChange = when === "idle" ? "waiting" : undefined;
     socket?.push({ type: "box_upsert", box: structuredClone(box) });
     return { ok: true as const };
