@@ -41,7 +41,7 @@ import { Notice } from "./Notice.js";
 import { ProjectList } from "./ProjectList.js";
 import { ProjectsOverview } from "./ProjectsOverview.js";
 import { projectsOverviewAttention } from "../projects-overview.js";
-import { State } from "./State.js";
+import { State, useSnapshotEverLoaded } from "./State.js";
 
 type DialogState =
   | { kind: "create" }
@@ -84,7 +84,7 @@ export function ProjectsView({
   const worktreeSetupConfigSupported = useStoreSelector((state) => state.worktreeSetupConfigSupported);
   const renameProjectLocationsSupported = useStoreSelector((state) => state.renameProjectLocationsSupported);
   const stopBeforeArchiveSupported = useStoreSelector((state) => state.stopBeforeArchiveSupported);
-  const snapshotLoaded = useStoreSelector((state) => state.snapshotLoaded);
+  const snapshotLoaded = useSnapshotEverLoaded();
   const runners = useStoreSelector((state) => state.runners);
   const boxes = useStoreSelector((state) => state.boxes);
   const [overrides, setOverrides] = useState(() => new Map<string, ProjectView>());

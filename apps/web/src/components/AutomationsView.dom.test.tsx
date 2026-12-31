@@ -178,7 +178,10 @@ let summarySnapshot: AutomationCreationSnapshot | null = null;
 
 /** The list, an automation's page, or the editor, as App routes them. */
 function AutomationsWhenReady() {
-  const ready = useStoreSelector((state) => state.snapshotLoaded);
+  // From the first snapshot on, as in the Shell: a reconnect keeps the page.
+  const loaded = useStoreSelector((state) => state.snapshotLoaded);
+  const [ready, setReady] = React.useState(loaded);
+  if (loaded && !ready) setReady(true);
   const view = useStoreSelector((state) => state.view);
   if (!ready) return null;
   if (summarySnapshot) return <AutomationCreationSummary snapshot={summarySnapshot} />;
@@ -199,6 +202,8 @@ interface Fixture {
   deletes: string[];
   replaceClient: (overrides: Partial<ApiClient>) => Promise<void>;
   pushRunners: (views: RunnerView[]) => Promise<void>;
+  /** The first frame of a reconnect: the inventory arrives in later pages. */
+  pushSnapshotHeader: () => Promise<void>;
   /** Drops the live connection after the snapshot: the store shows it reconnecting. */
   closeSocket: () => Promise<void>;
 }
@@ -330,6 +335,9 @@ async function mountFixture(
     pushRunners: async (views) => {
       await act(async () => { socket.push(snapshot(views)); });
       await act(settle);
+    },
+    pushSnapshotHeader: async () => {
+      await act(async () => { socket.push({ ...snapshot(runnerViews), sessions: [], sessionsComplete: false }); });
     },
     closeSocket: async () => {
       await act(async () => { socket.onclose?.({ code: 1006 }); });
@@ -1158,17 +1166,15 @@ test("a toggle that settles after the list unmounts changes nothing on screen", 
   }
 });
 
-test("with the connection lost after a load, the rows stay dimmed under Reconnecting and no empty state renders", async () => {
+test("with the connection lost after a load, the rows stay dimmed and no empty state renders", async () => {
   const fixture = await mountFixture([schedule("automation-a", "Alpha")]);
   try {
     await fixture.closeSocket();
     const list = fixture.container.querySelector(".automation-list")!;
-    const line = list.querySelector('.notice[role="status"]');
-    assert.equal(line?.textContent, "Reconnecting…");
+    assertNoDomNode(list.querySelector(".notice"), "the page header says why (§12.5)");
     const stale = list.querySelector(".is-stale");
     assert.ok(stale?.classList.contains("automation-groups"), "the groups keep their one wrapper while stale");
     assert.ok(stale?.contains(cardToggle(fixture.container, "Alpha")), "the last-known row is inside StaleContent");
-    assert.ok(!stale?.contains(line!), "the Reconnecting line is not dimmed");
     assert.ok(!cardToggle(fixture.container, "Alpha").disabled, "the stale row still opens");
     assertNoDomNode(fixture.container.querySelector(".state"), "never an empty state");
   } finally {
@@ -1177,8 +1183,8 @@ test("with the connection lost after a load, the rows stay dimmed under Reconnec
   const empty = await mountFixture([]);
   try {
     await empty.closeSocket();
-    assert.equal(empty.container.querySelector('.automation-list .notice[role="status"]')?.textContent, "Reconnecting…");
-    assertNoDomNode(empty.container.querySelector(".state"), "an empty list proves nothing while reconnecting");
+    assert.equal(empty.container.querySelector(".automation-list .state.offline")?.textContent, "Reconnecting…",
+      "an empty list proves nothing while reconnecting");
   } finally {
     await unmountFixture(empty);
   }
@@ -1205,6 +1211,23 @@ test("a failed list request shows Couldn't Load Automations with Retry and the r
     await act(settle);
     assert.equal(pageError(fixture), null);
     assert.ok(cardToggle(fixture.container, "Alpha"));
+  } finally {
+    await unmountFixture(fixture);
+  }
+});
+
+test("a reconnect whose inventory arrives in pages keeps an unsaved draft (#5563)", async () => {
+  const fixture = await mountFixture();
+  try {
+    await openNew(fixture);
+    await setLabeledInput(fixture.container, "Name", "Unsaved Words");
+    const name = () => [...fixture.container.querySelectorAll<HTMLLabelElement>("label")]
+      .find((candidate) => candidate.childNodes[0]?.textContent?.trim() === "Name")?.querySelector("input")?.value;
+    assert.equal(name(), "Unsaved Words");
+    await fixture.pushSnapshotHeader();
+    assert.equal(name(), "Unsaved Words");
+    await fixture.pushRunners(runners);
+    assert.equal(name(), "Unsaved Words");
   } finally {
     await unmountFixture(fixture);
   }

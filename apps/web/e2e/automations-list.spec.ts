@@ -184,10 +184,11 @@ for (const { label, viewport } of [
       await expect(page.locator(".automation-row")).toHaveCount(6);
       const loadedGap = await groupGap(page);
       expect(loadedGap).toBe(16);
+      const place = await page.locator(".automation-row").first().boundingBox();
       await page.evaluate(() => (window as unknown as { automationsDisconnect: () => void }).automationsDisconnect());
-      await expect(page.locator('.automation-list > .notice[role="status"]')).toHaveText("Reconnecting…");
       await expect(page.locator(".automation-list .is-stale .automation-row")).toHaveCount(6);
-      await expect(page.locator(".automation-list .state")).toHaveCount(0);
+      await expect(page.locator(".automation-list :is(.state, .notice)")).toHaveCount(0);
+      expect(await page.locator(".automation-row").first().boundingBox(), "the rows stay where they are").toEqual(place);
       // The groups keep the loaded list's spacing while dimmed.
       expect(await groupGap(page)).toBe(loadedGap);
       await capture(page, `automations-list-reconnecting-${label}-${theme}`);

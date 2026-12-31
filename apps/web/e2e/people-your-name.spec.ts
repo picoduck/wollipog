@@ -25,7 +25,7 @@ async function open(page: Page) {
 
 const people = (page: Page) => page.getByRole("region", { name: "People" });
 const ownRow = (page: Page) => people(page).locator(".access-row").filter({ hasText: "You" });
-/** The pairing and offline banners are both page banners (§13.3). */
+/** The pairing banner is a page banner (§13.3). */
 const banners = (page: Page) => page.locator(".page-banner");
 
 async function expectRenamedInPlace(page: Page, before: { socketsOpened: number; identityRequests: number }, name: string) {

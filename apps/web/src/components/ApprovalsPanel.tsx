@@ -4,6 +4,7 @@ import { useApi } from "../api-context.js";
 import { approvalsPolicyAnchorId } from "../navigation.js";
 import { setQuestionResponseStyle, useQuestionResponseStyle, type QuestionResponseStyle } from "../question-response-style.js";
 import { Notice } from "./Notice.js";
+import { useOnReconnect } from "./State.js";
 import { QuestionPoliciesPanel, type PolicyOwner } from "./QuestionPoliciesPanel.js";
 import { ToolPoliciesList } from "./ToolPoliciesList.js";
 import { SegmentedRow, SettingsGroup } from "./ui/SettingsRows.js";
@@ -34,27 +35,41 @@ export function ApprovalsPanel({ policyId }: { policyId?: string }) {
   const [attempt, setAttempt] = useState(0);
   const [showSkeleton, setShowSkeleton] = useState(false);
 
+  /** Only the newest read counts, with what was saved since it started: it may not include that. */
+  const generation = useRef(0);
+  const savedSinceRead = useRef<GovernancePolicy[]>([]);
+  const read = useCallback(async () => {
+    const mine = ++generation.current;
+    savedSinceRead.current = [];
+    try {
+      const [{ policies }, identity] = await Promise.all([api.governancePolicies(), api.getIdentity()]);
+      if (mine !== generation.current) return;
+      setLoad({ status: "ready", policies: savedSinceRead.current.reduce(withSaved, policies), owner: identity.context });
+    } catch (error) {
+      // A list already on screen stays when reading it again fails.
+      if (mine === generation.current) {
+        setLoad((current) => current.status === "ready" ? current : { status: "failed", message: (error as Error).message });
+      }
+    }
+  }, [api]);
+  useOnReconnect(() => { void read(); });
+
   useEffect(() => {
     let active = true;
     setLoad({ status: "loading" });
     setShowSkeleton(false);
     const timer = window.setTimeout(() => { if (active) setShowSkeleton(true); }, SKELETON_DELAY_MS);
-    void Promise.all([api.governancePolicies(), api.getIdentity()]).then(([result, identity]) => {
-      if (active) setLoad({ status: "ready", policies: result.policies, owner: identity.context });
-    }).catch((error: Error) => {
-      if (active) setLoad({ status: "failed", message: error.message });
-    });
+    void read();
     return () => {
       active = false;
+      generation.current += 1;
       window.clearTimeout(timer);
     };
-  }, [api, attempt]);
+  }, [read, attempt]);
 
   const onSaved = useCallback((saved: GovernancePolicy) => {
-    setLoad((current) => current.status !== "ready" ? current : {
-      ...current,
-      policies: [...current.policies.filter((policy) => policy.policyId !== saved.policyId), saved],
-    });
+    savedSinceRead.current.push(saved);
+    setLoad((current) => current.status !== "ready" ? current : { ...current, policies: withSaved(current.policies, saved) });
   }, []);
 
   useScrollToPolicy(policyId, load.status === "ready");
@@ -82,6 +97,10 @@ export function ApprovalsPanel({ policyId }: { policyId?: string }) {
       )}
     </>
   );
+}
+
+function withSaved(policies: GovernancePolicy[], saved: GovernancePolicy): GovernancePolicy[] {
+  return [...policies.filter((policy) => policy.policyId !== saved.policyId), saved];
 }
 
 const ANSWER_QUESTIONS_IN = [

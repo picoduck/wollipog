@@ -8,7 +8,6 @@ import {
 } from "../runners.js";
 import { statusMeta } from "../status-meta.js";
 import { AllMachinesIcon, CapacityIcon, ComputerIcon, GlobeIcon, SearchIcon } from "./Icons.js";
-import { Notice } from "./Notice.js";
 import { StaleContent } from "./StaleContent.js";
 import { State } from "./State.js";
 import { StatusBadge } from "./StatusBadge.js";
@@ -22,7 +21,7 @@ export interface MachineListProps {
   /** The selected machine's runner id; a phone passes none, since its list never shows one (§5.2). */
   selectedId: string | null;
   onSelect: (runnerId: string) => void;
-  /** Disconnected: the rows are last-known, dimmed under a Reconnecting… line (§12.5). */
+  /** Disconnected: the rows are last-known and dimmed (§12.5). */
   stale: boolean;
   /** The list's one scroll container, which the page restores on a phone's Back. */
   bodyRef?: Ref<HTMLDivElement>;
@@ -54,22 +53,18 @@ export function MachineList({ entries, selectedId, onSelect, stale, bodyRef, onB
 
   return (
     <aside className="master-detail-list" aria-label="Machines" data-focus-zone="list" tabIndex={-1}>
-      {(stale || grouped) && (
+      {grouped && (
         <div className="master-detail-list-head machine-list-head">
-          {/* The line says why the rows are dim, so it stays out of the dimming itself (§12.5). */}
-          {stale && <Notice compact tone="neutral" role="status">Reconnecting…</Notice>}
-          {grouped && (
-            <label className="input-affix">
-              <span className="input-affix-text" aria-hidden="true"><SearchIcon size={14} /></span>
-              <input
-                type="search"
-                aria-label="Filter Machines"
-                placeholder="Filter machines"
-                value={query}
-                onChange={(event) => setQuery(event.target.value)}
-              />
-            </label>
-          )}
+          <label className="input-affix">
+            <span className="input-affix-text" aria-hidden="true"><SearchIcon size={14} /></span>
+            <input
+              type="search"
+              aria-label="Filter Machines"
+              placeholder="Filter machines"
+              value={query}
+              onChange={(event) => setQuery(event.target.value)}
+            />
+          </label>
         </div>
       )}
       <div ref={bodyRef} className="master-detail-list-body clip-focus" onScroll={onBodyScroll}>

@@ -18,7 +18,7 @@ import { ApiProvider } from "../api-context.js";
 import { assertNoDomNode } from "../dom-test-assertions.js";
 import { installDomTestCleanup } from "../dom-test-cleanup.js";
 import type { View, ViewNavigation } from "../navigation.js";
-import { StoreProvider } from "../store.js";
+import { StoreProvider, useStoreActions } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { periodLabel } from "../usage-view-model.js";
 import { FeedbackProvider } from "./FeedbackProvider.js";
@@ -1261,8 +1261,13 @@ class FleetSocket implements UiSocket {
 }
 
 let fleetSequence = 0;
+let refreshConnection: ReturnType<typeof useStoreActions>["refreshConnection"];
+function RefreshProbe() {
+  refreshConnection = useStoreActions().refreshConnection;
+  return null;
+}
 /** UsageView under a store that knows `runners`, as it renders in the shell. */
-async function renderWithFleet(client: ApiClient, runners: readonly RunnerView[]) {
+async function renderWithFleet(client: ApiClient, runners: readonly RunnerView[], tab: "api" | null = "api") {
   const container = domWindow.document.createElement("div") as unknown as HTMLDivElement;
   domWindow.document.body.append(container as never);
   const root = createRoot(container);
@@ -1279,7 +1284,7 @@ async function renderWithFleet(client: ApiClient, runners: readonly RunnerView[]
   await act(async () => {
     root.render(
       <ApiProvider client={client}>
-        <StoreProvider connection={connection} navigation={navigation}><UsageView tab="api" /></StoreProvider>
+        <StoreProvider connection={connection} navigation={navigation}><RefreshProbe /><UsageView {...(tab ? { tab } : {})} /></StoreProvider>
       </ApiProvider>,
     );
   });
@@ -1311,6 +1316,104 @@ const usageClient = (usage: UsageAggregationResponse, users: UserCostWindows[] =
 /** Each body row of the open Breakdown table, as its cells' text. */
 const breakdownCells = (container: HTMLElement) => [...container.querySelectorAll("#usage-breakdown-panel tbody tr")]
   .map((row) => [...row.children].map((cell) => cell.textContent ?? ""));
+
+test("a reconnect reads the subscriptions on screen again (#5563)", async () => {
+  let reads = 0;
+  const client = {
+    ...usageClient(response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day")),
+    subscriptionUsage: async () => {
+      reads += 1;
+      return { sources: [], staleAfterMs: 600_000, generatedAt: Date.now() };
+    },
+  } as unknown as ApiClient;
+  const view = await renderWithFleet(client, fleet, null);
+  try {
+    const before = reads;
+    let refreshed: boolean | undefined;
+    await act(async () => {
+      void refreshConnection().then((result) => { refreshed = result; });
+    });
+    await act(async () => {
+      view.socket.push({ type: "snapshot", runners: fleet, boxes: [], sessions: [] } as unknown as UiSnapshotMessage);
+      await settleLoad();
+    });
+    assert.equal(refreshed, true);
+    assert.equal(reads, before + 1);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("a manual Subscriptions refresh shows its own answer, whatever its clock says, or reads again when it fails (#5563)", async () => {
+  const usage = (remainingPercent: number, generatedAt: number) => ({
+    sources: [{ sourceId: "work", runnerId: "laptop", runnerName: "Laptop", agentId: "codex", agentName: "Codex",
+      provider: "codex", providerAccountId: "work", state: "available", freshness: "fresh", fetchedAt: Date.now(),
+      buckets: [{ id: "weekly", label: "Weekly", remainingPercent }] }],
+    staleAfterMs: 600_000, generatedAt,
+  });
+  let reads = 0;
+  let cached = usage(71, 2_000);
+  let answer!: (usage: object) => void;
+  let fail!: (reason: Error) => void;
+  const client = {
+    ...usageClient(response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day")),
+    subscriptionUsage: async () => { reads += 1; return cached; },
+    refreshSubscriptionUsage: () => new Promise((resolve, reject) => { answer = resolve; fail = reject; }),
+  } as unknown as ApiClient;
+  const view = await renderWithFleet(client, fleet, null);
+  try {
+    assert.match(view.container.textContent ?? "", /71%/);
+    const before = reads;
+    const refreshThroughReconnect = async () => {
+      const refreshAll = [...view.container.querySelectorAll("button")]
+        .find((button) => button.textContent?.includes("Refresh All"))!;
+      await act(async () => { refreshAll.click(); });
+      await act(async () => { void refreshConnection(); });
+      await act(async () => {
+        view.socket.push({ type: "snapshot", runners: fleet, boxes: [], sessions: [] } as unknown as UiSnapshotMessage);
+        await settleLoad();
+      });
+    };
+    await refreshThroughReconnect();
+    assert.equal(reads, before, "the refresh under way answers for the reconnect");
+    await act(async () => { answer({ ...usage(23, 1_000), refresh: { attempted: 1, failed: 0 } }); await settleLoad(); });
+    assert.match(view.container.textContent ?? "", /23%/);
+
+    await refreshThroughReconnect();
+    cached = usage(48, 3_000);
+    await act(async () => { fail(new Error("lost")); await settleLoad(); });
+    assert.match(view.container.textContent ?? "", /48%/);
+  } finally {
+    await view.unmount();
+  }
+});
+
+test("a By Person read that started before a reconnect can't replace the one after it (#5563)", async () => {
+  const person = (userName: string): UserCostWindows => ({ userId: userName, userName, todayUsd: 1, last7DaysUsd: 1,
+    last30DaysUsd: 1, dailyBudgetUsd: null });
+  const answers: ((users: UserCostWindows[]) => void)[] = [];
+  const client = {
+    ...usageClient(response([bucket(Date.UTC(2026, 0, 1), 100, 1)], "day")),
+    usageUsers: () => new Promise((resolve) => { answers.push((users) => resolve({ users })); }),
+  } as unknown as ApiClient;
+  const view = await renderWithFleet(client, fleet);
+  try {
+    await act(async () => { view.socket.onclose?.({ code: 1006 }); });
+    await act(async () => { void refreshConnection(); });
+    await act(async () => {
+      view.socket.push({ type: "snapshot", runners: fleet, boxes: [], sessions: [] } as unknown as UiSnapshotMessage);
+      await settleLoad();
+    });
+    assert.equal(answers.length, 2);
+    await chooseBreakdown(view.container, "By Person");
+    await act(async () => { answers[1]!([person("After")]); await settleLoad(); });
+    await act(async () => { answers[0]!([person("Before")]); await settleLoad(); });
+    assert.match(view.container.textContent ?? "", /After/);
+    assert.doesNotMatch(view.container.textContent ?? "", /Before/);
+  } finally {
+    await view.unmount();
+  }
+});
 
 test("By Agent and By Machine name what they count, and By Model uses the catalog's names (#3013)", async () => {
   const usage: UsageAggregationResponse = {
@@ -1961,7 +2064,7 @@ test("a first load shows the overview's skeleton only after 300ms; a refetch kee
   await unmount();
 });
 
-test("while disconnected the last figures stay, dimmed, under Reconnecting…, and they reload once it is back (#3016)", async () => {
+test("while disconnected the last figures stay, dimmed, and they reload once it is back (#3016)", async () => {
   let calls = 0;
   let unreachable = false;
   const usage = response([bucket(Date.UTC(2026, 0, 1), 6, 0.06)]);
@@ -1978,12 +2081,10 @@ test("while disconnected the last figures stay, dimmed, under Reconnecting…, a
   assertNoDomNode(panel.querySelector(".is-stale"));
 
   await act(async () => { view.socket.onclose?.({ code: 1006 }); await drain(); });
-  const reconnecting = [...panel.querySelectorAll('[role="status"]')].find((node) => node.textContent === "Reconnecting…");
-  assert.ok(reconnecting, "one Reconnecting… line");
+  assert.doesNotMatch(panel.textContent ?? "", /Reconnecting…/, "the page header says why (§12.5)");
   const stale = panel.querySelector(".is-stale");
   assert.ok(stale, "the last figures are dimmed");
   assert.equal(stale!.querySelector(".usage-headline-value")?.textContent, "$0.06", "and still there");
-  assert.equal(stale!.contains(reconnecting!), false, "the Reconnecting… line itself is not dimmed");
   assertNoDomNode(panel.querySelector('[role="alert"]'), "never an error while disconnected");
 
   // A request that fails while the plane is unreachable leaves the dimmed figures, not an error.

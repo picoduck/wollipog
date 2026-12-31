@@ -66,7 +66,7 @@ import { useColumnAtLeast } from "./usePanelWidth.js";
 import { BudgetHistoryDialog } from "./BudgetHistoryDialog.js";
 import { Notice } from "./Notice.js";
 import { StaleContent } from "./StaleContent.js";
-import { State, useSnapshotState } from "./State.js";
+import { State, useSnapshotState, useOnReconnect } from "./State.js";
 import { BusyButton } from "./ui/BusyButton.js";
 
 const RANGES = [7, 30, 90, 365] as const;
@@ -432,7 +432,7 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
   // Budget and History (#3015): open, and whether Change Budget… opened it at the budget field.
   const [budgetHistory, setBudgetHistory] = useState<{ focusBudget: boolean } | null>(null);
   const subscriptions = useSubscriptionUsage(tab !== "api");
-  // §12.5: while the control plane is unreachable the last figures stay, dimmed, under Reconnecting…
+  // §12.5: while the control plane is unreachable the last figures stay, dimmed.
   const { offline } = useSnapshotState();
   const navigate = useOptionalNavigate();
   const [showSkeleton, setShowSkeleton] = useState(false);
@@ -499,14 +499,6 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
     return () => window.clearTimeout(timer);
   }, [firstLoad, offline]);
 
-  // Back online, the figures kept while disconnected are reloaded: they may be out of date, and a
-  // request that failed while the plane was unreachable never said so.
-  const wasOffline = useRef(offline);
-  useEffect(() => {
-    if (wasOffline.current && !offline) void load(daysRef.current, granularityRef.current);
-    wasOffline.current = offline;
-  }, [offline, load]);
-
   // Refresh Rates loads a newer rate table so models released since the last fetch are priced from
   // now on, then reloads the window. Nothing already recorded is re-priced.
   const refreshRates = async () => {
@@ -532,9 +524,12 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
     }
   };
 
+  const usersGeneration = useRef(0);
   const loadUsers = useCallback(async () => {
+    const generation = ++usersGeneration.current;
     // Settled apart, so a people list that fails never withholds the budget Budget and History needs.
     const [budget, list] = await Promise.allSettled([api.usageDailyBudget(), api.usageUsers()]);
+    if (generation !== usersGeneration.current) return;
     if (budget.status === "fulfilled") setDailyBudget(budget.value.dailyBudget);
     if (list.status === "fulfilled") setUsers(list.value.users);
     const failure = budget.status === "rejected" ? budget : list.status === "rejected" ? list : null;
@@ -546,6 +541,13 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
   useEffect(() => {
     void loadUsers();
   }, [loadUsers]);
+
+  // Back online, the figures kept while disconnected are reloaded: they may be out of date, and a
+  // request that failed while the plane was unreachable never said so.
+  useOnReconnect(() => {
+    void load(daysRef.current, granularityRef.current);
+    void loadUsers();
+  });
 
   /** A saved budget shows in By Person's sentence at once, and its rows reload with the new limit. */
   const budgetSaved = (budget: UsageDailyBudgetPolicy) => {
@@ -894,8 +896,6 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
               Wollipog didn't answer. Recording continues, and nothing is lost.
             </State>
           ) : data && (
-            <>
-            {offline && <Notice compact tone="neutral" role="status" className="list-reconnecting">Reconnecting…</Notice>}
             <StaleContent stale={offline}>
             {/* Refetches keep the previous render in place instead of flashing a skeleton: the frame
                holds and the numbers update where they stand. */}
@@ -1072,7 +1072,6 @@ export function UsageView({ tab: routeTab, onSelectTab, onOpenConnections }: {
 
             </div>
             </StaleContent>
-            </>
           )}
         </div>
       )}

@@ -379,6 +379,9 @@ export interface State {
   sessionSummarySnapshots: boolean;
   /** Monotonic reconnect generation used to revalidate REST-only routed resources. */
   snapshotRevision: number;
+  /** A connection has failed or been lost, the first attempt included, so a snapshot after it is a
+   * recovery even when it is the first one. */
+  connectionHasFailed?: boolean;
   /** Advanced each time the control plane reports a member directory change that left this
    * viewer's access alone (#2606), so the viewer's identity reloads without a reconnect. */
   identityDirectoryRevision: number;
@@ -967,6 +970,7 @@ function reducer(state: State, action: Action): State {
       let next: State = {
         ...state,
         conn: action.conn,
+        connectionHasFailed: state.connectionHasFailed || action.conn === "offline" || action.conn === "unauthorized",
         ...(action.credential === undefined ? {} : {
           socketCredential: action.credential,
           ...(state.socketCredential === undefined || state.socketCredential === action.credential
@@ -2000,7 +2004,7 @@ export class Store {
   private cancelScheduledPublish: (() => void) | null = null;
   private inboxPersistenceEnabled = true;
   private attentionActivation = 0;
-  private reconnectHandler: (() => boolean) | null = null;
+  private connectionRequester: ((refresh: boolean) => Promise<boolean> | null) | null = null;
   /** Inactive readers retain one contiguous loaded slice, without remaining subscribed. Bounds
    * apply to the entire slice: keeping a head and tail would silently lose the middle. */
   private readonly readerCache = new Map<string, {
@@ -2449,17 +2453,24 @@ export class Store {
     return next;
   }
 
-  /** The provider's socket lifecycle owns the retry timer, so it registers how to bring it forward. */
-  setReconnectHandler = (handler: (() => boolean) | null): void => {
-    this.reconnectHandler = handler;
+  /** The provider's socket lifecycle owns the socket and its retry timer, so it registers how to ask. */
+  setConnectionRequester = (requester: ((refresh: boolean) => Promise<boolean> | null) | null): void => {
+    this.connectionRequester = requester;
   };
 
   /**
-   * Retry Now (docs/design-system.md §12.5): cancel the pending retry and connect immediately.
-   * Returns whether an attempt started; while a connection is opening or online there is no pending
-   * retry, so this does nothing.
+   * Try Now (docs/design-system.md §12.5): cancel the pending retry and connect immediately, or adopt
+   * the attempt that is already opening. Either way the attempt ends within `REQUESTED_ATTEMPT_MS`.
+   * Returns whether an attempt is now open for the person; online there is nothing to retry.
    */
-  reconnectNow = (): boolean => this.reconnectHandler?.() ?? false;
+  reconnectNow = (): boolean => (this.connectionRequester?.(false) ?? null) !== null;
+
+  /**
+   * Pull to refresh (§15.4). Disconnected, this is Try Now. Online it replaces the connection, which
+   * delivers everything again, has pages read their own data as after any reconnect, and finds a
+   * connection that has died silently. Resolves whether the new inventory arrived.
+   */
+  refreshConnection = (): Promise<boolean> => this.connectionRequester?.(true) ?? Promise.resolve(false);
 
   /**
    * A view that asks for something to be focused — a session's attention target, a Settings
@@ -3116,6 +3127,9 @@ function supersedePaletteCatalog(msg: ControlPlaneToUi): void {
 
 const StoreContext = createContext<Store | null>(null);
 
+/** How long a connection a person asked for may stay silent before it counts as failed (§12.5). */
+export const REQUESTED_ATTEMPT_MS = 10_000;
+
 const defaultUiConnection = createBrowserUiConnection({
   instanceId: "local",
   runtimeKey: "local:0",
@@ -3183,6 +3197,33 @@ export function StoreProvider({
     let closed = false;
     let reconnectDelay = 1_500;
     let cancelBackgroundObservations = () => {};
+    const discardSocket = (ws: UiSocket | null) => {
+      if (!ws) return;
+      ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
+      ws.close();
+    };
+    // The connection a person asked for (Try Now, a pull) and is waiting on.
+    let request: { result: Promise<boolean>; settle: (ok: boolean) => void; timer: number } | null = null;
+    const settleRequest = (ok: boolean) => {
+      if (!request) return;
+      const { timer, settle } = request;
+      request = null;
+      window.clearTimeout(timer);
+      settle(ok);
+    };
+    // A browser can leave a silent connection open for minutes, and closing it can wait as long for the
+    // peer, so its end is reported here instead. One that is still delivering may take its time.
+    const silenceTimer = () => window.setTimeout(() => {
+      const lost = wsRef.current?.onclose;
+      discardSocket(wsRef.current);
+      lost?.({ code: 1006 });
+    }, REQUESTED_ATTEMPT_MS);
+    const awaitConnection = (): Promise<boolean> => {
+      let settle!: (ok: boolean) => void;
+      const result = new Promise<boolean>((resolve) => { settle = resolve; });
+      request = { result, settle, timer: silenceTimer() };
+      return result;
+    };
     const subscriptionSync = new UiSubscriptionSynchronizer();
     // Lives as long as the store, not the socket: the server's admission window survives reconnects.
     const subscriptionPacer = new UiSubscriptionPacer();
@@ -3300,6 +3341,11 @@ export function StoreProvider({
             backgroundInventories.delete(msg.sessionId);
           }
           store.receiveFrame(msg, Date.now());
+          if (request && store.getState().inventoryCurrent) settleRequest(true);
+          else if (request) {
+            window.clearTimeout(request.timer);
+            request.timer = silenceTimer();
+          }
           if (msg.type === "assistant_thread_upsert") announceAssistantThread(msg.thread);
           const sessions: readonly SessionView[] = msg.type === "snapshot" || msg.type === "session_snapshot_page"
             ? msg.sessions
@@ -3324,6 +3370,7 @@ export function StoreProvider({
         // fast loop can't fix a missing credential, but a re-pair elsewhere should self-heal.
         const unauthorized = ev.code === 1008;
         dispatch({ type: "conn", conn: unauthorized ? "unauthorized" : "offline", authRequired: unauthorized || undefined });
+        settleRequest(false);
         // Equal jitter avoids synchronized retry waves, while the exponential window is capped.
         const jittered = reconnectDelay * (0.5 + Math.random() * 0.5);
         // 1013 is the CP's per-window admission refusing this caller (#3122). Its window survives
@@ -3348,29 +3395,37 @@ export function StoreProvider({
       if (reconnectRef.current) window.clearTimeout(reconnectRef.current);
       reconnectRef.current = null;
       cancelBackgroundObservations();
-      const ws = wsRef.current;
-      if (ws) {
-        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-        ws.close();
-        wsRef.current = null;
-      }
+      settleRequest(false);
+      discardSocket(wsRef.current);
+      wsRef.current = null;
       open();
     };
     const unsubscribeCredentialChanges = connection.onCredentialChange?.(onTokenChanged);
-    // Only a pending retry can be brought forward. While a socket is opening or online there is
-    // none, so a second Retry Now never opens a second socket; automatic retries retain backoff.
-    store.setReconnectHandler(() => {
-      const conn = store.getState().conn;
-      if (closed || reconnectRef.current === null || conn === "connecting" || conn === "online") return false;
-      window.clearTimeout(reconnectRef.current);
-      reconnectRef.current = null;
-      open();
-      return true;
+    // An attempt already opening is adopted, so a second Try Now or pull never opens a second socket;
+    // automatic retries retain backoff.
+    store.setConnectionRequester((refresh) => {
+      if (closed) return null;
+      const { conn } = store.getState();
+      if (conn === "online" && !refresh) return null;
+      if (request) return request.result;
+      if (conn === "online") {
+        discardSocket(wsRef.current);
+        // Shell output sent between the two connections reaches neither.
+        dispatch({ type: "shell_stream_incomplete" });
+        open();
+      } else if (conn !== "connecting") {
+        if (reconnectRef.current === null) return null;
+        window.clearTimeout(reconnectRef.current);
+        reconnectRef.current = null;
+        open();
+      }
+      return awaitConnection();
     });
     open();
     return () => {
       closed = true;
-      store.setReconnectHandler(null);
+      store.setConnectionRequester(null);
+      settleRequest(false);
       unsubscribeCredentialChanges?.();
       unsubscribeSubscriptions();
       cancelBackgroundObservations();
@@ -3378,12 +3433,8 @@ export function StoreProvider({
       reconnectRef.current = null;
       if (subscriptionPaceTimer !== null) window.clearTimeout(subscriptionPaceTimer);
       subscriptionPaceTimer = null;
-      const ws = wsRef.current;
-      if (ws) {
-        ws.onopen = ws.onmessage = ws.onclose = ws.onerror = null;
-        ws.close();
-        wsRef.current = null;
-      }
+      discardSocket(wsRef.current);
+      wsRef.current = null;
     };
   }, [connection.runtimeKey, store]);
 
@@ -3482,7 +3533,7 @@ export function useHasStore(): boolean {
 }
 
 /** Stable action handles (never cause re-renders). */
-export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadPromptWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "streamCoverageThrough" | "streamCoverageGapAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow"> {
+export function useStoreActions(): Pick<Store, "dispatch" | "navigate" | "setInboxPersistenceEnabled" | "setInboxSelection" | "setInboxSplit" | "setInboxRatio" | "setFilters" | "loadEvents" | "loadTurnStartWindow" | "loadPromptWindow" | "loadHistoryPreviewHandoff" | "loadOlderEvents" | "beginOlderEventsLoad" | "failOlderEventsLoad" | "eventWindowBase" | "loadSession" | "beginSessionDetailLoad" | "getSession" | "beginSessionsBackfill" | "beginEventHistoryLoad" | "failEventHistoryLoad" | "isEventGapRecoveryCurrent" | "beginEventGapRecovery" | "cancelEventGapRecovery" | "finishEventGapRecovery" | "loadEventGapWindow" | "deferEventTail" | "beginLaterEventsLoad" | "loadLaterEvents" | "failLaterEventsLoad" | "promoteDeferredEventTail" | "watchEventReader" | "eventHighWater" | "recoveryAfter" | "recoveryReadAfter" | "streamCoverageThrough" | "streamCoverageGapAfter" | "eventEpoch" | "reconcileShellOutputs" | "loadShellHistory" | "removeShellOutput" | "reconnectNow" | "refreshConnection"> {
   return useStoreHandle();
 }
 

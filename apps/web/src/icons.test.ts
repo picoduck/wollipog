@@ -50,7 +50,9 @@ function sourceSlice(source: string, startAnchor: string, endAnchor: string): st
 // from usage buckets, so there is no glyph to route through Icons.tsx.
 // ContextWindowMeter's ring is a data mark too: a progress arc whose length is the session's
 // context fill, not a glyph.
-const SVG_OWNERS = ["components/AgentIcon.tsx", "components/ContextWindowMeter.tsx", "components/Icons.tsx", "components/UsageChart.tsx"];
+// PullToRefresh's ring is the same kind of mark: an arc whose length is how far the pull has come.
+const SVG_OWNERS = ["components/AgentIcon.tsx", "components/ContextWindowMeter.tsx", "components/Icons.tsx",
+  "components/PullToRefresh.tsx", "components/UsageChart.tsx"];
 
 test("the SVG ownership inventory covers every production SVG-owning file", () => {
   const actual = sourceFiles(SRC)

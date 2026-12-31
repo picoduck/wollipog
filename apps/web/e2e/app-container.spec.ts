@@ -13,13 +13,12 @@ import { dialogMotionSettled } from "./dialog-motion";
 const EVIDENCE_DIR = process.env.EVIDENCE_DIR;
 
 const shell = (path: string, banner: boolean) =>
-  `/command-inbox-projects-e2e.html?fullShell=1&reminders=1${banner ? "&offlineBanner=1" : ""}`
+  `/command-inbox-projects-e2e.html?fullShell=1&reminders=1${banner ? "&connectionLost=refused" : ""}`
   + `&path=${encodeURIComponent(path)}`;
 
 async function openShell(page: Page, path: string, title: string, banner: boolean) {
   await page.goto(shell(path, banner));
   await expect(page.getByRole("heading", { level: 1, name: title, exact: true })).toBeVisible();
-  // The offline banner is held back for 2s of disconnection (§12.5).
   if (banner) await expect(page.locator(".main > .notice.page-banner")).toBeVisible();
   else await expect(page.locator(".notice.page-banner")).toHaveCount(0);
 }

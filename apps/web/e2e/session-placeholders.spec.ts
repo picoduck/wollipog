@@ -126,9 +126,12 @@ test("Loading shows skeleton rows and no sentence about the control plane", asyn
 });
 
 test("offline and unpaired states name the next step without Wollipog's internals", async ({ page }) => {
-  await open(page, 1440, MISSING, "&offlineBanner=1");
+  await open(page, 1440, MISSING, "&connectionLost=1");
   await expect(page.locator("#page-title")).toHaveText("Waiting to Reconnect");
   await expect(page.getByText("Wollipog opens this session when the connection comes back.")).toBeVisible();
+  // Its bar has no title, but still says how long and offers Try Now (§12.5).
+  await expect(page.locator(".session-bar .connection-line")).toHaveText(/^Offline since/u, { timeout: 15_000 });
+  await expect(page.locator(".session-bar").getByRole("button", { name: "Try Now" })).toBeVisible();
 
   await open(page, 1440, MISSING, "&pairingRequired=1");
   await expect(page.locator("#page-title")).toHaveText("Pair to Load Session");

@@ -1693,10 +1693,9 @@ test("a machine's route opens it directly, and an unknown one says Machine Not F
   await expect(page.getByRole("heading", { name: "All Machines" })).toBeVisible();
 });
 
-test("disconnected, the last-known rows stay dimmed under Reconnecting… (#2985)", async ({ page }) => {
+test("disconnected, the last-known rows stay, dimmed (#2985)", async ({ page }) => {
   await page.evaluate(() => window.__WOLLIPOG_MACHINE_E2E__.disconnect());
   const list = page.getByRole("complementary", { name: "Machines" });
-  await expect(list.getByRole("status").filter({ hasText: "Reconnecting…" })).toBeVisible();
   await expect(list.locator(".is-stale").locator("button.row.row-2")).toHaveCount(1);
 });
 

@@ -438,15 +438,15 @@ for (const status of ["idle", "starting", "stopped"] as const) {
 }
 
 for (const status of ["idle", "starting"] as const) {
-  test(`a once-empty ${status} history cached while disconnected is the neutral notice alone`, async () => {
+  test(`a once-empty ${status} history stays as it was while disconnected`, async () => {
     const view = await mountSession({ status });
     try {
       await view.resolveTail(emptyHistory);
+      const known = view.scroller.querySelector(".state")?.textContent;
+      assert.ok(known);
       await view.disconnect();
-      const notices = view.reader.querySelectorAll(".notice");
-      assert.equal(notices.length, 1, "one notice");
-      assert.equal(notices[0]!.textContent, "Showing cached activity while disconnected.");
-      assertNoDomNode(view.scroller.querySelector(".state"), "offline outranks the empty state (§12.5)");
+      assertNoDomNode(view.reader.querySelector(".notice"), "the session's bar says why (§12.5)");
+      assert.equal(view.scroller.querySelector(".state")?.textContent, known);
     } finally {
       await view.unmount();
     }

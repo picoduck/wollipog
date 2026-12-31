@@ -1,7 +1,9 @@
 import React, { createContext, Fragment, useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type Ref } from "react";
 import { ChevronDownIcon, ChevronLeftIcon, MoreHorizontalIcon, PlusIcon, SearchIcon } from "./Icons.js";
+import { ConnectionLine, TryNowButton, useConnectionStatus, useTryNowOffered } from "./ConnectionStatus.js";
 import { useAccessibleMenu } from "./interactions.js";
 import { MenuItem, MenuSeparator, MenuSurface } from "./Menu.js";
+import { PullToRefreshRow } from "./PullRow.js";
 import { useIsCompact, useIsMobile } from "./useIsMobile.js";
 import { windowDragRegion } from "../desktop-window.js";
 
@@ -207,6 +209,7 @@ export function PageHeader({
   // (§3.3, §15.1). The order lives in the markup, not the stylesheet, so Tab follows what is drawn.
   // The two are one keyed pair, so crossing 760px reorders them and keeps an open menu open.
   const phone = useIsMobile();
+  const tryNow = useTryNowOffered();
   const primaryButton = primary?.items ? (
     <PageMenuButton key="primary" action={primary} items={primary.items} variant="primary" />
   ) : primary && (
@@ -226,14 +229,19 @@ export function PageHeader({
     </button>
   );
   return (
+    <>
     <header className="page-header" {...windowDragRegion()}>
       <div className="page-header-row">
         <div className="page-heading">
-          <h1 id="page-title" className="page-title" tabIndex={-1}>{title}</h1>
+          <div className="page-title-row">
+            <h1 id="page-title" className="page-title" tabIndex={-1}>{title}</h1>
+            <ConnectionLine />
+          </div>
           {description && <p className="page-desc" title={description}>{description}</p>}
         </div>
-        {(onSearch || controls || primary || secondary.length > 0 || menu.length > 0) && (
+        {(tryNow || onSearch || controls || primary || secondary.length > 0 || menu.length > 0) && (
           <div className="page-actions">
+            <TryNowButton />
             {onSearch && <AppBarSearch onSearch={onSearch} />}
             {controls && <div className="page-controls">{controls}</div>}
             {slots.filter(({ slot }) => slot <= PAGE_HEADER_VISIBLE_SECONDARIES).map(({ action, slot }) => action.items ? (
@@ -261,6 +269,8 @@ export function PageHeader({
       </div>
       {tabs && <div className="page-tabs">{tabs}</div>}
     </header>
+    <PullToRefreshRow />
+    </>
   );
 }
 
@@ -324,6 +334,9 @@ export function DetailBar({
   const actions = menuSearch ? [{ label: "Search", icon: <SearchIcon />, onClick: menuSearch }, ...menu] : menu;
   const headingRef = useRef<HTMLDivElement>(null);
   const hasStatus = Boolean(status);
+  // The line takes room from the title, so what fits beside it is measured again.
+  const connection = useConnectionStatus().phase;
+  const tryNow = useTryNowOffered();
   const phoneTitleIsInteractive = phone && Boolean(renderTitle);
   // Whether the badge is a dot is measured against the full badge, every time, so the answer never
   // depends on the previous one. The attribute is written straight to the DOM inside one layout
@@ -368,7 +381,7 @@ export function DetailBar({
       resized?.disconnect();
       relabelled?.disconnect();
     };
-  }, [compact, title, hasStatus, phoneTitleIsInteractive]);
+  }, [compact, title, hasStatus, phoneTitleIsInteractive, connection]);
   const action = (item: DetailBarAction, kind: "btn" | "btn primary") => {
     const iconOnly = (compact || (phone && Boolean(item.iconOnPhone))) && Boolean(item.icon);
     return (
@@ -386,6 +399,7 @@ export function DetailBar({
     );
   };
   return (
+    <>
     <header className="detail-bar" {...windowDragRegion()}>
       <button type="button" className="icon-btn detail-bar-back" onClick={onBack} title={backLabel} aria-label={backLabel}>
         <ChevronLeftIcon />
@@ -393,9 +407,11 @@ export function DetailBar({
       <div ref={headingRef} className="detail-bar-heading">
         {renderTitle ? renderTitle(title) : <h1 id="page-title" className="detail-bar-title" tabIndex={-1} title={title}>{title}</h1>}
         {status && <span className="detail-bar-status">{status}</span>}
+        <ConnectionLine />
       </div>
-      {(onSearch || primary || secondary || actions.length > 0 || controls) && (
+      {(tryNow || onSearch || primary || secondary || actions.length > 0 || controls) && (
         <div className="detail-bar-actions">
+          <TryNowButton />
           {onSearch && !menuSearch && <AppBarSearch onSearch={onSearch} />}
           {secondary && action(secondary, "btn")}
           {controls}
@@ -404,6 +420,8 @@ export function DetailBar({
         </div>
       )}
     </header>
+    <PullToRefreshRow />
+    </>
   );
 }
 

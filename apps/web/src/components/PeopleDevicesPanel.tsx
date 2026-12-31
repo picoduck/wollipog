@@ -607,7 +607,7 @@ const IDENTITY_SKELETON_ROWS = 3;
 /**
  * The People and Devices tab around its panel (#2997): the one state it shows before the directory
  * is there, or the panel itself. An unpaired device shows one line, since the pairing banner is the
- * next step; a lost connection keeps the last lists, dimmed, under Reconnecting… (§12.5).
+ * next step; a lost connection keeps the last lists, dimmed (§12.5).
  */
 export function PeopleDevicesTab({
   identity,
@@ -631,12 +631,9 @@ export function PeopleDevicesTab({
   if (identity) {
     // The panel stays mounted through a disconnect, so its last device list and reveals survive it.
     return (
-      <>
-        {offline && <State variant="offline" className="access-state">Reconnecting…</State>}
-        <StaleContent stale={offline}>
-          <PeopleDevicesPanel identity={identity} onIdentityChange={onIdentityChange} offline={offline} />
-        </StaleContent>
-      </>
+      <StaleContent stale={offline}>
+        <PeopleDevicesPanel identity={identity} onIdentityChange={onIdentityChange} offline={offline} />
+      </StaleContent>
     );
   }
   if (offline) return <State variant="offline" className="access-state">Reconnecting…</State>;

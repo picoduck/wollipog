@@ -43,7 +43,7 @@ import { AutomationsIcon } from "./Icons.js";
 import { Notice } from "./Notice.js";
 import { DetailBar } from "./PageHeader.js";
 import { SaveBar } from "./SaveBar.js";
-import { State } from "./State.js";
+import { State, useSnapshotEverLoaded } from "./State.js";
 import { Checkbox, ChoiceRows, Select, type ChoiceRowOption, type SelectOption } from "./ui/ChoiceControls.js";
 
 type ActionKind = AutomationAction["kind"];
@@ -157,7 +157,8 @@ function firstMachine(runners: ReadonlyMap<string, RunnerView>): Runner {
 export function AutomationEditor({ route }: { route: AutomationEditorRoute }) {
   const api = useApi();
   const { navigate } = useStoreActions();
-  const snapshotLoaded = useStoreSelector((state) => state.snapshotLoaded);
+  // Once: a reconnect loads the inventory again, and the form keeps its unsaved changes meanwhile.
+  const everLoaded = useSnapshotEverLoaded();
   const automationId = route.kind === "edit" ? route.automationId : null;
   const [stored, setStored] = useState<
     | { state: "loading" }
@@ -226,7 +227,7 @@ export function AutomationEditor({ route }: { route: AutomationEditorRoute }) {
       </State>
     ));
   }
-  if (!snapshotLoaded || retiredId || (automationId !== null && !automation)) {
+  if (!everLoaded || retiredId || (automationId !== null && !automation)) {
     return frame(fallbackTitle, <State variant="loading">Loading the automation…</State>);
   }
   return (

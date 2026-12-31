@@ -23,6 +23,7 @@ import { startVisiblePolling } from "../visible-polling.js";
 import { usageLeftPercent, usageMeterClass, usageWindowAttention, usageWindowAttentionDetail } from "./AccountChoice.js";
 import { AgentIcon } from "./AgentIcon.js";
 import { Spinner } from "./common.js";
+import { useOnReconnect } from "./State.js";
 import { useFeedback } from "./FeedbackProvider.js";
 import { AccountIcon, ChevronRightIcon, ComputerIcon, RefreshIcon } from "./Icons.js";
 import { PersonalIdentifierRevealButton, PersonalIdentifierText, usePersonalIdentifierReveal } from "./PersonalIdentifier.js";
@@ -123,6 +124,7 @@ export function useSubscriptionUsage(active = true) {
     try {
       const next = await api.subscriptionUsage();
       if (!mounted.current) return;
+      if (dataRef.current && next.generatedAt < dataRef.current.generatedAt) return;
       dataRef.current = next;
       setData(next);
     } catch (cause) {
@@ -171,13 +173,9 @@ export function useSubscriptionUsage(active = true) {
     }
   }, [api]);
 
-  /** Quietly re-reads cached control-plane snapshots to discover reconnected runners, new accounts,
-   * or live session updates, then probes stale/reset-elapsed sources if any remain. */
-  const pollVisible = useCallback(async () => {
-    if (!activeRef.current || inFlight.current || loadInFlight.current || syncInFlight.current || autoInFlight.current) return;
-    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+  /** Quietly reads the cached control-plane snapshots, whose newest answer wins. */
+  const readLatest = useCallback(async () => {
     const startedManualSeq = manualRefreshSeq.current;
-    syncInFlight.current = true;
     try {
       const latest = await api.subscriptionUsage();
       if (!mounted.current || manualRefreshSeq.current !== startedManualSeq) return;
@@ -188,12 +186,21 @@ export function useSubscriptionUsage(active = true) {
       }
     } catch {
       // Fall back to checking existing cached sources without disruptive toasts.
-    } finally {
-      syncInFlight.current = false;
     }
+  }, [api]);
+
+  /** Quietly re-reads cached control-plane snapshots to discover reconnected runners, new accounts,
+   * or live session updates, then probes stale/reset-elapsed sources if any remain. */
+  const pollVisible = useCallback(async () => {
+    if (!activeRef.current || inFlight.current || loadInFlight.current || syncInFlight.current || autoInFlight.current) return;
+    if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+    const startedManualSeq = manualRefreshSeq.current;
+    syncInFlight.current = true;
+    await readLatest();
+    syncInFlight.current = false;
     if (!mounted.current || !activeRef.current || manualRefreshSeq.current !== startedManualSeq) return;
     await refreshStale();
-  }, [api, refreshStale]);
+  }, [readLatest, refreshStale]);
 
   // Trigger stale-while-revalidate when data arrives on an active, visible Subscriptions tab.
   useEffect(() => {
@@ -206,6 +213,10 @@ export function useSubscriptionUsage(active = true) {
     if (!active) return;
     return startVisiblePolling(() => { void pollVisible(); }, SUBSCRIPTION_USAGE_VISIBLE_CHECK_MS);
   }, [active, pollVisible]);
+
+  // Reads even while an earlier read is in flight: that one may predate the reconnect. A manual
+  // refresh shows its own answer, or reads again when it fails.
+  useOnReconnect(() => { if (activeRef.current && !inFlight.current) void readLatest(); });
 
   const refresh = useCallback(async (account?: SubscriptionRefreshAccount) => {
     if (inFlight.current) return;
@@ -238,11 +249,12 @@ export function useSubscriptionUsage(active = true) {
         tone: "error",
         detail: cause instanceof Error ? cause.message : undefined,
       });
+      void readLatest();
     } finally {
       inFlight.current = false;
       if (mounted.current) setRefreshing(null);
     }
-  }, [api, showToast]);
+  }, [api, readLatest, showToast]);
 
   const groups = useMemo(() => subscriptionAccountGroups(data?.sources ?? []), [data]);
   // The tab's count is exactly the window badges the tab shows (Exhausted, Approaching Limit,

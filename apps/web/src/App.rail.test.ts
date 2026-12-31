@@ -5,7 +5,6 @@ import { MOBILE_BREAKPOINT_PX } from "./components/useIsMobile.js";
 import { projectDeleteMessage } from "./project-actions.js";
 
 const app = readFileSync(new URL("./App.tsx", import.meta.url), "utf8");
-const offlineBanner = readFileSync(new URL("./components/OfflineBanner.tsx", import.meta.url), "utf8");
 const pairingBanner = readFileSync(new URL("./components/PairingBanner.tsx", import.meta.url), "utf8");
 const remoteInstanceBanner = readFileSync(new URL("./components/RemoteInstanceBanner.tsx", import.meta.url), "utf8");
 const feedbackProvider = readFileSync(new URL("./components/FeedbackProvider.tsx", import.meta.url), "utf8");
@@ -33,17 +32,15 @@ const newSessionDialog = readFileSync(new URL("./components/NewSessionDialog.tsx
 
 test("the application shell is rail-first and the legacy sidebar is fully retired", () => {
   const combined = [app, rail, inbox, shortcuts, css].join("\n");
-  // docs/design-system.md §13.3: the offline and pairing banners are one Notice page banner, whose
-  // tone icon is the scalable status icon treatment.
-  // Each lives in its own component: the offline banner so its Retry Now and build variants are
-  // testable, the remote instance banner so the instance harness can show it (#1970), and the pairing
-  // banner so its browser and desktop copy is DOM tested (#2303). The shell itself draws none.
+  // docs/design-system.md §13.3: the remote instance and pairing banners are one Notice page banner,
+  // whose tone icon is the scalable status icon treatment.
+  // Each lives in its own component: the remote instance banner so the instance harness can show it
+  // (#1970), and the pairing banner so its browser and desktop copy is DOM tested (#2303). The shell
+  // itself draws none.
   assert.doesNotMatch(app, /<Notice\b/, "the shell renders its banners through their components");
   assert.match(app, /<PairingBanner conn=\{conn\} \/>/);
   assert.equal(remoteInstanceBanner.match(/<Notice pageBanner tone="warning" role="status"/g)?.length, 1,
     "the remote instance banner renders the Notice page banner");
-  assert.equal(offlineBanner.match(/<Notice pageBanner tone="warning" role="status"/g)?.length, 1,
-    "the offline banner renders the Notice page banner");
   // The banner is the live region, so its pairing error is not a second one.
   assert.match(pairingBanner, /<Notice\s+pageBanner\s+tone="warning"\s+role="status"/);
   assert.doesNotMatch(pairingBanner, /role="alert"/, "a pairing error inside the status banner would be announced twice");
@@ -77,7 +74,7 @@ test("the application shell is rail-first and the legacy sidebar is fully retire
   assert.match(app, /instanceControl: desktopMultiInstance\s*\?\s*<InstanceSelector labelled=\{railPreferences\.labels\} \/>\s*:\s*undefined/);
   // The tile and the Instances card read one connection truth, the banner's (#2102).
   assert.match(app, /const instanceConnection = activeInstanceConnection\(\{ conn, authRequired, connectionLost \}\)/);
-  assert.match(app, /return <ActiveInstanceConnectionProvider value=\{instanceConnection\}>\{shell\}<\/ActiveInstanceConnectionProvider>;/);
+  assert.match(app, /<ActiveInstanceConnectionProvider value=\{instanceConnection\}>[\s\S]*\{shell\}[\s\S]*<\/ActiveInstanceConnectionProvider>/);
   assert.doesNotMatch(app, /appBarControl|PageChromeProvider|mobileInstanceControl/);
   assert.doesNotMatch(pageHeader, /appBarControl|PageChrome/);
   // Phone app bars carry the Search icon that opens the palette (#1978).

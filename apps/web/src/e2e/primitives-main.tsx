@@ -220,7 +220,7 @@ function CompactNoticeRows() {
       </Notice>
       <Notice tone="neutral" compact dataState="one-line-text">Saved on this device only.</Notice>
       <div style={{ maxWidth: 320 }}>
-        <TranscriptHistoryNotice kind="error" error="HTTP 502" loaded={40} total={120} machine="Build Box"
+        <TranscriptHistoryNotice error="HTTP 502" loaded={40} total={120} machine="Build Box"
           canRetry onRetry={() => undefined} />
       </div>
     </div>

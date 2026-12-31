@@ -14,7 +14,7 @@ import { FeedbackProvider } from "../components/FeedbackProvider.js";
 import { InstanceRecoveryShell } from "../components/InstanceRecoveryShell.js";
 import { InstanceSelector } from "../components/InstanceSelector.js";
 import { addRemoteInstanceAction, InstancesPanel } from "../components/InstancesPanel.js";
-import { OfflineBanner } from "../components/OfflineBanner.js";
+import { ConnectionStatusProvider, type ConnectionStatus } from "../components/ConnectionStatus.js";
 import { PageHeader } from "../components/PageHeader.js";
 import { Rail } from "../components/Rail.js";
 import { RemoteInstanceBanner } from "../components/RemoteInstanceBanner.js";
@@ -166,11 +166,17 @@ function Boundary() {
   return <Shell connection={connection} />;
 }
 
-/** The shell's part: the rail with the tile, and the banner the tile must agree with (#1970). */
+const ONLINE: ConnectionStatus = { phase: "idle", text: [], announcement: "", tryNow: () => false };
+const OFFLINE: ConnectionStatus = {
+  phase: "offline", text: ["Offline", "since 11:42 AM"], announcement: "Offline since 11:42 AM", tryNow: () => false,
+};
+
+/** The shell's part: the rail with the tile, and the banner or status line it must agree with (#1970). */
 function Shell({ connection }: { connection: ActiveInstanceConnection | null }) {
   const instances = useInstances();
   const { labels } = useRailPreferences();
   const addButtonRef = useRef<HTMLButtonElement>(null);
+  const remote = instances.activeProfile.kind === "remote";
   return (
     <ActiveInstanceConnectionProvider value={connection}>
       <div className="app">
@@ -184,13 +190,13 @@ function Shell({ connection }: { connection: ActiveInstanceConnection | null }) 
           onSearch={() => undefined}
         />
         <main className="main">
-          {connection && (instances.activeProfile.kind === "remote"
-            ? <RemoteInstanceBanner authenticationRequired={connection === "sign-in-required"} />
-            : connection === "reconnecting" && <OfflineBanner connecting={false} onRetryNow={() => false} developmentBuild={false} />)}
+          {connection && remote && <RemoteInstanceBanner authenticationRequired={connection === "sign-in-required"} />}
           {/* The Connections page's header and Instances tab, as RunnersView draws them (#3002). */}
           <div className="main-body">
             <div className="page">
-              <PageHeader title="Connections" primary={addRemoteInstanceAction(instances, addButtonRef)} />
+              <ConnectionStatusProvider value={connection === "reconnecting" && !remote ? OFFLINE : ONLINE}>
+                <PageHeader title="Connections" primary={addRemoteInstanceAction(instances, addButtonRef)} />
+              </ConnectionStatusProvider>
               <div className="connections-panel"><InstancesPanel addButtonRef={addButtonRef} /></div>
             </div>
           </div>

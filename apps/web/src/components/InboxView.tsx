@@ -2056,35 +2056,30 @@ export function InboxView({
     observer.observe(view);
     return () => observer.disconnect();
   }, [stacked]);
-  // The list head (the notice slot, the new-order line, Reconnecting…) takes whole rows of the
-  // stacked list's height (#2221): the rows start right under it and keep to whole rows, and the
-  // divider stays where the stored ratio puts it. What the head leaves of its last row is space
-  // under the last whole row, above the divider.
-  const listHeadRef = useRef<HTMLDivElement>(null);
+  // The list's notices take whole rows of the stacked list's height (#2221): the rows start right
+  // under them and keep to whole rows, and the divider stays where the stored ratio puts it. What
+  // the notices leave of their last row is space under the last whole row, above the divider.
   const listNoticesRef = useRef<HTMLDivElement>(null);
   // Put errors before even a long list of working reports in both visual and keyboard order.
   const [noticeErrors, setNoticeErrors] = useState<HTMLDivElement | null>(null);
   const showNoticeError = (notice: ReactNode) => noticeErrors && createPortal(notice, noticeErrors);
-  const [listHeadHeight, setListHeadHeight] = useState(0);
+  const [listNoticesHeight, setListNoticesHeight] = useState(0);
   useLayoutEffect(() => {
-    const head = listHeadRef.current;
-    if (!stacked || !head) {
-      setListHeadHeight(0);
+    const notices = listNoticesRef.current;
+    if (!stacked || !notices) {
+      setListNoticesHeight(0);
       return;
     }
-    const notices = listNoticesRef.current;
-    const measure = () => setListHeadHeight(head.getBoundingClientRect().height +
-      (notices?.getBoundingClientRect().height ?? 0));
+    const measure = () => setListNoticesHeight(notices.getBoundingClientRect().height);
     measure();
     if (typeof ResizeObserver === "undefined") return;
     const observer = new ResizeObserver(measure);
-    observer.observe(head);
-    if (notices) observer.observe(notices);
+    observer.observe(notices);
     return () => observer.disconnect();
   }, [stacked]);
-  // The epsilon keeps a head of exactly whole rows from taking one more through floating-point error.
-  const listHeadRows = stacked && listHeadHeight > 0 && splitGeometry.rowHeight > 0
-    ? Math.ceil(listHeadHeight / splitGeometry.rowHeight - 1e-6)
+  // The epsilon keeps notices of exactly whole rows from taking one more through floating-point error.
+  const listNoticeRows = stacked && listNoticesHeight > 0 && splitGeometry.rowHeight > 0
+    ? Math.ceil(listNoticesHeight / splitGeometry.rowHeight - 1e-6)
     : 0;
   // A resize or expanded error details can shrink a notice that already holds focus. Keep that control
   // inside the notice's own scroller without moving the list or taking focus elsewhere.
@@ -2349,7 +2344,7 @@ export function InboxView({
       ref={viewRef}
       data-layout={split ? layout : undefined}
       style={!split ? undefined : stacked
-        ? { "--sessions-list-rows": listRows, "--sessions-list-head-rows": listHeadRows } as CSSProperties
+        ? { "--sessions-list-rows": listRows, "--sessions-list-head-rows": listNoticeRows } as CSSProperties
         : { "--sessions-list-w": `${listWidth}px` } as CSSProperties}
       data-focus-zone={expanded ? "main" : "list"}
     >
@@ -2383,9 +2378,6 @@ export function InboxView({
                 onSetupGenerated={openGeneratedWorktreeSetup}
                 onFocusLost={focusListZone}
               />
-            </div>
-            <div className="inbox-list-head" ref={listHeadRef}>
-              {listOffline && !pageState && <p className="inbox-list-status" role="status">Reconnecting…</p>}
             </div>
             {pageState ? (
               // One state in both panes' place (§6.1), on the page grid. It is the list zone's landing

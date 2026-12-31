@@ -5561,7 +5561,6 @@ function SessionDetailLoaded({
   const sessionNotices: SessionNoticeEntry[] = [...assistantSpendingNotices];
   const noticesBelowDock = assistantSpendingNotices.length > 0 || assistantThreadHealth !== undefined;
   const assistantHealth = assistantThreadHealth?.thread.health;
-  const assistantReconnecting = assistantThreadHealth?.problems.some((problem) => problem.key === "reconnecting");
   const assistantTurnErrorId = assistantHealth?.turn?.errorId;
   const assistantPromptTurnId = assistantHealth?.turn?.promptTurnId;
   const assistantHoldErrorId = assistantHealth?.automaticTurnsHeld;
@@ -8179,11 +8178,10 @@ function SessionDetailLoaded({
                 Recent activity is readable as a snapshot while full history loads. Refresh to check for new activity.
               </div>
             )}
-            {!historyPreview.active && ((transcript.notice === "stale" && !assistantReconnecting) || transcript.notice === "error") && (
+            {!historyPreview.active && transcript.notice === "error" && (
               <div className="transcript-history-band">
                 <LiveTranscriptHistoryNotice
                   sessionId={sessionId}
-                  kind={transcript.notice}
                   error={transcript.error}
                   machine={runnerDisp.name || undefined}
                   machineOffline={runner?.status === "offline"}
@@ -8296,10 +8294,10 @@ function SessionDetailLoaded({
                   </State>
                 )
               ) : transcript.body === "empty" && !hasTranscriptReceipts ? (
-                // Offline and error outrank empty (§12): a once-empty history that failed to refresh
-                // or is cached while disconnected is its notice alone, never the notice above "Start
-                // the Conversation" or "Starting {Agent}".
-                transcript.notice !== "error" && transcript.notice !== "stale" && <TranscriptEmptyState
+                // An error outranks empty (§12): a once-empty history that failed to refresh is its
+                // notice alone, never the notice above "Start the Conversation" or "Starting {Agent}".
+                // While disconnected it is last-known content like any other, and stays (§12.5).
+                transcript.notice !== "error" && <TranscriptEmptyState
                   kind={transcriptEmptyKind(archivedAssistantThread ? { ...session, archived: true } : session)}
                   agent={sessionAgentLabel(session.agentName, session.driver, session.agentId)}
                   project={currentProjectName ?? undefined}

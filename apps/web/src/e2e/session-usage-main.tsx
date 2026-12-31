@@ -11,7 +11,7 @@ import { StoreProvider, useStoreActions, useStoreSelector } from "../store.js";
 import { UI_SOCKET_OPEN, type UiConnectionRuntime, type UiSocket } from "../ui-transport.js";
 import { DictationNotices } from "../components/DictationNotices.js";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
-import { OfflineBanner } from "../components/OfflineBanner.js";
+import { PairingBanner } from "../components/PairingBanner.js";
 import { SessionDetail } from "../components/SessionDetail.js";
 import { setQuestionResponseStyle } from "../question-response-style.js";
 import "../styles.css";
@@ -1127,7 +1127,7 @@ createRoot(document.getElementById("root")!).render(
         <div className="app">
           <nav className="app-rail" aria-label="Primary Navigation" />
           <main className="main">
-            {withBanner && <OfflineBanner connecting={false} onRetryNow={() => false} />}
+            {withBanner && <PairingBanner conn="unauthorized" nativePairingFailure={null} />}
             {frame}
           </main>
         </div>

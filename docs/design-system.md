@@ -650,7 +650,7 @@ Rules
 
 ```
 ┌────┬──────────────────────────────────────────────────────────────────────┐
-│    │ [offline / pairing banner: full width, 36px, only when present]      │
+│    │ [pairing / remote banner: full width, 36px, only when present]       │
 │ R  ├──────────────────────────────────────────────────────────────────────┤
 │ a  │  Page header (in the page container, not a separate bar)             │
 │ i  │  ──────────────────────────────────────────────────────────────────  │
@@ -682,7 +682,7 @@ Rules
   item's square, which has no fill or border at rest. Its monogram (12px/600) is the first letter of
   each of the profile label's first two words; there are no per-instance colors, because color
   means state. The corner dot is `instanceAvailabilityMeta`'s tone (§11.2), hollow when offline.
-  While the shell shows the offline or pairing banner, the tile agrees with it
+  While the connection is lost or needs pairing, the tile agrees with the shell
   (`activeInstanceConnection`, through `instanceStatus`): hollow and neutral Offline, or Pairing
   Required, never Online. The active instance's row in Connections › Instances reads the same truth,
   which the shell provides once (`ActiveInstanceConnectionProvider`), for This Machine as for a
@@ -808,6 +808,7 @@ Replaces both the 54px `.topbar` and every in-page `h2` (`.view-heading`, `.skil
 | Title | `h1#page-title`, `--type-page-title` (20/28, 600). The only `h1`. Focusable for route-change focus but with no visible ring (§16.1). |
 | Description | Optional, **one line**, `--type-body` in `--text-dim`, max 80 characters, truncated with ellipsis if the window is narrow. It says what the page is for in user terms. Hidden on phones. |
 | Actions | `.page-actions`, top-aligned with the title's 28px line box (`align-self: start`, control height 32). Follow §3.2 order and §3.3 limits. Priority+ overflow via `@container`: secondary buttons move into ⋯ from the left as width shrinks; the primary never moves. |
+| Connection status | While the connection is lost, one line beside the title (under it on phones) and **Try Now** first in the actions (§12.5). Neither changes the header's height. |
 | Tabs | Optional underline tabs (§10.1) as the header's last row, flush with the bottom hairline. |
 | Sticky | Not sticky. In master-detail pages the columns scroll, so the header stays in view anyway. |
 | Height | 64px title only, 88px with the description, 124px with description and tabs (20 + 28 + 4 + 20 + 12 + 40). This replaces a 54px bar plus 130–180px of in-page heading. |
@@ -844,6 +845,7 @@ extending the settled one-bar session chrome app-wide.
 - Back: 32px icon button with `ChevronLeft`, `aria-label="Back to <Destination>"`.
 - Title: `--type-title` 16/600, single line, truncates; takes all free space (`flex: 1; min-width: 0`).
 - One status badge (§11), placed right after the title.
+- The connection status line and Try Now while the connection is lost (§12.5).
 - Actions per §3.3. Destructive actions only in ⋯.
 - Background `--bg`, bottom hairline. No gradient.
 - The generic "Run" top bar title and the separate `.detail-head` with a `←` glyph are
@@ -1675,9 +1677,9 @@ variant by default and offers side by side as a user preference (§6.3).
   selects nothing and shows the All Machines overview (§6.1) on desktop and compact widths, under
   the list's first row, All Machines. An unknown id is a compact "Machine Not Found" with Show All Machines;
   before the first snapshot the list shows three skeleton rows beside `DetailSkeleton`; while
-  disconnected the last-known rows stay in `StaleContent` under a compact "Reconnecting…" notice
-  in the list head. A phone's machine route replaces the header and its tabs with a `DetailBar`,
-  "Back to Connections" and the machine's name. Connecting a machine over SSH selects it.
+  disconnected the last-known rows stay in `StaleContent` (§12.5). A phone's machine route replaces
+  the header and its tabs with a `DetailBar`, "Back to Connections" and the machine's name.
+  Connecting a machine over SSH selects it.
 - **Machine detail (#2988).** Every machine, native or SSH, is one `MachineDetail`
   (`MachineDetail.tsx`), never a card. Its title row is the name as an `h2` (`--type-title`, one
   line, its tooltip the full name), the one `machineStatus()` badge, **Settings…** (owners, admins
@@ -3158,18 +3160,43 @@ the same notice with Reload and Copy Error Details; a page-level error is center
 
 ### 12.5 Offline
 
-- A single global banner (§13.3). Per-view data states show a neutral "Reconnecting…" line with the
-  last-known content dimmed, never "All Agents Unblocked", zero counts or "No … Yet".
-- Copy is for users: "Can't reach Wollipog on this machine. Reconnecting…" with **Retry Now**.
-  Developer hints (`pnpm dev`, origins) are shown only in a dev build, behind "Show Details".
-- The banner appears only after 2s of disconnection (no cold-load flash).
-- **Last-known content** under a Reconnecting line is `.is-stale` (`StaleContent`): one dimming for
-  the whole block, on the content and never on the Reconnecting line itself. It is done by token
+- **Status line (#5563).** The page's own title says what the connection is doing (`ConnectionLine`,
+  `--type-small`, one line). There is no offline banner, and nothing outside the header moves when
+  the line appears, changes or leaves. It sits beside the title on wide screens and under it on
+  phones, in every page header, detail bar, the phone Sessions bar (beside the field in Search) and
+  the session bar. The shell
+  owns the one status (`useConnectionStatusSource`), so views never add a "Reconnecting…" line of
+  their own.
+
+  | Connection | Line | Tone | Try Now |
+  | --- | --- | --- | --- |
+  | Lost for under 2s | Nothing | | |
+  | Lost for 2s to 10s | Reconnecting… | `--text-dim` | |
+  | Lost for 10s or more | Offline since 11:42 AM | `--yellow` | Offered |
+  | An attempt the person started | Connecting… | `--text-dim` | Busy |
+  | That attempt failed, for 2.5s | Still can't connect | `--yellow` | Offered |
+  | Restored, for 2s | Connected | `--green` | |
+
+  The time is when the connection was first lost, however many attempts follow, and carries the day
+  when that was not today. Where the header is narrow the time drops out before the word Offline is cut.
+- **Try Now** is an `.icon-btn` with the refresh glyph in `--yellow`, first in the header's actions.
+  A press makes exactly one attempt, or adopts the automatic one already opening, and an attempt that
+  gets no answer fails within 10s. The button keeps focus while busy (`aria-disabled`); when it
+  leaves with focus, focus goes to the page title.
+- **Announcements.** The shell has one `role="status"` region that says each state once. Automatic
+  retries are silent, and so is the return to "Offline since…" after a failed attempt.
+- Developer hints (`pnpm dev`, origins) are the line's tooltip, in a dev build only.
+- The line is off while the pairing or remote-instance banner (§13.3) is up: each says what is wrong
+  and needs more than a retry.
+- **Nothing loaded yet.** A view with nothing to show while disconnected uses the "Reconnecting…"
+  `State`, never "All Agents Unblocked", zero counts or "No … Yet".
+- **Last-known content** while disconnected is `.is-stale` (`StaleContent`): one dimming for
+  the whole block. It is done by token
   (primary text steps down to `--text-dim`), not by `opacity`: subtree opacity multiplies into every
   color beneath it and un-certifies the contrast checks. It stays readable, scrollable and operable
   (no `aria-hidden`, no `inert`). The Sessions list uses it (#2220): on disconnect the last-known
-  rows stay, wrapped in `StaleContent` under a neutral `.inbox-list-status` "Reconnecting…" line, and
-  the wrapper stays mounted, so reconnecting keeps the grid, its scroll and its focus.
+  rows stay where they are, wrapped in `StaleContent`, and the wrapper stays mounted, so reconnecting
+  keeps the grid, its scroll and its focus.
 
 **An entity page before its entity loads** (Session, Run; `detailPlaceholder()`, #2202) shows one
 state with a next step, in the person's terms (never "control plane"):
@@ -3178,7 +3205,7 @@ state with a next step, in the person's terms (never "control plane"):
 | --- | --- | --- |
 | Loading | Loading Session… | Transcript skeleton rows after 300ms; no sentence. |
 | Not found | Session Not Found | "It may have been deleted, or you may not have access." **Back to Sessions**, **Search Sessions** (opens the palette; a Run offers Back only). |
-| Offline | Waiting to Reconnect | "Wollipog opens this session when the connection comes back." The offline banner has Retry Now. |
+| Offline | Waiting to Reconnect | "Wollipog opens this session when the connection comes back." The status line and Try Now are in its bar. |
 | Not paired | Pair to Load Session | "This device needs to be paired before it can open sessions." The pairing banner is the next step. |
 | Load error | Couldn't Load Session | One sentence, **Retry**, and the raw error behind Show Details. |
 
@@ -3196,7 +3223,7 @@ control in any of them:
 | Starting | Compact `State` "Starting {Agent}" with a spinner tile. |
 | Ended before any activity | Compact `State` "No Messages", "This session ended before anything was sent." No action: the session notice slot offers the way back. |
 | History failed or partial | One compact danger `Notice` in a band above the transcript, which takes its own height so it never covers a row and stays in view at the tail: "Couldn't Load the Full Conversation", how much loaded and from which machine, **Retry** and Show Details (the raw error). It replaces the unavailable state when nothing loaded, and the empty state when a once-empty history fails to refresh. |
-| Cached while disconnected | One neutral compact `Notice`: "Showing cached activity while disconnected." Over a once-empty history it stands alone: offline outranks empty. |
+| Cached while disconnected | The activity stays as it was, with nothing added above it: the session bar's status line (§12.5) says the connection is lost. A once-empty history keeps its empty state. |
 
 The head of a bounded window is one `.tl-earlier` row in every state: a hairline, centered content, a
 hairline. Idle is a `.btn.sm.ghost` "Load Earlier Activity" with a `.count` of older events when
@@ -3480,7 +3507,7 @@ action row while the slot is at most 480px wide, as in the session notice slot.
   and keyboard navigation defer ordering for 500 ms after the last interaction; a press, native
   touch gesture or row menu holds until it ends, followed by the same settle interval. Focus and
   a resting pointer do not renew it. No transient order line or Apply button shifts the rows.
-- **Budget.** The slot and Reconnecting… are the list head. Stacked, the head takes
+- **Budget.** The slot is the list head. The head takes
   whole rows of the list's height (§6.3): the divider keeps its stored position, the rows start right
   under the head at the list's 8px pad, none is cut, and what the head leaves of its last row is space
   under the last whole row, just above the divider.
@@ -3787,7 +3814,8 @@ follows these rules so it never crowds out the conversation it asks about:
 ### 13.3 Page Banner
 
 A Notice variant spanning the top of the main area (under the rail's top, above the page header):
-36px, no radius, no side borders, bottom hairline in the tone. For offline and pairing states only.
+36px, no radius, no side borders, bottom hairline in the tone. For pairing and remote-instance states
+only; a lost connection to this machine is the header's status line (§12.5).
 It pushes content down with a `--dur-base` height transition.
 
 - One sentence and its actions; never a field. The sentence wraps in its own column and the actions
@@ -3931,6 +3959,32 @@ current tab's pill and `aria-current`, and a pressed tab on a coarse pointer fil
 `--bg-elev-2`, as hover does for a mouse. Every other control keeps the browser's highlight, which
 is its only tap feedback until it draws a pressed state of its own; turning it off is a decision
 per control, not a global reset. Focus rings are unaffected (§16.1).
+
+### 15.4 Pull to Refresh
+
+The shell is pinned to the screen (§4.1), so a browser never sees a page to pull and its own gesture
+does not run. Wollipog provides its own (`PullToRefresh.tsx`, #5563): a one-finger touch pull down
+from the top of any page that has a page header or detail bar, except an open session. The gesture
+loads after the shell, so it adds nothing to the Inbox's startup.
+
+- **Row.** The pull opens a `.pull-row` directly under the header, which pushes the content down as
+  the finger moves: "Pull to Refresh", then "Release to Refresh" once far enough (56px of row). While
+  the connection is lost they are "Pull to Reconnect" and "Release to Reconnect". After release the
+  row rests at 48px with "Refreshing…" or "Connecting…", reports the result ("Updated just now",
+  "Connected", "Couldn't refresh" or "Still can't connect"), and closes.
+- **What it does.** Offline it is Try Now. Online it replaces the connection with a new one, so
+  everything the control plane pushes arrives again, pages that list what they read over HTTP read it
+  again as after any reconnect (`useOnReconnect`; a form keeps its values), and a connection that died silently is found. Last-known content dims meanwhile, as it
+  does whenever the connection is away (§12.5). The row says "Updated just now" once the new
+  connection has delivered; a page's own failed read shows where that page always shows it.
+- **What it keeps.** The route, drafts, selection and unsaved fields: it is never a document reload.
+- **What is not a pull.** A short pull, one that starts away from the top of the page or of any
+  scroller under the finger, a mostly horizontal drag, a second finger anywhere, and one that starts
+  in a text field, a strip that scrolls sideways, a drag handle (`touch-action: none`) or a session.
+- Results are announced through the shell's one status region (§12.5). Reduced motion removes the
+  spinner and the row's transitions; the row still follows the finger.
+- The gesture has no button of its own. Try Now covers a lost connection for keyboards and pointers,
+  and everything else on a page updates live.
 
 ---
 
@@ -4087,7 +4141,8 @@ Never use CSS `text-transform` to achieve either. Enum values pass through `stat
 | rail `.rail-badge`, More sheet `.rail-more-count` (removed, #1967) | `CountBadge`, or `.rail-attention-dot` for Connections (§11.4) |
 | `.quarantine-banner`, `.skills-unavailable-notice`, `.worktree-setup-notice`, `.campaign-continuation-notice`, `.campaign-held-children`, `.box-hint`, `.composer-error`, `.composer-attachment-notice`, `.queued-error`, `.settings-inline-error`, `.settings-pending-reason`, `.skills-git-held`, `.error-boundary` | `.notice` (`.t-*`, `.compact`) |
 | `.toast` + 4px left stripe, `.toast-region` under the bar | `.toast` + tone icon; `.toast-region` bottom right (bottom center on phones) above `--toast-clear` (§13.1) |
-| offline banner, pairing banner | `.notice.page-banner` |
+| pairing banner, remote-instance banner | `.notice.page-banner` |
+| offline banner (removed, #5563) | The header's `.connection-line` and Try Now (§12.5) |
 | `.empty` (bordered card), `.empty-title` 15px, `.inbox-zero-mark ✓`, `.sidechat-empty`, `.background-work-empty`, `.subagents-empty`, `.rp-launcher` centring, "Select a …" detail placeholders | `.state` (`.state-icon`, `.state-title`, `.state-body`, `.actions`), top-aligned, centered when page-level and left-aligned otherwise (§12.1); `.overview` default detail |
 | `.skeleton` (flat bars, 16px inset) | `.skeleton-row` shaped like the real row |
 | `.skills-section` (all tiers), `.project-location-card` in cards, `.runner-card` stacks | `.section` / `.surface` / `.notice` tiers |

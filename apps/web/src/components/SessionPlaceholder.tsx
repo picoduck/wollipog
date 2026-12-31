@@ -2,6 +2,7 @@ import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { DetailPlaceholder } from "../detail-placeholder.js";
 import { backLabel } from "../navigation.js";
 import { windowDragRegion } from "../desktop-window.js";
+import { ConnectionLine, TryNowButton } from "./ConnectionStatus.js";
 import { ChevronLeftIcon } from "./Icons.js";
 import { useOpenSearchPalette } from "./search-palette-context.js";
 import { State } from "./State.js";
@@ -99,6 +100,8 @@ export function SessionPlaceholder({
           >
             <ChevronLeftIcon />
           </button>
+          <div className="detail-bar-heading"><ConnectionLine /></div>
+          <TryNowButton />
         </header>
       )}
       {loading ? (

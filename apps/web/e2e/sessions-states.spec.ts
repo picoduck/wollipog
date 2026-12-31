@@ -163,7 +163,7 @@ for (const viewport of [{ width: 1440, height: 900 }, { width: 390, height: 844 
   });
 }
 
-test("disconnecting keeps the rows visible and dimmed under Reconnecting…, and reconnecting removes the dimming", async ({ page }) => {
+test("disconnecting keeps the rows visible, dimmed and in place, and reconnecting removes the dimming", async ({ page }) => {
   await open(page, fixture("sessions", DOCS_TAB), { width: 1440, height: 900 });
   const grid = page.getByRole("grid", { name: "Sessions", exact: true });
   const title = grid.locator(".inbox-row-title").first();
@@ -180,15 +180,13 @@ test("disconnecting keeps the rows visible and dimmed under Reconnecting…, and
   });
   expect(colors.text).not.toBe(colors.dim);
   await expect(title).toHaveCSS("color", colors.text);
-  await expect(page.locator(".inbox-list-status")).toHaveCount(0);
+  const place = await title.boundingBox();
 
   await page.evaluate(() => window.__dropConnection());
-  const line = page.locator(".inbox-list-pane > .inbox-list-head > .inbox-list-status");
-  await expect(line).toHaveText("Reconnecting…");
-  await expect(line).toHaveCSS("color", colors.dim);
   await expect(grid.getByRole("row")).toHaveCount(5);
   await expect(title).toBeVisible();
   await expect(title).toHaveCSS("color", colors.dim);
+  expect(await title.boundingBox()).toEqual(place);
   await expect(page.locator(".inbox-state")).toHaveCount(0);
   await expect(page.getByText(/No Sessions Yet|All Agents Unblocked/)).toHaveCount(0);
   // Readable and operable: the list still takes focus and moves its selection.
@@ -200,7 +198,6 @@ test("disconnecting keeps the rows visible and dimmed under Reconnecting…, and
   // The store retries on a new socket (1.5s after the drop); the restore answers that one.
   await expect.poll(() => page.evaluate(() => window.__retryPending()), { timeout: 10_000 }).toBe(true);
   await page.evaluate(() => window.__restoreConnection());
-  await expect(line).toHaveCount(0);
   await expect(title).toHaveCSS("color", colors.text);
   await expect(grid.getByRole("row")).toHaveCount(5);
 });

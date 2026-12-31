@@ -88,11 +88,9 @@ export function transcriptHistoryLoadedSentence(
   return `Loaded ${events(loaded)}${from}.`;
 }
 
-/** The reading column's one history notice (§12.4, §13.2), sticky at its top. A failed or partial
- * load is a danger notice with Retry and the raw error behind Show Details, whether or not anything
- * loaded; cached content shown while disconnected is a neutral sentence. */
+/** The reading column's one history notice (§12.4, §13.2), sticky at its top: a failed or partial
+ * load, with Retry and the raw error behind Show Details, whether or not anything loaded. */
 export function TranscriptHistoryNotice({
-  kind,
   error,
   loaded,
   total,
@@ -101,7 +99,6 @@ export function TranscriptHistoryNotice({
   canRetry,
   onRetry,
 }: {
-  kind: "stale" | "error";
   error: string | null;
   /** Events this device holds for the session. */
   loaded: number;
@@ -113,13 +110,6 @@ export function TranscriptHistoryNotice({
   canRetry: boolean;
   onRetry: () => void;
 }) {
-  if (kind === "stale") {
-    return (
-      <Notice compact tone="neutral" role="status" dataState="stale">
-        Showing cached activity while disconnected.
-      </Notice>
-    );
-  }
   return (
     <Notice
       compact
