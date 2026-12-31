@@ -110,10 +110,24 @@ const REPLY = [{ kind: "user_message", text: "Fix it" }, { kind: "agent_message"
 test("the last reply is found behind any number of tool events or unanswered messages", async () => {
   assert.deepEqual(decode(encodedExcerpt(await recentConversation(history([...REPLY, ...tools(9_000)]), "s"))),
     [{ from: "person", text: "Fix it" }, { from: "agent", text: "Fixed. LAST REPLY END" }]);
-  const unanswered = Array.from({ length: 30 }, (_, i) => ({ kind: "user_message", text: `later ${i}` }));
-  const excerpt = encodedExcerpt(await recentConversation(history([...REPLY, ...tools(400), ...unanswered]), "s"));
-  assert.deepEqual(decode(excerpt).map(({ text }) => text),
-    ["Fixed. LAST REPLY END", ...Array.from({ length: EXCERPT_MAX_MESSAGES - 1 }, (_, i) => `later ${i + 22}`)]);
+  const unanswered = Array.from({ length: 3_000 }, (_, i) => ({ kind: "user_message", text: `later ${i}` }));
+  const messages = await recentConversation(history([...REPLY, ...tools(400), ...unanswered]), "s");
+  assert.equal(messages.length, 2 + EXCERPT_MAX_MESSAGES, "messages the excerpt can't use are not kept meanwhile");
+  assert.deepEqual(decode(encodedExcerpt(messages)).map(({ text }) => text),
+    ["Fixed. LAST REPLY END", ...Array.from({ length: EXCERPT_MAX_MESSAGES - 1 }, (_, i) => `later ${i + 2_992}`)]);
+});
+
+test("a conversation reads the same however its events are divided into reads", async () => {
+  const events = [
+    { kind: "user_message", text: "ask" }, { kind: "agent_message", text: "Look" }, { kind: "agent_message", text: "ing." }, { kind: "agent_response_completed" },
+    ...tools(3), { kind: "agent_message", text: "SECRET worker", parentToolUseId: "t" }, { kind: "agent_message", text: "Do" },
+    { kind: "agent_message", text: "Done.", final: true }, { kind: "user_message", text: "and then" }, { kind: "agent_message", text: "That " }, { kind: "agent_message", text: "too." },
+    { kind: "agent_response_completed" }, { kind: "user_message", text: "thanks" },
+  ];
+  for (const perPage of [1, 2, 3, 200]) {
+    assert.deepEqual(await recentConversation(history(events, perPage), "s"),
+      [user("ask"), agent("Looking.\n\nDone."), user("and then"), agent("That too."), user("thanks")], `${perPage} a read`);
+  }
 });
 
 test("other work runs between any two reads, and a cancel or replaced history ends them", async () => {

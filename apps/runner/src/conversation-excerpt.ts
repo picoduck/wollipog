@@ -38,7 +38,19 @@ const OTHER_MESSAGE_MAX_CHARS = 3_000;
 const SCAN_PAGES = 20;
 const SCAN_PAGE_EVENTS = 200;
 
-const MESSAGE_KINDS = new Set(["user_message", "agent_message", "agent_response_completed"]);
+/** The events that make up the conversation's text. */
+const isMessage = ({ payload }: StoredEvent): boolean => payload.kind === "user_message" ||
+  payload.kind === "agent_message" && !payload.parentToolUseId || payload.kind === "agent_response_completed";
+
+/** Without what no excerpt can use, so that a long search keeps little: of the person's messages after the
+ * agent's last one, only the newest count. */
+function usable(events: readonly StoredEvent[]): StoredEvent[] {
+  let reply = events.length;
+  while (reply > 0 && events[reply - 1]!.payload.kind !== "agent_message") reply--;
+  const later = events.slice(reply);
+  return [...events.slice(0, reply), ...later.slice(0, 1).filter(({ payload }) => payload.kind === "agent_response_completed"),
+    ...later.filter(({ payload }) => payload.kind === "user_message").slice(-EXCERPT_MAX_MESSAGES)];
+}
 
 interface ConversationHistory {
   usageHistoryTail(id: string): { seq: number };
@@ -58,7 +70,7 @@ export async function recentConversation(store: ConversationHistory, sessionId: 
     (scanned >= SCAN_PAGES || messages.length > EXCERPT_MAX_MESSAGES);
   for (let scanned = 0; end > 0 && !enough(scanned); scanned++) {
     const start = Math.max(0, end - SCAN_PAGE_EVENTS);
-    const window: StoredEvent[] = [];
+    let window: StoredEvent[] = [];
     // A page is also bounded in bytes, so one window can take several.
     for (let afterSeq = start; afterSeq < end;) {
       if (frozen) await new Promise((resolve) => { setImmediate(resolve); });
@@ -66,11 +78,11 @@ export async function recentConversation(store: ConversationHistory, sessionId: 
       const page = store.readEventPage(sessionId, { afterSeq, limit: end - afterSeq, ...frozen });
       if (!page.ok) throw new Error(`conversation history could not be read: ${page.code}`);
       frozen ??= { logEpoch: page.page.logEpoch, throughSeq: page.page.throughSeq };
-      window.push(...page.events.filter(({ seq, payload }) => seq <= end && MESSAGE_KINDS.has(payload.kind)));
+      window = usable([...window, ...page.events.filter((event) => event.seq <= end && isMessage(event))]);
       if (!page.page.hasMore || page.page.nextAfterSeq <= afterSeq) break;
       afterSeq = page.page.nextAfterSeq;
     }
-    events = [...window, ...events];
+    events = usable([...window, ...events]);
     end = start;
     messages = joinReplies(conversationMessages(events));
   }

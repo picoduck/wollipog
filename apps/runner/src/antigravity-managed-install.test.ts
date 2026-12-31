@@ -859,10 +859,17 @@ test("a signed-out release runs no cleanup before its activation is committed, o
   assert.equal((await install(setup)).status, "sign_in_required");
   const committed = realpathSync(join(managedRoot, "current", "agy"));
   assert.deepEqual([during, cleanup(), setup.launchableTarget()], [[undefined], committed, null]);
+  // Every turn of the event loop from here on, the undoing's own file operations included.
+  const seen = new Set<string | undefined>();
+  let watching = true;
+  const watch = () => { if (watching) { seen.add(cleanup()); setImmediate(watch); } };
+  watch();
   server.publish({ platform: PLATFORM, version: "1.6.0", archive: release("1.6.0", "session_error") });
   const rejected = await install(setup);
+  watching = false;
   assert.equal(rejected.managedInstall?.operation?.failure, "access_check_failed");
   assert.equal(during[1], undefined, "the rejected release");
+  assert.deepEqual([...seen].filter((command) => command !== committed && command !== undefined), [], "never, also while it is undone");
   assert.deepEqual([during[2], cleanup()], [committed, committed], "the version it replaced is in use again");
 });
 

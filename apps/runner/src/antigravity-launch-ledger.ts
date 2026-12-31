@@ -75,7 +75,7 @@ export class AntigravityLaunchLedger {
   }
 }
 
-export function insideDirectory(path: string, directory: string): boolean {
+function insideDirectory(path: string, directory: string): boolean {
   const resolved = resolve(directory);
   return path === resolved || path.startsWith(resolved.endsWith(sep) ? resolved : `${resolved}${sep}`);
 }
