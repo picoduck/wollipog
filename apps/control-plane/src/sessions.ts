@@ -26529,6 +26529,15 @@ export class SessionsService {
     else this.deferredRequests.delete(sessionId);
   }
 
+  private permissionNeedsHistory(source: "snapshot" | "gap"): boolean {
+    // The snapshot includes the current cost. A live frame after a gap can
+    // also be missing usage events, so check cost conditions there too.
+    return this.governancePolicies().some(({ enabled, conditions }) => enabled && (
+      conditions?.minToolCalls != null || conditions?.maxToolCalls != null ||
+      (source === "gap" && (conditions?.minCostUsd != null || conditions?.maxCostUsd != null))
+    ));
+  }
+
   private settleDeferredRequests(sessionId: string): void {
     const deferred = this.deferredRequests.get(sessionId);
     if (!deferred) return;
@@ -26553,9 +26562,10 @@ export class SessionsService {
             requestId: request.requestId, answers: {}, action: "dismiss" });
           continue;
         }
-      } else if (unavailable && request.kind !== "authentication" && current.pendingApproval?.kind !== "policy_hook") {
+      } else if (unavailable && request.kind !== "authentication" && current.pendingApproval?.kind !== "policy_hook" &&
+          this.permissionNeedsHistory("gap")) {
         // The provider is parked. Never infer an allow (even a human one) or
-        // spend a one-shot admission against an unknown count. Dismissal is safe.
+        // spend a one-shot admission against unknown usage. Dismissal is safe.
         requireHistoryForPermission(request);
       } else {
         const turn: SessionView = { ...current, status: "running" };
@@ -26595,8 +26605,7 @@ export class SessionsService {
         return true;
       }
       const live = liveOccurrences?.has(request.occurrenceId);
-      if (this.governancePolicies().some(p => p.enabled &&
-          (p.conditions?.minToolCalls != null || p.conditions?.maxToolCalls != null))) {
+      if (this.permissionNeedsHistory("snapshot")) {
         // Registration's neutral cursor cannot establish a count. The negotiated
         // snapshot follows, naming the precise epoch and tail we have to read.
         if (snapshot.historyEpoch == null) return false;
@@ -26901,7 +26910,8 @@ export class SessionsService {
           } else if (snap.status !== "idle") {
             this.db.clearPolicyResumeStatus(snap.id);
           }
-          if (catchUp) this.backgroundAnswers.forgetProbe(runnerId, snap.id);
+          // Registration has no negotiated cursor. A probe on this socket can
+          // already have read a later request. Only a runtime cursor can retire it.
           this.deferredRequests.delete(snap.id);
           const current = catchUp ? this.recoverBackgroundPermissions(existing, snap, now) : snap;
           const history = this.db.updateSessionFromSnapshot(snap.id, current, now);

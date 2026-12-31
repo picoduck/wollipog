@@ -65,14 +65,15 @@ export class BackgroundAnswers {
     return pending.delete(request.requestId);
   }
 
-  forgetProbe(runnerId: string, id: string, snapshot?: SessionSnapshot): void {
+  forgetProbe(runnerId: string, id: string, snapshot: SessionSnapshot): void {
+    if (snapshot.historyEpoch == null) return;
     const connection = this.hub.runnerConnection(runnerId);
     const sessions = connection && this.ahead.get(connection);
     const pending = sessions?.get(id);
     if (!sessions || !pending) return;
     // An earlier paced snapshot may be queued in front of the live frame too.
     for (const [key, request] of pending) {
-      if (!snapshot || request.epoch !== snapshot.historyEpoch || request.seq <= snapshot.seq) pending.delete(key);
+      if (request.epoch !== snapshot.historyEpoch || request.seq <= snapshot.seq) pending.delete(key);
     }
     if (!pending.size) sessions.delete(id);
   }

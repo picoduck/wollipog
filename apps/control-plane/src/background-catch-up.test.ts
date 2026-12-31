@@ -460,6 +460,36 @@ test("a failed page retries automatically and a persistently unreadable count ca
   }
 });
 
+test("a live permission keeps its choices unless a rule needs the unread usage", async t => {
+  const { db, hub, svc, pushes } = fixture();
+  t.after(() => db.close());
+  let attempts = 0;
+  hub.attachRunner("r", { send(data: string) {
+    const message = JSON.parse(data) as ControlPlaneToRunner;
+    if (message.type !== "session_history_page") return;
+    attempts++;
+    const { requestId, sessionId } = message;
+    setImmediate(() => hub.resolveRunnerRequest({ type: "session_history_page_result", requestId, sessionId,
+      ok: false, code: "history_corrupt" }, "r"));
+  } }, PROTOCOL_VERSION);
+  const cost = "cost";
+  svc.hydrateRunnerSessions("r", [base.id, cost].map(id => ({ ...base, id, config: {}, historyEpoch: 1 })));
+  svc.onSessionEvent(base.id, { ...ask, kind: "permission_request" }, 2, 11, "r");
+  for (let i = 0; i < 30 && !pushes.length; i++) await turn();
+  assert.equal(attempts, 2);
+  assert.equal(pushes.length, 1);
+  assert.deepEqual(db.getSession(base.id)?.pendingApproval?.options, ask.options);
+
+  // An unseen charge may already have put this turn over the threshold.
+  assert.ok(svc.upsertGovernancePolicy({ policyId: "cost", name: "Cost", priority: 10, enabled: true,
+    effect: "deny", scope: { toolName: "Read" }, conditions: { minCostUsd: 1 } }).ok);
+  svc.onSessionEvent(cost, { ...ask, kind: "permission_request", context: { toolName: "Read" } }, 2, 11, "r");
+  for (let i = 0; i < 30 && pushes.length < 2; i++) await turn();
+  assert.equal(attempts, 4);
+  assert.equal(pushes.length, 2);
+  assert.deepEqual(db.getSession(cost)?.pendingApproval?.options.map(o => o.name), ["Dismiss"]);
+});
+
 test("a forced read ahead of the live frame can neither create nor swallow the request", async t => {
   const { db, hub, svc, pushes } = fixture();
   t.after(() => db.close());
@@ -476,6 +506,8 @@ test("a forced read ahead of the live frame can neither create nor swallow the r
   await svc.hydrateHistory(base.id, { force: true });
   assert.equal(db.getHydratedSeq(base.id), 1);
   assert.equal(db.getSession(base.id)?.pendingApproval, null);
+  // An earlier starting snapshot uses the per-session registration path.
+  svc.hydrateRunnerSessions("r", [{ ...base, status: "starting", seq: 0, historyEpoch: undefined }]);
   svc.applySessionRuntimeUpdate("r", { ...base, historyEpoch: 1, seq: 0 });
   svc.onSessionEvent(base.id, payload, 1, 10, "r");
   assert.equal(db.getSession(base.id)?.pendingApproval?.occurrenceId, ask.occurrenceId);
