@@ -157,11 +157,11 @@ older releases are not offered suggestions.
 
 | Assumption | Observed on 1.10.0 |
 | --- | --- |
-| Discovery finds the public module and the methods a suggestion uses | `index.js` beside the executable exports `convertToLlm`, `VERSION`, `parseArgs`, `getAgentDir`, `SettingsManager` and `DefaultPackageManager`; `getSettings`, `buildSessionProjection`, `modelRegistry.streamSimple` and `modelRegistry.find` exist. |
+| Discovery finds the public module and the methods a suggestion uses | `index.js` beside the executable exports `convertToLlm`, `VERSION` and `ExtensionRunner`, whose `getExtensionPaths` answers for the running session; `getSettings`, `buildSessionProjection`, `modelRegistry.streamSimple` and `modelRegistry.find` exist. |
 | A suggestion repeats the last request and stays out of the session | After a turn with a tool call and with thinking on, the two chat-completions bodies hold the same messages, tools and options; the suggestion's adds the reply and the prompt. Neither the next request, `get_entries` nor the session file holds the prompt or the answer. The offer comes before `agent_settled` and the request after it. |
 | A new message ends a running suggestion | The next turn finishes while the provider still holds the suggestion, and Pi closes that request. |
 | A tool call in the answer | It is discarded and never runs; its usage is returned. |
-| Another extension returns a payload without some of the conversation, from the user's extension directory, a local package in settings, or a second `--extension` | No offer and no suggestion request, one assumption for each place. No provider request holds the removed content. |
+| Another extension returns a payload without some of the conversation, from the user's extension directory, a file there that is deleted while Pi starts, a local package in settings, or a second `--extension` | No offer and no suggestion request, one assumption for each place. No provider request holds the removed content. |
 
 The scripted provider reports cached tokens itself, so this group shows that Pi relays them, not that a real
 provider's cache was read.

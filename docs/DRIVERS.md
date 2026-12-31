@@ -414,13 +414,11 @@ Nothing is written to the Pi session.
 **With any other extension loaded, Pi gets no suggestions.** Another extension can take content out of a
 request by returning a different payload from `before_provider_request`. Pi 1.10.0 loads the runner extension
 first and shows it neither that payload nor who has such a hook, so a suggestion could send what was removed.
-At `session_start` the extension therefore checks what Pi chooses its extensions from, with Pi's own
-`parseArgs`, `SettingsManager` and `DefaultPackageManager` and its trust decision for the project. It makes no
-offer when it finds a second `--extension`, a configured package (even one with only skills or themes), another
-enabled extension, or settings with an error. Extensions built into Pi use none of the request hooks and don't
-count, and neither does one that is turned off or excluded by `--no-extensions`. The check reads Pi's settings
-files and extension directories, installs nothing and runs no package. An extension file deleted between Pi
-loading it and this check, moments later, is not noticed.
+At `session_start` the extension therefore asks which extensions Pi loaded into this session, and makes no offer
+when there is another. Those built into Pi use none of the request hooks and don't count. The answer comes from
+`getExtensionPaths()` of Pi's public `ExtensionRunner`, not from the disk, so files changed or deleted since don't
+matter. No context hands that object out: the extension replaces `ExtensionRunner.prototype.hasUI` while it reads
+`ctx.hasUI` once, and puts it back in the same step. A Pi where that finds no runner gets no suggestions.
 
 Before the request, the extension also has Pi build the last one again from the session, stopping it in
 `onPayload` before anything is sent. The payload and headers must equal those of the last request, or no

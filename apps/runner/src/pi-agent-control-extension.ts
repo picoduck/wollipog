@@ -103,17 +103,29 @@ async function loadPi() {
     const version = /^(\\d+)\\.(\\d+)\\.(\\d+)$/.exec(String(module.VERSION))?.slice(1).map(Number);
     const differs = version ? version.findIndex((part, index) => part !== wanted[index]) : -1;
     if (!version || (differs >= 0 && version[differs] < wanted[differs])) return null;
-    return ["convertToLlm", "parseArgs", "getAgentDir", "DefaultPackageManager"].every((name) => typeof module[name] === "function") &&
-      typeof module.SettingsManager?.create === "function" ? module : null;
+    return typeof module.convertToLlm === "function" ? module : null;
   } catch { return null; }
+}
+
+/** The paths of the extensions Pi loaded into this session. Pi's public ExtensionRunner lists them but no context
+ * hands it out, so it is caught answering \`ctx.hasUI\`. The method is put back before anything else can run. */
+function loadedExtensions({ ExtensionRunner }, ctx) {
+  const { prototype } = ExtensionRunner;
+  const { hasUI } = prototype;
+  let runner;
+  prototype.hasUI = function () { runner = this; return hasUI.call(this); };
+  try { void ctx.hasUI; } finally { prototype.hasUI = hasUI; }
+  return runner.getExtensionPaths();
 }
 
 /** Pi's public module when this Pi has everything a suggested follow-up needs, or null. */
 async function suggestionSupport(pi, ctx) {
-  return typeof pi.getSettings === "function" && typeof ctx.sessionManager?.buildSessionProjection === "function" &&
-    typeof ctx.modelRegistry?.streamSimple === "function" && typeof ctx.modelRegistry.find === "function" &&
-    typeof ctx.isProjectTrusted === "function"
-    ? loadPi() : null;
+  try {
+    if (typeof pi.getSettings !== "function" || typeof ctx.sessionManager?.buildSessionProjection !== "function" ||
+        typeof ctx.modelRegistry?.streamSimple !== "function" || typeof ctx.modelRegistry.find !== "function") return null;
+    const module = await loadPi();
+    return module && Array.isArray(loadedExtensions(module, ctx)) ? module : null;
+  } catch { return null; }
 }
 `;
 
@@ -139,21 +151,6 @@ function suggestions(pi) {
   const finalReply = (messages) => {
     const reply = messages.at(-1);
     return reply?.role === "assistant" && reply.stopReason === "stop" ? reply : null;
-  };
-
-  /** Whether Pi loaded no extension but this one, going by the arguments and settings it chooses them from. Any
-   * other could replace a request on its way out, and Pi shows no extension what it sent in the end. */
-  const alone = async ({ parseArgs, getAgentDir, SettingsManager, DefaultPackageManager }, ctx) => {
-    const { extensions, noExtensions } = parseArgs(process.argv.slice(2));
-    if (extensions?.length !== 1) return false;
-    if (noExtensions) return true;
-    const place = { cwd: ctx.cwd, agentDir: getAgentDir() };
-    const settingsManager = SettingsManager.create(place.cwd, place.agentDir, { projectTrusted: ctx.isProjectTrusted() });
-    // A package can hold extensions, and resolving one can run npm.
-    if ([settingsManager.getGlobalSettings(), settingsManager.getProjectSettings()].some(({ packages }) => packages?.length)) return false;
-    if (settingsManager.drainErrors().length) return false;
-    const resolved = await new DefaultPackageManager({ ...place, settingsManager }).resolve(async () => "error");
-    return !resolved.extensions.some(({ enabled }) => enabled);
   };
 
   /** What Pi builds for a provider from this session, without sending it. */
@@ -239,10 +236,11 @@ function suggestions(pi) {
   pi.on("session_shutdown", stop);
 
   return async (ctx) => {
-    try {
-      const module = await suggestionSupport(pi, ctx);
-      convertToLlm = module && await alone(module, ctx) ? module.convertToLlm : null;
-    } catch { convertToLlm = null; }
+    const module = await suggestionSupport(pi, ctx);
+    // Another extension can replace a request on its way out, and Pi shows no extension what it sent in the end.
+    // Pi's built-in ones don't. A session's extensions stay the same: Pi starts another runner to load others.
+    const loaded = module && loadedExtensions(module, ctx).filter((path) => !path.startsWith("builtin:"));
+    convertToLlm = loaded?.length === 1 ? module.convertToLlm : null;
   };
 }
 `;
@@ -498,10 +496,8 @@ export default function (pi) {
       ctx.ui.setStatus(PROJECT_TRUST_STATUS_KEY, launchNonce + "." + state + "." +
         Buffer.from(declinedProjectCwd ?? "", "utf8").toString("base64url"));
     }
-    // Asked first, while what Pi loaded its extensions from is least likely to have changed.
-    const suggestionsEnabled = enableSuggestions(ctx);
     await start(ctx);
-    await suggestionsEnabled;
+    await enableSuggestions(ctx);
   });
   pi.on("session_shutdown", async () => {
     failPending(new Error("Pi session closed"));

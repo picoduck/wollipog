@@ -31,18 +31,14 @@ const MCP_STUB = `process.stdin.on("data", (data) => { for (const line of String
 const CONVERT = `export const convertToLlm = (messages) => messages.map(({ role, content, timestamp, ...rest }) =>
   role === "custom" ? { role: "user", content, timestamp } : { role, content, timestamp, ...rest });`;
 
-/** What Pi finds when it chooses its extensions, besides the runner's own. */
-interface Installed { args?: string[]; global?: Json; project?: Json; errors?: unknown[]; extensions?: Json[] }
-/** The parts of Pi's public module that choose them. The probes run Pi's own. */
-const choosing = ({ global = {}, project = {}, errors = [], extensions = [] }: Installed = {}) => `
-export const parseArgs = (args) => ({ noExtensions: args.includes("-ne"), extensions: args.filter((arg, index) => args[index - 1] === "-e") });
-export const getAgentDir = () => "/agent";
-export const SettingsManager = { create: (cwd, agentDir, { projectTrusted }) => ({ drainErrors: () => ${JSON.stringify(errors)},
-  getGlobalSettings: () => (${JSON.stringify(global)}), getProjectSettings: () => projectTrusted ? ${JSON.stringify(project)} : {} }) };
-export class DefaultPackageManager { async resolve() { return { extensions: ${JSON.stringify(extensions)} }; } }`;
+/** The class behind an extension's context in Pi, which knows the extensions it loaded. */
+const runnerClass = (loaded: string[] = ["/runner.mjs"]) => `
+export class ExtensionRunner { hasUI() { return true; } getExtensionPaths() { return ${JSON.stringify(loaded)}; } }
+globalThis.piRunner = new ExtensionRunner();`;
+const piRunner = () => (globalThis as { piRunner?: { hasUI(): boolean } }).piRunner;
 
 /** A file laid out as Pi's executable, with its public module beside it. */
-function installPi(t: TestContext, { installed = {} as Installed, module = `${CONVERT}${choosing(installed)}\nexport const VERSION = "1.10.0";`,
+function installPi(t: TestContext, { loaded = undefined as string[] | undefined, module = `${CONVERT}${runnerClass(loaded)}\nexport const VERSION = "1.10.0";`,
   directory = "node_modules/@earendil-works/pi-coding-agent/dist/bundle" } = {}): string {
   const root = mkdtempSync(join(tmpdir(), "wollipog-pi-install-"));
   const dist = join(root, directory);
@@ -52,9 +48,9 @@ function installPi(t: TestContext, { installed = {} as Installed, module = `${CO
   writeFileSync(join(dist, "index.js"), module);
   const command = join(root, "pi");
   symlinkSync(join(dist, "cli.js"), command);
-  const original = process.argv;
-  process.argv = [original[0]!, command, "-e", "runner.mjs", ...installed.args ?? []];
-  t.after(() => { process.argv = original; rmSync(root, { recursive: true, force: true }); });
+  const original = process.argv[1]!;
+  process.argv[1] = command;
+  t.after(() => { process.argv[1] = original; delete (globalThis as { piRunner?: unknown }).piRunner; rmSync(root, { recursive: true, force: true }); });
   return root;
 }
 
@@ -71,7 +67,7 @@ const CONVERSATION = [
   { role: "user", content: [{ type: "text", text: "Hello" }], timestamp: 2 },
 ];
 
-async function extension(t: TestContext, { omit }: { omit?: "getSettings" | "buildSessionProjection" | "streamSimple" | "find" | "isProjectTrusted" } = {}) {
+async function extension(t: TestContext, { omit }: { omit?: "getSettings" | "buildSessionProjection" | "streamSimple" | "find" } = {}) {
   const env: Record<string, string> = {
     [PI_SECURITY_REQUEST_NONCE_ENV]: NONCE,
     WOLLIPOG_PI_AGENT_CONTROL_COMMAND: process.execPath,
@@ -90,9 +86,7 @@ async function extension(t: TestContext, { omit }: { omit?: "getSettings" | "bui
     registerTool: () => {}, getActiveTools: () => [], setActiveTools: () => {}, getSettings: () => state.settings,
   };
   const ctx: Json = {
-    hasUI: true,
-    cwd: "/project",
-    isProjectTrusted: () => true,
+    get hasUI() { return piRunner()?.hasUI() ?? true; },
     thinkingLevel: "low",
     get model() { return state.model; },
     sessionManager: { buildSessionProjection: () => ({ messages: state.messages }), getSessionId: () => "pi-session" },
@@ -120,7 +114,7 @@ async function extension(t: TestContext, { omit }: { omit?: "getSettings" | "bui
       }),
     },
   };
-  for (const target of [pi, ctx, ctx.sessionManager, ctx.modelRegistry]) if (omit && omit in target) delete target[omit];
+  for (const target of [pi, ctx.sessionManager, ctx.modelRegistry]) if (omit && omit in target) delete target[omit];
   const emit = async (name: string, event: Json = {}) => { for (const handler of handlers.get(name) ?? []) await handler(event, ctx); };
   const source = Buffer.from(`${piAgentControlExtensionSource()}//${Math.random()}`).toString("base64");
   (await import(`data:text/javascript;base64,${source}`)).default(pi);
@@ -298,16 +292,13 @@ test("an aborted run, or one without a request of its own, gets no offer", async
 });
 
 // Pi shows no extension what it sent in the end, so an extension that returns another payload can't be seen.
-for (const [name, installed] of Object.entries<Installed>({
-  "another extension in Pi's directories or settings": { extensions: [{ path: "/agent/extensions/redact.ts", enabled: true }] },
-  "another extension among Pi's arguments": { args: ["-e", "redact.mjs"] },
-  "another extension among Pi's arguments, without the installed ones": { args: ["-ne", "-e", "redact.mjs"] },
-  "a package, which can hold extensions": { global: { packages: ["npm:redact"] } },
-  "a package of the project": { project: { packages: ["npm:redact"] } },
-  "settings Pi can't read": { errors: [{ scope: "global" }] },
+for (const [name, loaded] of Object.entries({
+  "another extension": ["/runner.mjs", "/agent/extensions/redact.ts"],
+  "another extension beside built-in ones": ["/runner.mjs", "builtin:mcp", "/agent/extensions/redact.ts"],
+  "an extension without a file": ["/runner.mjs", "<inline:1>"],
 })) {
   test(`with ${name}, nothing is offered and removed content is not sent`, async (t) => {
-    installPi(t, { installed });
+    installPi(t, { loaded });
     const pi = await extension(t);
     await pi.run(); // The hooks show the payload Pi built; the other extension returned one without "Hello".
     await pi.wait();
@@ -315,30 +306,27 @@ for (const [name, installed] of Object.entries<Installed>({
   });
 }
 
-for (const [name, installed] of Object.entries<Installed>({
-  "an extension that is turned off": { extensions: [{ path: "/agent/extensions/redact.ts", enabled: false }] },
-  "extensions Pi was told not to load": { args: ["-ne"], global: { packages: ["npm:redact"] }, extensions: [{ path: "/agent/extensions/redact.ts", enabled: true }] },
-})) {
-  test(`${name} does not prevent suggestions`, async (t) => {
-    installPi(t, { installed });
-    const pi = await extension(t);
-    await pi.run();
-    assert.equal(pi.dialogs.length, 1);
-  });
-}
+test("Pi's built-in extensions don't prevent suggestions, and its class is left as it was", async (t) => {
+  installPi(t, { loaded: ["/runner.mjs", "builtin:mcp", "builtin:codemode"] });
+  const pi = await extension(t);
+  await pi.run();
+  assert.equal(pi.dialogs.length, 1);
+  const { hasUI } = Object.getPrototypeOf(piRunner()!);
+  assert.equal(String(hasUI), "hasUI() { return true; }");
+});
 
 for (const [name, setup] of Object.entries<(t: TestContext) => Parameters<typeof extension>[1]>({
-  "an older Pi": (t) => { installPi(t, { module: `${CONVERT}${choosing()}\nexport const VERSION = "1.9.12";` }); return {}; },
-  "a Pi without its version": (t) => { installPi(t, { module: CONVERT + choosing() }); return {}; },
-  "a Pi that doesn't say how it chooses extensions": (t) => { installPi(t, { module: `${CONVERT}\nexport const VERSION = "1.10.0";` }); return {}; },
-  "a Pi without the message conversion": (t) => { installPi(t, { module: `${choosing()}\nexport const VERSION = "1.10.0";` }); return {}; },
+  "an older Pi": (t) => { installPi(t, { module: `${CONVERT}${runnerClass()}\nexport const VERSION = "1.9.12";` }); return {}; },
+  "a Pi without its version": (t) => { installPi(t, { module: CONVERT + runnerClass() }); return {}; },
+  "a Pi that doesn't tell which extensions it loaded": (t) => { installPi(t, { module: `${CONVERT}\nexport const VERSION = "1.10.0";` }); return {}; },
+  "a Pi whose context does not use that class": (t) => { installPi(t, { module: `${CONVERT}${runnerClass()}\ndelete globalThis.piRunner;\nexport const VERSION = "1.10.0";` }); return {}; },
+  "a Pi without the message conversion": (t) => { installPi(t, { module: `${runnerClass()}\nexport const VERSION = "1.10.0";` }); return {}; },
   "a module that fails to load": (t) => { installPi(t, { module: `throw new Error("broken");` }); return {}; },
   "another program that starts Pi": (t) => { installPi(t, { directory: "tools", module: `throw new Error("must not be loaded");` }); return {}; },
   "no settings method": (t) => { installPi(t); return { omit: "getSettings" }; },
   "no projection method": (t) => { installPi(t); return { omit: "buildSessionProjection" }; },
   "no stream method": (t) => { installPi(t); return { omit: "streamSimple" }; },
   "no model lookup": (t) => { installPi(t); return { omit: "find" }; },
-  "no trust method": (t) => { installPi(t); return { omit: "isProjectTrusted" }; },
 })) {
   test(`${name} leaves turns as they were and offers nothing`, async (t) => {
     const pi = await extension(t, setup(t));
@@ -351,7 +339,7 @@ for (const [name, setup] of Object.entries<(t: TestContext) => Parameters<typeof
 test("later releases qualify, and the discovery probe reports support only after readiness", async (t) => {
   for (const [version, supported] of [["1.10.0", true], ["1.10.1", true], ["1.11.0", true], ["2.0.0", true], ["1.9.99", false], ["1.10.0-beta.1", false]] as const) {
     await t.test(version, async (t) => {
-      installPi(t, { module: `${CONVERT}${choosing()}\nexport const VERSION = ${JSON.stringify(version)};` });
+      installPi(t, { module: `${CONVERT}${runnerClass()}\nexport const VERSION = ${JSON.stringify(version)};` });
       const source = Buffer.from(piAgentControlProbeSource("probe-nonce")).toString("base64");
       const handlers = new Map<string, (event: Json, ctx: Json) => unknown>();
       const statuses: string[][] = [];
@@ -361,7 +349,7 @@ test("later releases qualify, and the discovery probe reports support only after
         getActiveTools: () => [PI_AGENT_CONTROL_PROBE_COMMAND],
       });
       const ctx = {
-        isProjectTrusted: () => false,
+        get hasUI() { return piRunner()!.hasUI(); },
         ui: { setStatus: (key: string, value: string) => statuses.push([key, value]), select: () => {}, input: () => {} },
         sessionManager: { buildSessionProjection: () => ({}) }, modelRegistry: { streamSimple: () => {}, find: () => {} },
       };

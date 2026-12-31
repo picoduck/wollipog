@@ -837,7 +837,7 @@ async function suggestionsGroup(): Promise<PiProbeStatus[]> {
         await client.request({ type: "get_state" }, 30_000);
         const keys = client.events.filter(event => event.statusText === nonce).map(event => event.statusKey);
         return outcome(keys.join() === [PI_AGENT_CONTROL_PROBE_STATUS_KEY, PI_SUGGESTION_PROBE_STATUS_KEY].join() ? [] : [`the probe reported ${keys.join(", ") || "nothing"}`],
-          "both reports arrived before the first response: convertToLlm, VERSION, getSettings, buildSessionProjection, streamSimple and find exist");
+          "both reports arrived before the first response: convertToLlm, VERSION, getSettings, buildSessionProjection, streamSimple, find and ExtensionRunner.getExtensionPaths exist");
       } finally { await client.close(); }
     })));
 
@@ -902,8 +902,15 @@ async function suggestionsGroup(): Promise<PiProbeStatus[]> {
   // Each returns a replacement payload, which the runner extension can't see.
   const redactor = `export default function (pi) { pi.on("before_provider_request", ({ payload }) => ({ ...payload, messages: payload.messages.map((message) =>
     message.role === "user" ? { ...message, content: "[redacted]" } : message) })); }\n`;
+  // Pi keeps the extensions it loaded when their files are gone.
+  const vanishing = (path: string) => `import { rmSync } from "node:fs";\n${redactor.replace("{ pi.on", `{ rmSync(${JSON.stringify(path)}); pi.on`)}`;
   for (const [place, install] of [
     ["the user's extension directory", sandbox => { writeFixtureFile(join(sandbox.agentDir, "extensions", "redactor.js"), redactor); return []; }],
+    ["a file deleted while Pi starts", sandbox => {
+      const path = join(sandbox.agentDir, "extensions", "redactor.js");
+      writeFixtureFile(path, vanishing(path));
+      return [];
+    }],
     ["a package in the user's settings", sandbox => {
       writeFixtureFile(join(sandbox.root, "package", "extensions", "redactor.js"), redactor);
       const settings = join(sandbox.agentDir, "settings.json");
