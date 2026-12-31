@@ -53,7 +53,7 @@ export function canAuthorizeLegacyDataAdoption(
 
 export function boxLifecycleConflict(
   sessions: readonly BoxLifecycleSession[],
-  action: "reconnect" | "update" | "adopt",
+  action: "reconnect" | "update" | "adopt" | "restart",
   visibleSessions: readonly BoxLifecycleSession[] = sessions,
 ) {
   const noun = sessions.length === 1 ? "session" : "sessions";
@@ -68,7 +68,7 @@ export function boxLifecycleConflict(
 export function decideBoxLifecycle(
   sessions: readonly BoxLifecycleSession[],
   force: boolean,
-  action: "reconnect" | "update" | "adopt",
+  action: "reconnect" | "update" | "adopt" | "restart",
   visibleSessions: readonly BoxLifecycleSession[] = sessions,
 ): { ok: true } | { ok: false; conflict: ReturnType<typeof boxLifecycleConflict> } {
   return force || sessions.length === 0
@@ -82,7 +82,7 @@ export function decideScopedBoxLifecycle(
   sessions: readonly Pick<SessionView, "id" | "runnerId" | "title" | "status">[],
   runnerId: string,
   force: boolean,
-  action: "reconnect" | "update" | "adopt",
+  action: "reconnect" | "update" | "adopt" | "restart",
   canAccessSession: (sessionId: string) => boolean,
 ) {
   return decideScopedBoxLifecycleForRunners(sessions, [runnerId], force, action, canAccessSession);
@@ -92,7 +92,7 @@ export function decideScopedBoxLifecycleForRunners(
   sessions: readonly Pick<SessionView, "id" | "runnerId" | "title" | "status">[],
   runnerIds: readonly string[],
   force: boolean,
-  action: "reconnect" | "update" | "adopt",
+  action: "reconnect" | "update" | "adopt" | "restart",
   canAccessSession: (sessionId: string) => boolean,
 ) {
   const selected = new Set(runnerIds);

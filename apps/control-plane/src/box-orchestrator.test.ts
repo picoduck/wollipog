@@ -919,6 +919,44 @@ type BinaryHarness = {
   runCmd(command: string, args: string[]): Promise<void>;
 };
 
+test("revocation during the discovery trial schedules rollback before credential renewal", () => {
+  const db = adoptionDb();
+  const boxId = "box-0123abcd";
+  const binding = { sha256: "a".repeat(64), candidate: "c".repeat(64), port: 22, credentialId: "rcred_" + "b".repeat(32) };
+  db.bindBackgroundService(boxId, binding);
+  const orchestrator = adoptionOrchestrator(db);
+  const trial = { digest: binding.candidate, timer: setTimeout(() => assert.fail("trial not cleared"), 90_000) };
+  const runtime = {
+    child: null, remotePort: 47100, reconnectTimer: null, backoffMs: 2_000, removed: false,
+    epoch: 1, activeAdoptionEpoch: null, activeCredentialId: binding.credentialId, activeBinaryVerified: true,
+    activeBinarySha256: binding.candidate, privateTunnel: true, trial,
+  };
+  installRuntime(orchestrator, runtime);
+  const recovery: unknown[] = [];
+  (orchestrator as unknown as { start: (cfg: ReturnType<typeof db.getBoxConfig>) => void }).start =
+    cfg => recovery.push(cfg?.service);
+  try {
+    orchestrator.onRunnerDisconnected("box-runner");
+    assert.deepEqual(recovery, [binding]);
+    assert.equal(runtime.trial, undefined);
+  } finally {
+    clearTimeout(trial.timer);
+    db.close();
+  }
+});
+
+test("desktop restart after rejoin keeps the service build without needing any launch state", () => {
+  const db = adoptionDb();
+  const binding = { sha256: "a".repeat(64), port: 22, credentialId: "rcred_" + "b".repeat(32) };
+  db.bindBackgroundService("box-0123abcd", binding);
+  const orchestrator = adoptionOrchestrator(db);
+  db.listSessions = () => [{ runnerId: "box-runner", status: "running" }] as ReturnType<typeof db.listSessions>;
+  assert.equal(orchestrator.prepareDesktopRestart(), true);
+  assert.deepEqual(db.getBoxConfig("box-0123abcd")?.service, binding);
+  assert.equal(db.desktopRunnerHold("box-0123abcd"), undefined);
+  db.close();
+});
+
 test("a coordinated restart reattaches the attested SSH build and refuses a changed or missing artifact", async () => {
   const db = adoptionDb();
   const digest = "a".repeat(64);
@@ -1088,7 +1126,7 @@ test("background setup reserves ownership before install and only falls back on 
     writeFileSync(join(dir, "ssh"), `#!/bin/sh
 for arg do command=$arg; done
 case "$command" in
-  *--version*) echo ssh-tunnel-v1 ;;
+  *--version*) echo ssh-tunnel-v2 ;;
   *"--ssh-service status"*) echo '{"ok":true,"installed":false,"running":false}' ;;
   *"--ssh-service install"*)
     case ${outcome} in

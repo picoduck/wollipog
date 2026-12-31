@@ -191,7 +191,8 @@ ownership of a service already installed. Each service belongs to one machine an
 plane. The service uses the private tunnel above and needs no public address or project config.
 
 The control plane verifies the binary and probes `--version --background-ssh` before sending
-service commands. Older builds print their ordinary version and keep the supervised launch.
+service commands. New installations require `ssh-tunnel-v2`. Older builds return an earlier
+marker or their ordinary version and keep the supervised launch.
 A refused user manager, delegation or lingering check during setup also retains that launch.
 Check Connection Details for the reason. An uncertain installation stays reserved for inspection.
 One nullable machine field binds the full deployment digest, credential ID and port. While bound,
@@ -204,6 +205,40 @@ connection. A remote stdin reader ties that connection to the control plane. The
 independent stdin. Neither a new release nor a connection loss replaces the runner. A revoked
 credential needs a separate service restart with a fresh credential. Reconnect cannot renew it.
 
+#### Restarting, Updating and Removing a Service
+
+**Restart Runner** applies the machine's launch workspaces and replaces a revoked credential.
+**Update Runner** verifies the candidate by full digest on the SSH host before disturbing the
+installed service. Both actions check for nonterminal sessions and ask the live runner (protocol
+454) about work. A missing or invalid answer needs the same explicit confirmation as active work.
+Updates reviewed on the Updates page cannot override this check. Automatic updates only download
+runner builds. Restarting the desktop leaves background services running on their current builds.
+
+The service manager stops the per-machine unit and confirms a stopped state before replacement.
+During an update the control plane keeps the previous executable, binding and agent readiness
+baseline, plus the candidate digest. Registration and fresh discovery must succeed within 90
+seconds. A failed start, missing connection, regressed inventory or control plane restart before
+commit restores the previous build under the same unit. Check Connection Details for the result.
+An unknown service owner or unexpected build blocks replacement.
+
+**Delete Machine** stops and disables the unit, removes the service, staging and consumer token files, and leaves
+the machine's session files intact. When cleanup cannot be confirmed, cancel or copy the command
+shown and choose **Remove Anyway**. Run the command from the SSH account's home directory when
+the machine becomes reachable. The command contains a build path, machine ID, credential ID and
+control plane instance ID. It contains no token. It checks the unit's credential ID under the
+per-machine lock and scopes consumer cleanup to the machine and control plane pair.
+Removal records a receipt for the retired token hash when deleting the credentials. The removed
+runner has no access. If its tunnel returns it receives a removal rejection and drains its
+agents before exiting. Without a tunnel it may continue until you run the cleanup command.
+
+For the earlier opt-in `ssh-tunnel-v1` service, restart and rollback use its original launch
+settings. Update to apply custom workspaces and support the work probe and removal signal.
+Until then, confirm interruptions explicitly. The compatibility command checks the reported
+credential immediately before calling the older CLI, which cannot check ownership under its
+lock. Run the copied cleanup command before adding a replacement. It contains the scoped
+credential directory hash and no token. A v1 runner cannot drain on a removal rejection,
+so run the command even if the old tunnel returns.
+
 Offline sessions retain their last reported state until the runner's inventory returns. The
 runner drains admitted messages with the negotiated protocol. Newly submitted messages wait
 in the control plane's durable queue. Agent tools still require connectivity to perform remote
@@ -215,7 +250,7 @@ an interrupted turn when the runner returns.
 
 ### Catching up after an outage
 
-With protocol 453 on both sides, the control plane processes saved policy decisions and
+With protocol 455 on both sides, the control plane processes saved policy decisions and
 waiting hooks before restoring pending approvals or retrying answers. It then reads missing
 transcript pages, starting with recent active sessions. Opening a session
 gives its history priority. The runner discards the old connection's message queue once the
@@ -241,7 +276,9 @@ private session metadata. It does not write a second transcript or a disconnecte
 Run `node --import tsx --test apps/runner/src/background-ssh.integration.test.ts` on Linux as
 an ordinary user with OpenSSH server and the native test toolchain. It runs isolated control
 planes, a real runner, mock ACP agents and temporary OpenSSH with a read-only status fixture.
-No system service or account setting is changed by this test.
+No system service or account setting is changed by this test. The companion
+`apps/runner/src/ssh-lifecycle.integration.test.ts` exercises replacement, rollback, a killed
+control plane and removal through temporary OpenSSH with a test-owned service manager.
 
 ### Linux SSH service commands
 

@@ -2827,7 +2827,7 @@ export class SessionsService {
     const now = Date.now();
     const hookAsk = receipt.kind === "policy_hook" && receipt.outcome === "asked";
     const context = toolName ? { toolName } : undefined;
-    // v453 processes receipts before inventory. A queued turn may already be
+    // v455 processes receipts before inventory. A queued turn may already be
     // waiting on a hook while the last control-plane view still says idle.
     const current = joiningStatus ?? session.status;
     if (hookAsk && waiting && !isTerminal(session.status) && !isTerminal(current) && current !== "idle" &&

@@ -58,14 +58,15 @@ function desktopChoice(inventory: UpdateInventory): UpdateChoice {
   const status = desktop.status;
   const check = status?.lastCheck;
   const to = check?.state === "available" ? check.version : "";
-  const blocked = machines.some(g => ((g.bundled || !!g.machine.box) && g.active) ||
+  const interrupted = machines.filter(g => !g.machine.box?.background);
+  const blocked = interrupted.some(g => ((g.bundled || !!g.machine.box) && g.active) ||
     g.machine.runner?.antigravitySetup?.managedInstall?.operation?.status === "running");
   const reason = !desktop.desktop ? "The deployment owner updates the web app and server."
     : !status?.checksAllowed || desktop.failure?.action === "check" ? "Check the desktop update settings."
     : !to ? check ? "Up to date." : "Check for updates first."
     : !status.reviewedInstall || status.install.mode !== "inPlace" ? "Update manually from About."
     : desktop.checking || desktop.installing || desktop.savingPrerelease ? "An update or check is in progress."
-    : local && machines.some(g => g.idleSSH) ? "SSH restarts require all sessions to finish, including idle sessions."
+    : local && interrupted.some(g => g.idleSSH) ? "SSH restarts require all sessions to finish, including idle sessions."
     : local && blocked ? "Finish work on local and SSH Machines before restarting." : "";
   const install = !reason && status && check?.state === "available" && updateCheckMatchesStatus(check, status)
     ? { kind: "desktop" as const, version: to, releaseUrl: check.releaseUrl, prereleaseUpdates: !!status.prereleaseUpdates } : undefined;

@@ -25,10 +25,14 @@ test("every runner message has an explicit outage classification, including impo
   assert.equal(reconnectMessages.session_event, "saved");
   assert.equal(reconnectMessages.session_runtime_updated, "current");
   assert.equal(reconnectMessages.session_history_page_result, "discard");
+  assert.equal(reconnectMessages.ssh_work_result, "discard");
 });
 
 test("paced re-publication starts with recent live sessions before retained history", () => {
   assert.equal(runnerSupportsProtocol(450, "backgroundSessionCatchUp"), false);
+  assert.equal(runnerSupportsProtocol(454, "backgroundSshLifecycle"), true);
+  assert.equal(runnerSupportsProtocol(454, "backgroundSessionCatchUp"), false);
+  assert.equal(runnerSupportsProtocol(455, "backgroundSessionCatchUp"), true);
   const statuses = ["failed", "idle", "running", "stopped", "input_required", "completed"];
   const ordered = statuses.map((status, updatedAt) => ({ status, updatedAt })).sort(catchUpOrder);
   assert.deepEqual(ordered.map(s => s.status), ["input_required", "running", "idle", "completed", "stopped", "failed"]);

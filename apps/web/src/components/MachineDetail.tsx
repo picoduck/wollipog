@@ -74,17 +74,20 @@ export interface LifecycleConflictPresentation {
 
 export function lifecycleConflictPresentation(
   error: ApiError,
-  action: "update" | "reconnect" | "adopt",
+  action: "update" | "reconnect" | "adopt" | "restart",
 ): LifecycleConflictPresentation {
   const { count, detailRows, detailRowsOverflow } = activeSessionConflict(error);
-  const actionLabel = action === "update" ? "Updating" : action === "reconnect" ? "Reconnecting" : "Adopting legacy data for";
-  const message = count == null
-    ? `${actionLabel} this runner will interrupt active work.`
-    : `${actionLabel} this runner will interrupt ${count} active session${count === 1 ? "" : "s"}.`;
+  const actionLabel = action === "restart" ? "Restarting" : action === "update" ? "Updating" : action === "reconnect" ? "Reconnecting" : "Adopting legacy data for";
+  const message = error.details?.workUnknown === true
+    ? `The runner could not confirm it is idle. ${actionLabel} this runner may interrupt active work.`
+    : count == null
+      ? `${actionLabel} this runner will interrupt active work.`
+      : `${actionLabel} this runner will interrupt ${count} active session${count === 1 ? "" : "s"}.`;
   return { message, detailRows, detailRowsOverflow };
 }
 
 const LIFECYCLE_CONFIRMATION_TITLES = {
+  restart: "Interrupt Sessions and Restart",
   update: "Interrupt Sessions and Update",
   reconnect: "Interrupt Sessions and Reconnect",
   adopt: "Interrupt Sessions and Adopt",
@@ -128,32 +131,56 @@ async function withSessionInterruption<T>(
  * The one Delete Machine confirmation (§7.4), used by the machine's ⋯ and by Machine Settings: what
  * goes, named, and what stays. It waits on the deletion, so a failure stays in the dialog.
  */
-export function confirmDeleteMachine(
+export async function confirmDeleteMachine(
   confirm: (options: ConfirmationOptions) => Promise<boolean>,
-  { name, kind, onDelete, back }: {
+  { name, kind, onDelete, back, background }: {
+    background?: boolean;
     name: string;
     kind: MachineListEntry["kind"];
-    onDelete: () => Promise<void>;
+    onDelete: (removeAnyway?: boolean) => Promise<void>;
     back?: ConfirmationOptions["back"];
   },
 ): Promise<boolean> {
   const deleted = "its sessions are deleted from Wollipog. Files on the machine stay where they are.";
-  return confirm({
+  let command = "";
+  const confirmed = await confirm({
     title: "Delete Machine",
-    message: kind === "ssh" ? `The connection to ${name} is removed, and ${deleted}` : `${name} and ${deleted}`,
+    message: background ? `This stops the runner and its agents on ${name}, removes the service and revokes its credential. Session files stay on the machine, but Wollipog deletes its copies.`
+      : kind === "ssh" ? `The connection to ${name} is removed, and ${deleted}` : `${name} and ${deleted}`,
     confirmLabel: "Delete Machine",
     tone: "danger",
     progress: "Deleting the machine…",
-    onConfirm: onDelete,
+    onConfirm: async () => {
+      try { await onDelete(); }
+      catch (error) {
+        if (!background || !(error instanceof ApiError) || error.code !== "SSH_CLEANUP_UNCONFIRMED" ||
+            typeof error.details?.cleanupCommand !== "string" || !error.details.cleanupCommand) throw error;
+        command = error.details.cleanupCommand;
+      }
+    },
     // A delete request cannot be withdrawn once sent, so Cancel would only hide a deletion that
     // still happens, and drop its failure.
     cancelWhileRunning: false,
     ...(back ? { back } : {}),
   });
+  if (!confirmed || !command) return confirmed;
+  return confirm({
+    title: "Remove Machine Anyway",
+    message: `The runner and its agents may still be working on ${name}. Removing the machine revokes access immediately.`,
+    details: <>
+      <p>Copy this command before removing the machine. Run it from your home directory on the SSH machine to finish cleanup.</p>
+      <div className="code-well">
+        <code>{command}</code>
+        <CopyButton text={command} iconOnly ariaLabel="Copy Command" className="icon-btn sm" />
+      </div>
+    </>,
+    tone: "danger", confirmLabel: "Remove Anyway", progress: "Removing the machine…",
+    cancelWhileRunning: false, onConfirm: () => onDelete(true),
+  });
 }
 
 /** A lifecycle request in flight on one machine. */
-export type MachineOperation = "rediscover" | "reconnect" | "update" | "adopt";
+export type MachineOperation = "rediscover" | "reconnect" | "restart" | "update" | "adopt";
 
 /**
  * The machines' lifecycle requests in flight, keyed by machine, and the one Reconnect for an SSH
@@ -244,6 +271,14 @@ export function useMachineActions(entry: MachineListEntry | null, access: Machin
     }
   });
   const reconnect = (choice?: ActionsMenuChoice) => machines.reconnect(entry, backTo(choice));
+  const restart = (choice?: ActionsMenuChoice) => void run("restart", async () => {
+    if (!box?.background) return;
+    try {
+      await withSessionInterruption(confirm, "restart", force => api.restartBoxRunner(box.boxId, force), backTo(choice));
+    } catch (error) {
+      showToast(`Couldn't restart the runner on ${name}.`, { tone: "error", detail: (error as Error).message });
+    }
+  });
   const updateRunner = () => {
     if (!box) return;
     void run("update", async () => {
@@ -281,7 +316,8 @@ export function useMachineActions(entry: MachineListEntry | null, access: Machin
   const deleteMachine = (choice?: ActionsMenuChoice) => void confirmDeleteMachine(confirm, {
     name,
     kind: entry.kind,
-    onDelete: () => box ? api.removeBox(box.boxId).then(() => undefined) : api.removeRunner(runnerId).then(() => undefined),
+    background: box?.background,
+    onDelete: anyway => box ? api.removeBox(box.boxId, anyway) : api.removeRunner(runnerId).then(() => undefined),
     back: backTo(choice),
   });
   const showConnectionDetails = () => setConnectionDetailsFor(runnerId);
@@ -323,6 +359,10 @@ export function useMachineActions(entry: MachineListEntry | null, access: Machin
   const menu: PageMenuAction[] = !access.canManage ? [...findSessions, connectionDetails] : [
     ...rediscoverAgents,
     ...connectionAction,
+    ...(box?.background && access.canUpdate ? [
+      { label: "Restart Runner", icon: <RefreshIcon />, disabled: inProgress || !!operation, onClick: restart },
+      { label: "Update Runner", icon: <RefreshIcon />, disabled: inProgress || !!operation, onClick: updateRunner },
+    ] : []),
     ...findSessions,
     connectionDetails,
     {
@@ -671,7 +711,7 @@ export function ConnectionDetailsDialog({ runner, box, name, runnerId, onClose }
         ))}
       </dl>
       {box && <p className="section-note">{box.background
-        ? "The runner works in the background. Reconnect restores the SSH connection without interrupting sessions."
+        ? "Reconnect restores the SSH connection without interrupting sessions. Restart Runner applies launch changes, including workspace and credential changes, and interrupts active sessions."
         : sshRunnerLifecycleHint()}</p>}
       {box?.connectionNotice && <p className="section-note">{box.connectionNotice}</p>}
     </Modal>

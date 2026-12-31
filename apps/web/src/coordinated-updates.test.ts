@@ -163,6 +163,18 @@ test("Antigravity requires a matching verified managed executable and operation 
   assert.equal(reconcile([{ ...row, state: "Installing" }], f.live)[0]?.state, "Unverified");
 });
 
+test("background SSH work blocks its own runner update but leaves the desktop eligible", async () => {
+  const f = fixture();
+  const ssh = f.live.machines.find(g => g.machine.box)!;
+  ssh.machine.box!.background = true;
+  for (const active of [true, false]) {
+    f.live.machines = [machineUpdates(ssh.machine, true, active, false, true, undefined, !active)];
+    const choices = await prepareChoices(f.live, f.api);
+    assert.equal(choices.find(c => c.kind === "desktop")?.install?.kind, "desktop");
+    assert.equal(choices.find(c => c.kind === "runner")?.install, undefined);
+  }
+});
+
 test("parked SSH sessions block both restarts with guidance, leaving harnesses eligible", async () => {
   const f = fixture();
   const ssh = f.live.machines.find(g => g.machine.box)!;

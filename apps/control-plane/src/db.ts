@@ -2553,6 +2553,13 @@ CREATE TABLE IF NOT EXISTS runner_ownership (
 -- Runner registration credentials are scoped to one exact runner id and organization. Only the
 -- SHA-256 digest is persisted; plaintext is returned once at issuance. Historical revoked rows
 -- retain rotation/audit metadata without retaining a usable credential.
+-- A removal receipt authorizes nothing. Match both coordinates even if a runner ID is reused.
+CREATE TABLE IF NOT EXISTS removed_ssh_credentials (
+  runner_id TEXT NOT NULL,
+  token_hash TEXT NOT NULL,
+  PRIMARY KEY (runner_id, token_hash)
+);
+
 CREATE TABLE IF NOT EXISTS runner_credentials (
   credential_id      TEXT PRIMARY KEY,
   runner_id           TEXT NOT NULL,
@@ -5330,6 +5337,13 @@ export interface NewSessionInput {
 
 /** Full box record the SSH orchestrator needs to (re)bootstrap a box's runner. */
 export interface BackgroundService {
+  /** Absent on the original ssh-tunnel-v1 service, whose CLI takes no owner argument. */
+  lifecycle?: boolean;
+  /** Until discovery succeeds, sha256 remains the last known good build. */
+  candidate?: string;
+  baseline?: ReturnType<typeof import("./host-admin-route.js").runnerHarnessReadiness>;
+  /** Only used to recover an interrupted renewal of an invalid credential. */
+  replacing?: string;
   port: number;
   sha256: string;
   credentialId: string;
@@ -16570,11 +16584,16 @@ export class ControlPlaneDb {
   // Older control planes always pass ssh_port to ssh -p, even on forced reconnect.
   // Reserve invalid port 0 atomically with the service binding, before remote installation.
   bindBackgroundService(boxId: string, service: BackgroundService): void {
-    this.stmt("UPDATE boxes SET ssh_service=?, ssh_port=0 WHERE box_id=?").run(JSON.stringify(service), boxId);
+    this.stmt("UPDATE boxes SET ssh_service=?, ssh_port=0, deployed_version=? WHERE box_id=?")
+      .run(JSON.stringify(service), service.sha256.slice(0, 16), boxId);
   }
 
   clearBackgroundService(boxId: string, port: number): void {
     this.stmt("UPDATE boxes SET ssh_service=NULL, ssh_port=? WHERE box_id=?").run(port, boxId);
+  }
+
+  removedSshCredential(runnerId: string, hash: string): boolean {
+    return !!this.stmt("SELECT 1 FROM removed_ssh_credentials WHERE runner_id=? AND token_hash=?").get(runnerId, hash);
   }
 
   backgroundPolicyTargets(runnerId: string, sessionId?: string) {
@@ -17144,6 +17163,10 @@ export class ControlPlaneDb {
     ).map((s) => s.id);
     this.db.exec("BEGIN");
     try {
+      if (this.isBackgroundRunner(row.runner_id)) {
+        this.stmt(`INSERT OR IGNORE INTO removed_ssh_credentials
+          SELECT runner_id, token_hash FROM runner_credentials WHERE runner_id=?`).run(row.runner_id);
+      }
       this.clearDesktopRunnerHold(boxId);
       this.detachRunnerProjectLocations(row.runner_id, Date.now());
       if (this.legacySearchRowsPending()) {

@@ -74,7 +74,7 @@ export function MachineSettingsDialog({
   canManageMachines: boolean;
   at?: MachineSettingsTarget;
   onClose: () => void;
-  onDelete: () => Promise<void>;
+  onDelete: (removeAnyway?: boolean) => Promise<void>;
 }) {
   const api = useApi();
   const { confirm, showToast } = useFeedback();
@@ -225,7 +225,7 @@ export function MachineSettingsDialog({
 
   // The deletion runs inside the confirmation, which keeps a failure in view (§7.4).
   const deleteMachine = async () => {
-    const deleted = await confirmDeleteMachine(confirm, { name: display.name, kind: box ? "ssh" : "native", onDelete });
+    const deleted = await confirmDeleteMachine(confirm, { name: display.name, kind: box ? "ssh" : "native", background: box?.background, onDelete });
     if (deleted) onClose();
   };
 

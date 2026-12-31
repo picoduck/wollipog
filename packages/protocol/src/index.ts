@@ -665,7 +665,8 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
    * the control plane before each request and reports its usage marked, so neither happens with an
    * older peer, which would count that usage as part of a turn. */
   promptSuggestionRequests: 450,
-  backgroundSessionCatchUp: 453,
+  backgroundSshLifecycle: 454,
+  backgroundSessionCatchUp: 455,
   sessionVideoArtifactAttach: 186,
   worktreeSetup: 141,
   worktreeTeardownPorts: 145,
@@ -10973,6 +10974,8 @@ export type RunnerToControlPlane =
   | { type: "session_answer_received"; sessionId: string; occurrenceId: string }
   | { type: "provider_baseline_authorization"; requestId: string; sessionId: string; recoveryRequestId: string; optionId: string; ownerUserId: string }
   | RunnerProcessingBarrierMessage
+  // Ephemeral reply to one live request. An absent answer blocks interruption.
+  | { type: "ssh_work_result"; requestId: string; active: boolean }
   | AssistantCredentialMessage
   | { type: "media_review_stop_acknowledged"; receipt: import("./media-active-stop.js").MediaActiveStopAcknowledgement }
   | { type: "media_review_never_dispatched"; receipt: import("./media-dispatch-fence.js").MediaNeverDispatchedFence;
@@ -10989,7 +10992,7 @@ export type RunnerToControlPlane =
   | HeartbeatMessage
   | SessionStatusMessage
   | StopSessionResultMessage
-  /** v453. All saved policy and hook receipts precede recovery of the session inventory. */
+  /** v455. All saved policy and hook receipts precede recovery of the session inventory. */
   | { type: "background_policy_replay_complete" }
   | { type: "disconnected_policy_decision"; decision: DisconnectedPolicyDecision; waiting?: true }
   | PolicyHookCredentialMessage
@@ -11159,6 +11162,8 @@ export interface ConfigureHarnessInstallationChoicesMessage {
 
 export interface RegisterRejectedMessage {
   type: "register_rejected";
+  /** Only for a deleted background machine presenting its own retired credential. */
+  removedBy?: string;
   reason: string;
 }
 
@@ -11635,7 +11640,7 @@ export type PermissionResolver =
   | { kind: "policy"; policyId: string };
 
 export interface ResolvePermissionMessage {
-  /** v453: deliver only to the same runner-stamped request. */
+  /** v455: deliver only to the same runner-stamped request. */
   occurrenceId?: string;
   /** v425: stamped only after the control plane verifies current session ownership. */
   providerBaselineOwnerUserId?: string;
@@ -13303,6 +13308,7 @@ export type ControlPlaneToRunner =
   | { type: "worktree_refusal_ack"; sessionId: string; refusalId: string }
   | { type: "provider_baseline_authorization_result"; requestId: string; allowed: boolean }
   | RunnerProcessingAckMessage
+  | { type: "ssh_work_probe"; requestId: string }
   | AssistantCredentialRegisteredMessage
   | AssistantCredentialRevokedMessage
   | { type: "media_review_stop"; request: import("./media-active-stop.js").MediaActiveStopRequest }

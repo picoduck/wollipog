@@ -83,6 +83,7 @@ function fixture(t: TestContext) {
   }
   const scope: Record<string, any> = {
     tunnel: null, // Match runner startup for a connection without private SSH forwarding.
+    backgroundSessionCatchUp: false,
     backgroundPolicies: undefined,
     ws: null, republishWindow: null, registered: true, controlPlanePeerRefused: false, controlPlaneProtocolVersion: PROTOCOL_VERSION,
     automaticAccountSwitchConfigurationSynchronized: true,
@@ -128,11 +129,9 @@ function fixture(t: TestContext) {
       HEARTBEAT_INTERVAL_MS: 1, runnerSupportsProtocol, automaticAccountSwitchForRunner: () => undefined, providerProfileGrantsForRunner,
       send: (_socket: unknown, message: RegisteredMessage) => { registeredScope.result = message; },
     };
-    const marker = serverSource.indexOf('          type: "registered",');
-    const from = serverSource.lastIndexOf("        const backgroundApprovalSnapshots =", marker);
-    const to = serverSource.indexOf("        // Close/forget requests", marker);
-    assert.ok(from >= 0 && to > from);
-    install(serverSource.slice(from, to), registeredScope);
+    // Include capability negotiation and the real reply, stopping before inventory recovery.
+    install(slice(serverSource, "        const catchUp = db.isBackgroundRunner(", "        if (catchUp) {"), registeredScope);
+    assert.equal(registeredScope.result?.type, "registered");
     return registeredScope.result;
   }
   function start(deliver = true, version = PROTOCOL_VERSION) {
@@ -303,16 +302,34 @@ test("the register frame's Antigravity setup always has the v403 shape, whatever
 test("registration replaces SSH policy snapshots and clears them for older control planes", t => {
   const f = fixture(t);
   assert.equal(f.initial.response.backgroundApprovalSnapshots, undefined);
+  assert.equal(f.initial.response.backgroundSessionCatchUp, undefined);
   f.initial.socket.emit("close");
   f.scope.tunnel = {};
   f.db.isBackgroundRunner = () => true;
   const replacements: unknown[] = [];
-  f.scope.backgroundPolicies = { replace: (value: unknown) => replacements.push(value) };
-  const current = f.start();
+  const replayed: string[] = [];
+  f.scope.backgroundPolicies = {
+    replace: (value: unknown) => replacements.push(value),
+    replay: () => replayed.push("receipts"),
+  };
+  const current = f.start(false);
+  const send = current.socket.send.bind(current.socket);
+  current.socket.send = data => {
+    const message = JSON.parse(data);
+    if (message.type === "background_policy_replay_complete") replayed.push("complete");
+    else send(data);
+  };
+  current.socket.emit("message", Buffer.from(JSON.stringify(current.response)));
   assert.deepEqual(current.response.backgroundApprovalSnapshots, []);
+  assert.equal(current.response.backgroundSessionCatchUp, true);
+  assert.deepEqual(replayed, ["receipts", "complete"]);
   assert.deepEqual(replacements, [[]]);
+  f.scope.applyRegistered({ ...current.response, protocolVersion: 454 });
+  assert.equal(f.scope.backgroundSessionCatchUp, false);
+  assert.deepEqual(replayed, ["receipts", "complete", "receipts"]);
   f.scope.applyRegistered({ ...current.response, protocolVersion: RUNNER_CAPABILITY_MIN_PROTOCOL.backgroundApprovalPolicies - 1 });
-  assert.deepEqual(replacements, [[], undefined]);
+  assert.deepEqual(replacements, [[], [], undefined]);
+  assert.deepEqual(replayed, ["receipts", "complete", "receipts"]);
 });
 
 test("only a private SSH peer retains launch permissions across a disconnect and registration retry", t => {

@@ -241,6 +241,8 @@ test("routes the server bounds past the default get that bound plus a margin, or
     ["POST", "/api/sessions/s_1/worktrees/recover-branch"],
     ["POST", "/api/sessions/s_1/worktrees/retry-setup"],
     ["POST", "/api/boxes/b_1/update-runner"],
+    ["POST", "/api/boxes/b_1/restart-runner"],
+    ["DELETE", "/api/boxes/b_1"],
     ["POST", "/api/runners/r_1/skills/sync"],
     ["POST", "/api/skill-machine/m_1/adopt"],
     ["POST", "/api/skill-drift/d_1/import"],

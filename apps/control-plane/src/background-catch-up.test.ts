@@ -128,7 +128,7 @@ test("policy receipts and hook barriers take precedence over generic permission 
   }
 });
 
-test("the registration socket applies hook receipts before restoring permissions, only on opted-in v453 peers",
+test("the registration socket applies hook receipts before restoring permissions, only on opted-in v455 peers",
   { timeout: 30_000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), "policy-fence-"));
   const database = join(dir, "plane.db");
@@ -140,9 +140,9 @@ test("the registration socket applies hook receipts before restoring permissions
     rmSync(dir, { recursive: true, force: true });
   });
   const db = ControlPlaneDb.open(database);
-  const peers = ["background", "older", "ordinary"].map(runnerId => {
+  const peers = ["background", "older", "lifecycle", "ordinary"].map(runnerId => {
     const runner = { runnerId, hostname: "test", os: "linux" as const, version: "test", workspaces: [], agents: [] };
-    const protocolVersion = runnerId === "older" ? 452 : PROTOCOL_VERSION;
+    const protocolVersion = runnerId === "older" ? 452 : runnerId === "lifecycle" ? 454 : PROTOCOL_VERSION;
     const { token, credential } = makeManagedBoxRunnerCredentialIssuer(db)(runnerId);
     db.createBox({ boxId: runnerId, runnerId, sshTarget: "fixture.invalid", sshPort: 22,
       runnerDataDir: "fixture", workspaces: [], autoReconnect: false, now: Date.now() });

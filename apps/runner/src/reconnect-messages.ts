@@ -103,6 +103,7 @@ export const reconnectMessages = {
   select_provider_authentication_account_result: "discard",
   session_command_invocation_result: "discard",
   session_history_page_result: "discard",
+  ssh_work_result: "discard",
   session_history_result: "discard",
   session_location_switch_result: "discard",
   session_naming_custom_model_result: "discard",
