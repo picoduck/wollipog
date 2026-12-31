@@ -271,6 +271,26 @@ test("a mid-poll rollback that drops the durable id clean-denies without circuit
   }
 });
 
+test("a connected hook deadline survives disconnected polls without a deadline", async t => {
+  const h = harness();
+  t.after(h.cleanup);
+  let clock = 100, polls = 0;
+  const result = await runPolicyHook(["runner", "--policy-hook", "--hook-event", "PreToolUse"], h.env, {
+    readStdin: async () => JSON.stringify(h.payload),
+    fetch: async () => {
+      polls++;
+      if (clock > 1100) return response("allow");
+      return response("ask", { approvalRequestId: "hook_request", retryAfterMs: 250,
+        ...(polls === 1 ? { expiresAt: 1100 } : {}) });
+    },
+    now: () => clock,
+    sleep: async ms => { clock += ms; },
+  });
+  assert.equal(JSON.parse(result.output).hookSpecificOutput.permissionDecision, "deny");
+  assert.equal(clock, 1100);
+  assert.equal(polls, 4);
+});
+
 test("an accepted durable ask retries transient poll failures without opening the circuit", async () => {
   const h = harness();
   try {

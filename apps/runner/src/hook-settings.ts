@@ -1881,9 +1881,10 @@ export function markClaudeHookCredentialReady(
   configDir: string,
   sessionId: string,
   tokenHash: string,
+  localOnly = false,
 ): void {
   if (!/^[0-9a-f]{64}$/u.test(tokenHash)) throw new Error("invalid policy-hook credential hash");
-  if (unacknowledgedPolicyHookRegistrations.get(sessionId)?.tokenHash === tokenHash) {
+  if (!localOnly && unacknowledgedPolicyHookRegistrations.get(sessionId)?.tokenHash === tokenHash) {
     unacknowledgedPolicyHookRegistrations.delete(sessionId);
   }
   const relayed = managerHookMemory.get(sessionId);

@@ -1553,8 +1553,11 @@ app.register(async (instance) => {
           reconcileProviderProfileGrants(db, runnerId, db.getRunner(runnerId)?.providerAccounts, Date.now());
         }
         if (Array.isArray(msg.sessionSnapshots)) frameQueue.reserveInventory(msg.sessionSnapshots.length);
+        const backgroundApprovalSnapshots = hub.backgroundApprovalSnapshots(runnerId);
+        if (backgroundApprovalSnapshots) db.resumeBackgroundHookPolling(runnerId, Date.now());
         send(socket, {
           type: "registered",
+          backgroundApprovalSnapshots,
           ok: true,
           serverTime: Date.now(),
           heartbeatIntervalMs: HEARTBEAT_INTERVAL_MS,
@@ -1700,6 +1703,13 @@ app.register(async (instance) => {
         break;
       case "pull_request_watch_update":
         if (runnerId) svc.onPullRequestWatchUpdate(runnerId, msg);
+        break;
+      case "disconnected_policy_decision":
+        if (runnerId && db.isBackgroundRunner(runnerId) &&
+            runnerSupportsProtocol(hub.runnerProtocolVersion(runnerId), "backgroundApprovalPolicies") &&
+            svc.replayDisconnectedDecision(runnerId, msg.decision, msg.waiting === true)) {
+          send(socket, { type: "disconnected_policy_ack", id: msg.decision.id });
+        }
         break;
       case "policy_hook_credential":
         {

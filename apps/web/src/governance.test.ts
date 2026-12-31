@@ -211,6 +211,16 @@ test("a policy's decision names the policy, never its id, and Decided By appears
   assert.doesNotMatch(visible, /deny-shell|ask-deploys|audit-block|hook-1|Policy ·/, "ids are only copied");
 });
 
+test("decision history identifies disconnected hook and permission decisions once", () => {
+  const rows = (["policy_hook", "permission"] as const).map(approvalKind => entry({
+    auditId: "disconnected_" + approvalKind, approvalKind, actor: { kind: "policy", id: "rule" },
+  }));
+  const history = decisionHistory([...rows, ...rows]);
+  assert.equal(history.length, 2);
+  for (const decision of history) assert.match(decision.detail!, /while disconnected/);
+  assert.doesNotMatch(decisionHistory([entry({})])[0]!.detail!, /while disconnected/);
+});
+
 test("non-hook audit entries produce no governance outcome", () => {
   assert.equal(governanceAuditPresentation(entry({ approvalKind: "permission" })), null);
 });

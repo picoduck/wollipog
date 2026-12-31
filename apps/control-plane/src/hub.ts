@@ -1,3 +1,5 @@
+import { scopePatternMatches } from "@wollipog/protocol/approval-policy";
+import { sessionSpawnSafetyPolicy } from "./policy-engine.js";
 import { createHash } from "node:crypto";
 import { projectBackgroundRetryExhaustionForUi } from "./background-retry-exhaustion-compatibility.js";
 import { projectCampaignStatusForUi } from "./campaign-status-compatibility.js";
@@ -844,6 +846,36 @@ export class Hub {
     return this.runnerSockets.has(runnerId);
   }
 
+  backgroundApprovalSnapshots(runnerId: string, sessionId?: string) {
+    if (!runnerSupportsProtocol(this.runnerProtocolVersion(runnerId), "backgroundApprovalPolicies") ||
+        !this.db.isBackgroundRunner?.(runnerId)) return undefined;
+    const rules = [sessionSpawnSafetyPolicy(), ...this.db.listGovernancePolicies()]
+      .filter(rule => rule.enabled && !rule.questionRule && !rule.conditions?.issueLabels);
+    return this.db.backgroundPolicyTargets(runnerId, sessionId).map(target => {
+      const identity = { organizationId: "local", runnerId, workspaceId: target.workspace_id ?? undefined,
+        agentId: target.agent_id ?? undefined };
+      const policies = rules.filter(rule =>
+        (["organizationId", "runnerId", "workspaceId", "agentId"] as const).every(key =>
+          rule.scope[key] === undefined || scopePatternMatches(identity[key], rule.scope[key]!)))
+        .map(rule => {
+          // Bind identity here. Never send project selectors, owners or free-form policy names.
+          const { toolName, path, branch, network } = rule.scope;
+          return { ...rule, name: "", ownerUserId: undefined, scope: { toolName, path, branch, network } };
+        });
+      return { sessionId: target.id, campaign: !!target.campaign, policies };
+    });
+  }
+
+  refreshBackgroundPolicies(): void {
+    for (const runnerId of this.runnerSockets.keys()) this.sendBackgroundPolicies(runnerId);
+  }
+
+  private sendBackgroundPolicies(runnerId: string, sessionId?: string): void {
+    for (const snapshot of this.backgroundApprovalSnapshots(runnerId, sessionId) ?? []) {
+      this.sendToRunner(runnerId, { type: "background_approval_snapshot", snapshot });
+    }
+  }
+
   private withProjectMemory(runnerId: string, msg: ControlPlaneToRunner): ControlPlaneToRunner {
     const command = msg.type === "durable_session_command" ? msg.command : msg;
     const sessionId = command.type === "start_session" ? command.spec.sessionId
@@ -979,6 +1011,12 @@ export class Hub {
   }
 
   sendToRunner(runnerId: string, msg: ControlPlaneToRunner): boolean {
+    const launch = msg.type === "durable_session_command" ? msg.command : msg;
+    if (launch.type === "start_session") this.sendBackgroundPolicies(runnerId, launch.spec.sessionId);
+    if (launch.type === "fork_session") this.sendBackgroundPolicies(runnerId, launch.targetSessionId);
+    if (launch.type === "commit_session_role" || launch.type === "prompt_session") {
+      this.sendBackgroundPolicies(runnerId, launch.sessionId);
+    }
     if (msg.type === "fork_session" && typeof this.db.getSession === "function") {
       // Ensure a fork issued while registration hydration or preference replay is still yielding
       // copies the source session's current preferences rather than pre-offline values (#5219).
