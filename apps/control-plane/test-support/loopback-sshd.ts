@@ -57,6 +57,7 @@ PermitTTY no
 AllowAgentForwarding no
 AllowStreamLocalForwarding ${allowForwarding ? "remote" : "no"}
 SetEnv HOME=${dir} ZDOTDIR=${dir}
+ForceCommand cd ${dir} && exec /bin/sh -c "$SSH_ORIGINAL_COMMAND"
 `);
   const knownHosts = join(dir, "known_hosts");
   writeFileSync(knownHosts, `[127.0.0.1]:${port} ${readFileSync(host + ".pub", "utf8")}`);
@@ -72,7 +73,7 @@ SetEnv HOME=${dir} ZDOTDIR=${dir}
   const prefix = ["-F", "/dev/null", "-i", client, "-o", "IdentitiesOnly=yes",
     "-o", "StrictHostKeyChecking=yes", "-o", "UserKnownHostsFile=" + knownHosts, "-o", "GlobalKnownHostsFile=/dev/null"];
   return {
-    dir, sshTarget: userInfo().username + "@127.0.0.1", sshPort: port,
+    dir, prefix, sshTarget: userInfo().username + "@127.0.0.1", sshPort: port,
     run: (args: string[]) => execFileSync("ssh", [...prefix, ...args], {
       env, cwd: dir, timeout: 10_000, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"],
     }),

@@ -66,6 +66,16 @@ function fixture(t: TestContext) {
   return { home, unit, source, token, dir, host, calls, writes, run, refuse: (name: string) => { refuse = name; } };
 }
 
+test("private SSH service uses the stable tunnel and reports its credential identity", linux, async t => {
+  const { host, unit, run } = fixture(t);
+  const installed = await runSshService(host, "/bin/bash", ["install", box, credential, "ssh-tunnel"]);
+  assert.ok(installed.ok);
+  const contents = readFileSync(unit, "utf8");
+  assert.match(contents, /--control-plane-url' 'ssh-tunnel'/);
+  assert.doesNotMatch(contents, /fixture-secret|ws:\/\//);
+  assert.equal((await run("status") as { credentialId?: string }).credentialId, credential);
+});
+
 test("SSH service mode is opt-in and only selected at the entry position", () => {
   assert.equal(resolveRunnerEntry(["runner", "runner", "--ssh-service", "status"]).mode, "--ssh-service");
   assert.equal(resolveRunnerEntry(["runner", "runner", "--runner-id", "--ssh-service"]).mode, "daemon");

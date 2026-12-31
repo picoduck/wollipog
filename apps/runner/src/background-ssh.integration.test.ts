@@ -1,0 +1,283 @@
+import assert from "node:assert/strict";
+import { spawn } from "node:child_process";
+import { createHash, randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { privateTunnelDirectory } from "@wollipog/protocol/ssh-tunnel";
+import { startControlPlaneProcess } from "@wollipog/test-support/control-plane-process";
+import { hashToken } from "../../control-plane/src/auth.js";
+import { checkServiceSupport, ServiceUnavailable } from "../../control-plane/src/background-ssh.js";
+import { ControlPlaneDb } from "../../control-plane/src/db.js";
+import { PERSONAL_ORGANIZATION_ID } from "../../control-plane/src/identity.js";
+import { contentAddressedRunnerPath, managedBoxRunnerDataDir } from "../../control-plane/src/box-orchestrator.js";
+import { makeManagedBoxRunnerCredentialIssuer } from "../../control-plane/src/runner-credentials.js";
+import { skipLoopbackSsh, startLoopbackSsh, stopProcess } from "../../control-plane/test-support/loopback-sshd.js";
+import { transportRunnerEnvironment } from "./fixtures/transport-runner-environment.js";
+import { ProviderHomeLeaseRegistry } from "./provider-home-lease.js";
+
+const cwd = fileURLToPath(new URL("../../..", import.meta.url));
+
+test("older runners and denied private forwarding decline setup before service installation", {
+  skip: skipLoopbackSsh,
+}, async t => {
+  const ssh = await startLoopbackSsh(t, false);
+  const { dir, sshTarget, sshPort } = ssh;
+  const boxId = "box-" + randomBytes(4).toString("hex");
+  const socketDir = privateTunnelDirectory(boxId, process.getuid!());
+  mkdirSync(socketDir, { mode: 0o700 });
+  t.after(() => rmSync(socketDir, { recursive: true, force: true }));
+  const db = ControlPlaneDb.open(join(dir, "test.db"));
+  db.createBox({ boxId, runnerId: boxId, sshTarget, sshPort, runnerDataDir: managedBoxRunnerDataDir(boxId),
+    workspaces: [], autoReconnect: true, now: Date.now() });
+  const cfg = db.getBoxConfig(boxId)!;
+  assert.equal(cfg.service, undefined);
+  assert.equal(cfg.sshPort, sshPort);
+  db.close();
+  writeFileSync(join(dir, "ssh"), `#!/bin/sh
+exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
+`, { mode: 0o700 });
+  writeFileSync(join(dir, "runner"), `#!/bin/sh
+echo "$*" >> calls
+if test "$1" = --version; then cat version; exit 0; fi
+test "$2" = status || exit 1
+echo '{"ok":true,"installed":false,"running":false}'
+`, { mode: 0o700 });
+  const original = process.env.PATH;
+  process.env.PATH = dir + ":" + original;
+  try {
+    writeFileSync(join(dir, "version"), "0.1.0");
+    await assert.rejects(checkServiceSupport(cfg, "./runner", 12345),
+      e => e instanceof ServiceUnavailable && /lacks background SSH/.test(e.message));
+    writeFileSync(join(dir, "version"), "ssh-tunnel-v1");
+    await assert.rejects(checkServiceSupport(cfg, "./runner", 12345),
+      e => e instanceof ServiceUnavailable && /refused Unix socket forwarding/.test(e.message));
+    assert.deepEqual(readFileSync(join(dir, "calls"), "utf8").trim().split("\n"), [
+      "--version --background-ssh", "--version --background-ssh", "--ssh-service status " + boxId,
+    ]);
+  } finally {
+    process.env.PATH = original;
+  }
+});
+
+test("background SSH rejoins the same mock-agent runner after stop, kill and tunnel loss", {
+  skip: skipLoopbackSsh, timeout: 240_000,
+}, async t => {
+  let cleanup = async () => {};
+  t.after(() => cleanup());
+  const ssh = await startLoopbackSsh(t);
+  const { dir, sshTarget, sshPort } = ssh;
+  const id = "box-" + randomBytes(4).toString("hex");
+  const socketDir = privateTunnelDirectory(id, process.getuid!());
+  mkdirSync(socketDir, { mode: 0o700 });
+  const databasePath = join(dir, "plane.db");
+  const db = ControlPlaneDb.open(databasePath);
+  const owner = "fixture-owner";
+  db.createDevice({ id: "fixture", name: "Test", tokenHash: hashToken(owner), now: Date.now() });
+  db.createBox({ boxId: id, runnerId: id, sshTarget, sshPort, runnerDataDir: managedBoxRunnerDataDir(id),
+    workspaces: [{ id: "home", name: "home", path: "." }], autoReconnect: true, now: Date.now() });
+  const { token, credential } = makeManagedBoxRunnerCredentialIssuer(db)(id);
+  // Substitute only the service manager. Require a read-only status call on each rejoin.
+  const executable = `#!/bin/sh
+echo "$*" >> commands
+test "$*" = "--ssh-service status ${id}" || exit 1
+echo '{"ok":true,"installed":true,"running":true,"credentialId":"${credential.credentialId}"}'
+`;
+  const sha256 = createHash("sha256").update(executable).digest("hex");
+  const binary = join(dir, contentAddressedRunnerPath(sha256));
+  mkdirSync(dirname(binary), { recursive: true });
+  writeFileSync(binary, executable, { mode: 0o700 });
+  db.bindBackgroundService(id, { port: sshPort, sha256, credentialId: credential.credentialId });
+  const legacyPort = db.raw().prepare("SELECT ssh_port FROM boxes").get()?.ssh_port;
+  assert.equal(legacyPort, 0);
+  assert.throws(() => ssh.run(["-p", String(legacyPort), "--", sshTarget, "true"]), /Bad port/);
+  db.close();
+  writeFileSync(join(dir, "ssh"), `#!/bin/sh
+case " $* " in *" -R "*) echo $$ >> ${dir}/tunnels ;; esac
+exec /usr/bin/ssh ${ssh.prefix.join(" ")} "$@"
+`, { mode: 0o700 });
+  const start = () => startControlPlaneProcess({ cwd, env: {
+    ...transportRunnerEnvironment(dir), PATH: dir + ":" + process.env.PATH, CONTROL_PLANE_DB: databasePath,
+  } });
+  const mock = join(dir, "mock.mjs");
+  const turns = join(dir, "turns");
+  const gate = join(dir, "gate");
+  const read = (file: string) => existsSync(file) ? readFileSync(file, "utf8") : "";
+  // Hold each turn at a deterministic barrier and count actual ACP submissions.
+  writeFileSync(mock, read(join(cwd, "apps/mock-agent/index.mjs")).replace("  await sleep(150);", `
+  const fs = await import("node:fs");
+  if (!process.env.WOLLIPOG_CLI || !fs.existsSync(process.env.WOLLIPOG_CLI) ||
+      !process.env.WOLLIPOG_SESSION_ID || !process.env.WOLLIPOG_CONTROL_PLANE_URL) {
+    throw new Error("Wollipog tools missing");
+  }
+  fs.appendFileSync("${turns}", promptText.split(" [Wollipog")[0] + "\\n");
+  while (fs.existsSync("${gate}")) await sleep(20);
+`).replace('"Done. I wrote MOCK_NOTES.md in the workspace."', '"Done with " + promptText')
+    .replace('  plan[2].status = "completed";', `
+  fs.appendFileSync("${dir}/finished", promptText + "\\n");
+  plan[2].status = "completed";`));
+  const workspace = join(dir, "workspace");
+  mkdirSync(workspace);
+  const config = join(dir, "runner.config.json");
+  writeFileSync(config, JSON.stringify({ runnerId: id, token, controlPlaneUrl: "ssh-tunnel",
+    dataDir: join(dir, "data"), workspaces: [{ id: "home", name: "home", path: workspace }],
+    maxConcurrentSessions: 2, admission: { idleProcessPolicy: "park_when_needed" },
+    agents: [{ id: "mock", name: "Mock", driver: "acp", command: process.execPath, args: [mock],
+      context: { kind: "native" }, env: { WOLLIPOG_MOCK_SESSION_LIFECYCLE: "resume" } }] }));
+  let output = "";
+  const launch = () => {
+    const child = spawn(process.execPath, ["--import", "tsx", "apps/runner/src/cli.ts", "--config", config],
+      { cwd, env: transportRunnerEnvironment(dir) });
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", chunk => { output += chunk; });
+    return child;
+  };
+  const runner = launch();
+  let cp: Awaited<ReturnType<typeof start>> | undefined;
+  cleanup = async () => {
+    rmSync(gate, { force: true });
+    if (cp) await cp.stop();
+    await stopProcess(runner, "SIGTERM");
+    rmSync(socketDir, { recursive: true, force: true });
+  };
+  cp = await start();
+  const api = async (path: string, body?: object) => {
+    const response = await fetch(cp!.origin + "/api/" + path, { method: body ? "POST" : "GET",
+      headers: { authorization: "Bearer " + owner, "content-type": "application/json" },
+      body: body && JSON.stringify(body) });
+    const result = await response.json() as {
+      id: string;
+      boxes: [{ status: string }];
+      runners: [{ agentsRefreshed: boolean; agents: { id: string; available: boolean }[] }];
+      session: { status: string; queued?: unknown[]; pendingApproval: { requestId: string } };
+    };
+    assert.ok(response.ok, JSON.stringify(result));
+    return result;
+  };
+  async function until(label: string, ok: () => Promise<boolean> | boolean) {
+    for (let i = 0; i < 400; i++) {
+      if (await ok()) return;
+      await delay(100);
+    }
+    assert.fail(label + "\n" + output.slice(-1500) + "\n" + cp?.logs().slice(-1600));
+  }
+  const online = async () => (await api("boxes")).boxes[0].status === "online";
+  await until("initial registration", async () => await online() &&
+    (await api("runners")).runners[0]?.agents.some(agent => agent.id === "mock" && agent.available));
+  const create = async (prompt: string) => "sessions/" + (await api("sessions", {
+    runnerId: id, workspaceId: "home", agentId: "mock", useWorktree: false, prompt,
+  })).id;
+  const session = await create("first");
+  const idle = async () => (await api(session)).session.status === "idle";
+  await until("idle", idle);
+  const pid = runner.pid;
+  const waiting = await create("ask permission");
+  await until("permission", async () => (await api(waiting)).session.status === "input_required");
+  for (const mode of ["stop", "kill", "tunnel"]) {
+    writeFileSync(gate, "");
+    await api(session + "/prompt", { text: mode });
+    await until("turn started", async () => read(turns).includes(mode) &&
+      (await api(session)).session.status === "running");
+    if (mode === "stop") {
+      await api(session + "/prompt", { text: "runner-queued" });
+      await until("runner queue", async () => (await api(session)).session.queued?.length === 1);
+    }
+    if (mode === "stop") await cp.stop();
+    let cold: string | undefined;
+    if (mode === "kill") {
+      // Both resident slots are busy. A third session must launch a fresh agent during
+      // the outage once the gated turn completes and its provider can park.
+      cold = await create("cold permission");
+      await until("queued cold launch", async () => (await api(cold!)).session.status === "queued");
+      await stopProcess(cp.child);
+    }
+    if (mode === "tunnel") {
+      const tunnelPid = Number(read(join(dir, "tunnels")).trim().split("\n").at(-1));
+      assert.ok(Number.isSafeInteger(tunnelPid) && tunnelPid > 1);
+      process.kill(tunnelPid, "SIGKILL");
+      await until("offline", async () => !await online());
+      assert.equal((await api(session)).session.status, "running");
+      await api(session + "/prompt", { text: "offline-message" });
+    }
+    rmSync(gate);
+    await until("turn finished", () => read(join(dir, "finished")).includes(mode));
+    if (mode === "stop") await until("queued during outage", () => read(turns).includes("runner-queued"));
+    if (cold) await until("cold launch during outage", () => read(turns).includes("cold permission"));
+    await delay(800);
+    if (mode !== "tunnel") cp = await start();
+    // Registration first exposes a snapshot, then the runner flushes earlier runtime
+    // updates before republishing discovery. Wait for that per-connection marker
+    // before answering an approval that those earlier updates predate.
+    await until("rejoined and refreshed", async () => await online() && (await api("runners")).runners[0].agentsRefreshed);
+    if (cold) {
+      await until("offline agent kept permission checks", async () => (await api(cold!)).session.status === "input_required");
+      const approval = (await api(cold)).session.pendingApproval;
+      await api(cold + "/approve", { requestId: approval.requestId, optionId: "allow" });
+      await until("cold turn finished", async () => (await api(cold!)).session.status === "idle");
+    }
+    if (mode === "tunnel") await until("offline delivery", () => read(turns).includes("offline-message"));
+    await until("idle again", idle);
+    assert.equal(runner.pid, pid);
+    assert.equal(runner.exitCode, null);
+    assert.equal((await api(waiting)).session.status, "input_required");
+    let history = "";
+    await until("completed turn in rehydrated history", async () => {
+      history = JSON.stringify(await api(session + "/events"));
+      return history.includes("Done with " + mode);
+    });
+    assert.doesNotMatch(history, /session interrupted|turn_interrupted/i);
+    t.diagnostic(mode + " rejoined PID " + pid);
+  }
+  const pending = (await api(waiting)).session.pendingApproval;
+  await api(waiting + "/approve", { requestId: pending.requestId, optionId: "allow" });
+  await until("answered", async () => (await api(waiting)).session.status === "idle");
+  assert.deepEqual(read(turns).trim().split("\n"), [
+    "first", "ask permission", "stop", "runner-queued", "kill", "cold permission", "tunnel", "offline-message",
+  ]);
+  assert.deepEqual(read(join(dir, "commands")).trim().split("\n"), Array(4).fill("--ssh-service status " + id));
+  const reconnect = () => fetch(cp!.origin + "/api/boxes/" + id + "/reconnect", {
+    method: "POST", headers: { authorization: "Bearer " + owner },
+  });
+  assert.deepEqual((await Promise.all([reconnect(), reconnect()])).map(r => r.status).sort(), [200, 409]);
+  await until("fresh tunnel", () => read(join(dir, "tunnels")).trim().split("\n").length === 5);
+  await until("manual reconnect", online);
+
+  const competitor = new ProviderHomeLeaseRegistry("c".repeat(64));
+  const home = join(dir, "home");
+  assert.throws(() => competitor.acquireHome(home, "codex"), /already in use/);
+  const parked = () => output.split("parking idle provider").length - 1;
+  const previousParks = parked();
+  await cp.stop();
+  const disconnected = Date.now();
+  await until("both providers parked", () => parked() >= previousParks + 2);
+  try {
+    await until("second owner acquires the released HOME", () => {
+      try { return competitor.acquireHome(home, "codex"); }
+      catch { return false; }
+    });
+    t.diagnostic("second owner acquired HOME after " + (Date.now() - disconnected) + " ms");
+  } finally { competitor.releaseAll(); }
+  cp = await start();
+  await until("rejoined after parking", online);
+  await api(session + "/prompt", { text: "resume" });
+  await until("resumed", () => read(turns).includes("resume"));
+  await until("resumed turn finished", idle);
+
+  await cp.stop();
+  // ControlPlaneDb.open writes startup metadata. Inspect all rejoins, including
+  // the one after parking, only once the test control plane has exited.
+  assert.ok(cp.child.exitCode !== null || cp.child.signalCode !== null);
+  const offline = ControlPlaneDb.open(databasePath);
+  try {
+    assert.equal(offline.raw().prepare("SELECT count(*) AS n FROM runner_credentials").get()?.n, 1);
+    assert.equal(offline.revokeRunnerCredential(id, PERSONAL_ORGANIZATION_ID, Date.now()), true);
+  } finally {
+    offline.close();
+  }
+  const tunnels = read(join(dir, "tunnels"));
+  cp = await start();
+  await until("credential rejection", async () => (await api("boxes")).boxes[0].status === "failed");
+  assert.match(JSON.stringify(await api("boxes")), /credential rejected.*Restart the service/i);
+  assert.equal(read(join(dir, "tunnels")), tunnels);
+});

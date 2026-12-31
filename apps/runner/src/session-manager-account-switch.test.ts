@@ -97,6 +97,61 @@ function advertiseAssistantAccounts(manager: SessionManager) {
     }));
 }
 
+test("only a restarted background service records a single interruption for a lost turn", () => {
+  for (const background of [false, true]) {
+    const root = mkdtempSync(join(tmpdir(), "ssh-session-restart-"));
+    const { manager, store } = makeManager(root, () => assert.fail("no agent launch"), []);
+    try {
+      store.create({
+        sessionId: "lost", agentId: "mock", workspaceId: "home", repoPath: root, worktreePath: null,
+        driver: "acp", command: "mock", args: [], env: {}, context: { kind: "native" },
+        agentSessionId: "conversation", status: "running", title: "Lost turn", config: {},
+        tokensIn: 0, tokensOut: 0, costUsd: 0, preview: null, pendingApproval: null,
+        seq: 0, createdAt: 1, updatedAt: 1,
+      });
+      manager.reconcileStore(background);
+      manager.reconcileStore(background);
+      assert.equal(store.readMeta("lost")?.status, "idle");
+      assert.equal(store.readEvents("lost").filter(e => e.payload.kind === "turn_interrupted").length, background ? 1 : 0);
+    } finally {
+      manager.shutdownAll();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+});
+
+test("disconnected parking preserves background work and resumes the same Claude account", async () => {
+  const root = mkdtempSync(join(tmpdir(), "ssh-provider-parking-"));
+  const launches: { home?: string; resumeId?: string }[] = [];
+  const { manager, store } = makeManager(root, (_driver: unknown, launch: { env: Record<string, string>; resumeId?: string }) => {
+    launches.push({ home: launch.env.CLAUDE_CONFIG_DIR, resumeId: launch.resumeId });
+    return {
+      initialize: async () => {}, newSession: async () => {}, prompt: async () => "end_turn" as const,
+      close: async () => true, cancel() {}, dispose() {}, setConfig: async () => {}, resolvePermission: () => false,
+      agentSessionId: () => "conversation",
+    };
+  }, []);
+  try {
+    const spec = launchSpec(root, "claude-code", "claude-work");
+    const id = spec.sessionId;
+    assert.ok(await manager.start(spec, "first"));
+    await waitFor(() => store.readMeta(id)?.status === "idle", "first turn");
+    store.patchMeta(id, { pendingBackgroundTaskIds: ["active-task"] });
+    manager.parkDisconnectedProviders();
+    assert.deepEqual(manager.liveSessionIds(), [id]);
+    store.patchMeta(id, { pendingBackgroundTaskIds: [] });
+    manager.parkDisconnectedProviders();
+    await waitFor(() => manager.capacityState().availableUnits === 1, "provider released");
+    assert.equal(store.readMeta(id)?.status, "idle");
+    assert.ok(manager.prompt(id, "second"));
+    await waitFor(() => launches.length === 2 && store.readMeta(id)?.status === "idle", "resumed turn");
+    assert.deepEqual(launches[1], { home: "/claude/work", resumeId: "conversation" });
+  } finally {
+    manager.shutdownAll();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("the runner proves readiness for a fresh harness and refuses a racing original turn", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-assistant-harness-"));
   let startTurn!: () => void;

@@ -14,9 +14,9 @@ The service upgrader still enforces its independent fresh-discovery baseline and
 an online transport alone does not certify an upgrade. Conservative legacy updater facts remain
 available for older peers.
 
-## Shipped policy: supervised tunnel mode
+## Default policy: supervised tunnel mode
 
-An SSH-managed box currently runs in **supervised tunnel mode**. The control plane owns one local
+By default, an SSH-managed box runs in **supervised tunnel mode**. The control plane owns one local
 `ssh` child per box. That process creates the reverse tunnel and executes the runner as its remote
 command. The runner therefore lives exactly as long as that SSH connection:
 
@@ -73,7 +73,7 @@ New delegation cannot add cgroup evidence to old ownership records. Preserve his
 and use the existing account recovery details or local provider-HOME doctor; a refusal may still
 require operator recovery or a host reboot. Never delete ownership records to bypass proof.
 
-Reconnect and update requests fail with HTTP 409 while the box has any non-terminal session,
+For connection-tied machines, reconnect and update requests fail with HTTP 409 while the box has any non-terminal session,
 including idle or input-required process state. An operator must first let those sessions settle or
 explicitly repeat the request with `{ "force": true }`; forced replacement interrupts the existing
 runner process and relies on the ordinary snapshot/reconnect recovery boundaries above.
@@ -101,9 +101,9 @@ tunnel could not be established, and automatic reconnect keeps trying fresh port
 backoff. Bootstrap failures are labelled by stage (`SSH connection failed`, `Runner installation
 failed`, `Runner credential deployment failed`) so they are not mistaken for a tunnel failure.
 
-### Private tunnel transport (inactive)
+### Private tunnel transport for background runners
 
-No Machine selects this transport yet. The Linux background service can pass
+The Linux background service passes
 `--control-plane-url ssh-tunnel` with the managed `box-xxxxxxxx` runner id. Before attestation the
 runner binds a process-lifetime loopback port and uses it for the runner WebSocket, authenticated
 HTTP side channels, and both direct and relayed Agent Control. The control plane still validates
@@ -182,49 +182,50 @@ The local artifact cache keeps the current release and one previous known-good r
 release directories are pruned only after a successful current resolution. Explicit staged builds
 are outside this managed retention policy.
 
-## Optional durable-service mode: approved design, not yet shipped
+## Opt-in Linux background service
 
-Durable unattended operation must be an explicit second lifecycle mode, not a hidden change to the
-current SSH contract. Its implementation is gated on all of the following:
+Set `WOLLIPOG_BACKGROUND_SSH=1` on a test control plane before adding a new Linux machine
+with the default home workspace. The default is off. Existing machines and custom workspace
+launches stay connection-tied. Removing the setting stops new installations. It does not change
+ownership of a service already installed. Each service belongs to one machine and one control
+plane. The service uses the private tunnel above and needs no public address or project config.
 
-1. **Reachability:** the box must have a stable authenticated `wss://` control-plane URL. A runner
-   service cannot depend on the dashboard-owned reverse tunnel after that SSH process exits.
-2. **Per-box credentials:** installation mints or supplies a revocable runner credential scoped to
-   one box. The service receives only a mode-0600 token file; credentials never appear in a unit,
-   plist, command line, log, or generated config.
-3. **Explicit ownership:** the box record stores `supervised_tunnel` or `durable_service`. The UI
-   states who starts/stops the runner and never sends tunnel reconnect/update actions to a service it
-   does not own.
-4. **Native service managers:** Linux uses a user or system `systemd` unit according to an explicit
-   operator choice; macOS uses a `launchd` agent/daemon. Install, status, restart, rollback, and
-   uninstall commands are platform-specific argv/templates, not shell-concatenated user input.
-5. **Atomic upgrades:** upload and verify a versioned binary first, switch the service target only
-   after verification, restart, wait for registration/health, and automatically restore the prior
-   target if the new runner does not become healthy within the bounded rollout window.
-6. **Session safety:** update/restart requires active work to settle or an explicit forced action.
-   Service-manager restart and control-plane reconnect are distinct states in the audit log.
-7. **Recovery:** startup reconciliation compares desired and observed artifact identities, service
-   state, runner protocol, and last registration. Repeated failure stops automatic rollout without
-   deleting the previous binary or credential.
+The control plane verifies the binary and probes `--version --background-ssh` before sending
+service commands. Older builds print their ordinary version and keep the supervised launch.
+A refused user manager, delegation or lingering check during setup also retains that launch.
+Check Connection Details for the reason. An uncertain installation stays reserved for inspection.
+One nullable machine field binds the full deployment digest, credential ID and port. While bound,
+the old SSH port field holds zero, which OpenSSH refuses even on an older dashboard's forced
+reconnect. Use a current dashboard for these machines.
 
-The future UI should offer service installation only after a reachability probe and credential
-preflight pass. Until those prerequisites and platform integration tests exist, supervised tunnel
-mode remains the only dashboard-managed SSH mode. Operators may independently run a standalone
-native runner as a service against a reachable control plane, but that process is externally managed
-and does not become an SSH-managed box automatically. `wollipog service install` (see
-[headless deployment](./headless-deployment.md)) is the supported way to create such an externally
-managed Linux systemd runner, colocated with the control plane over loopback, with the containment
-settings below applied.
+Reconnect checks the bound binary and service status. It starts a stopped unit or completes a
+missing installation from the staged credential. For a running unit it opens only the SSH
+connection. A remote stdin reader ties that connection to the control plane. The service has
+independent stdin. Neither a new release nor a connection loss replaces the runner. A revoked
+credential needs a separate service restart with a fresh credential. Reconnect cannot renew it.
 
-### Dormant Linux SSH service commands
+Offline sessions retain their last reported state until the runner's inventory returns. The
+runner drains admitted messages with the negotiated protocol. Newly submitted messages wait
+in the control plane's durable queue. Agent tools still require connectivity to perform remote
+operations. Every 30 seconds while disconnected the runner parks idle, resumable providers
+with no pending requests, queued turns or background work. Allow another 30 seconds for
+ordinary provider shutdown. A provider whose retirement cannot be confirmed retains its lease.
+The next turn resumes the conversation. A machine reboot loses the provider process and reports
+an interrupted turn when the runner returns.
 
-The Linux runner binary has a machine-only entry point for a future SSH launcher. The
-dashboard still uses the supervised command. Never send these arguments to an unverified
+Run `node --import tsx --test apps/runner/src/background-ssh.integration.test.ts` on Linux as
+an ordinary user with OpenSSH server and the native test toolchain. It runs isolated control
+planes, a real runner, mock ACP agents and temporary OpenSSH with a read-only status fixture.
+No system service or account setting is changed by this test.
+
+### Linux SSH service commands
+
+Never send these arguments to an unverified
 older build, which may treat unknown options as a normal daemon invocation.
 
 ```text
 <deployed-runner> --ssh-service status box-12345678
-<deployed-runner> --ssh-service install box-12345678 rcred_<32 lowercase hex digits> <loopback-port>
+<deployed-runner> --ssh-service install box-12345678 rcred_<32 lowercase hex digits> ssh-tunnel
 <deployed-runner> --ssh-service start box-12345678
 <deployed-runner> --ssh-service stop box-12345678
 <deployed-runner> --ssh-service uninstall box-12345678
@@ -233,8 +234,8 @@ older build, which may treat unknown options as a normal daemon invocation.
 Use the verified, content-addressed deployment path. Keep that build available for restarts.
 Install enables the unit for future boots. Start it separately. Install copies only this
 deployment's credential from `~/.agent-manager/credentials` into a private machine directory
-under `~/.agent-manager/ssh-services`. It records the local port for the SSH tunnel, never
-a project or shell environment snapshot. Stop before refreshing a running build, port or
+under `~/.agent-manager/ssh-services`. The unit records the transport name and credential ID.
+The numeric loopback-port form is retained for compatibility. Stop before refreshing a running build, port or
 credential. Uninstall leaves lingering and the separate runner data directory intact.
 
 Each command writes one JSON object. Check `ok` and the exit code. On success, `installed`

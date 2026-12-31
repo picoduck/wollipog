@@ -523,6 +523,7 @@ if (params.get("action") === "stop") {
 // The composer's other blocked states (#2154).
 if (params.get("status") === "failed") session.status = "failed";
 if (params.get("offline") === "1") runner.status = "offline";
+if (params.has("background")) runner.protocolVersion = PROTOCOL_VERSION;
 if (params.get("quarantine") === "1") {
   session.historyQuarantine = {
     reason: "oversized_tool_call",
@@ -669,7 +670,8 @@ const snapshotMessage: ControlPlaneToUi = {
   // `childHarness=codex` (#3580): a second machine whose installations name the child models, as
   // the Child Model selector and the Campaign Behavior facts both show them.
   runners: params.get("childHarness") === "codex" ? [runner, FIXTURE_CHILD_RUNNER] : [runner],
-  boxes: [],
+  boxes: params.has("background") ? [{ boxId: runner.runnerId, runnerId: runner.runnerId,
+    sshTarget: "worker@build", status: "offline", lastError: null, createdAt: 1, background: true }] : [],
   projects: [],
   sessions: [session],
 };

@@ -2441,6 +2441,7 @@ CREATE TABLE IF NOT EXISTS boxes (
   runner_id        TEXT NOT NULL,
   ssh_target       TEXT NOT NULL,
   ssh_port         INTEGER NOT NULL DEFAULT 22,
+  ssh_service      TEXT,
   workspaces       TEXT NOT NULL DEFAULT '[]',
   status           TEXT NOT NULL DEFAULT 'offline',
   last_error       TEXT,
@@ -4830,6 +4831,7 @@ interface OutboundEventDeliveryRow {
 }
 
 interface BoxRow {
+  ssh_service: string | null;
   box_id: string;
   runner_id: string;
   ssh_target: string;
@@ -5318,7 +5320,14 @@ export interface NewSessionInput {
 }
 
 /** Full box record the SSH orchestrator needs to (re)bootstrap a box's runner. */
+export interface BackgroundService {
+  port: number;
+  sha256: string;
+  credentialId: string;
+}
+
 export interface BoxConfig {
+  service?: BackgroundService;
   boxId: string;
   runnerId: string;
   sshTarget: string;
@@ -9247,6 +9256,7 @@ export class ControlPlaneDb {
       /* column already present */
     }
     for (const column of [
+      "ssh_service TEXT",
       "runner_data_dir TEXT",
       "harness_readiness TEXT",
       "legacy_adoption_epoch TEXT",
@@ -9665,7 +9675,8 @@ export class ControlPlaneDb {
     this.atomic(() => {
       // Nothing is connected at startup — reset stale online flags.
       this.stmt("UPDATE runners SET status = 'offline', connected_at = NULL").run();
-      this.stmt("UPDATE sessions SET background_work_state=NULL WHERE background_work_state='provider_running'").run();
+      const tied = "AND runner_id NOT IN (SELECT runner_id FROM boxes WHERE ssh_service IS NOT NULL)";
+      this.stmt(`UPDATE sessions SET background_work_state=NULL WHERE background_work_state='provider_running' ${tied}`).run();
       // Boxes likewise start offline; the orchestrator re-bootstraps auto_reconnect ones.
       this.stmt("UPDATE boxes SET status = 'offline'").run();
       // Sessions that were mid-flight when the control plane stopped are orphaned
@@ -9680,7 +9691,7 @@ export class ControlPlaneDb {
           "AND json_extract(payload,'$.sessionId') NOT IN (SELECT session_id FROM session_stop_intents))" : "";
       const midFlight = this.raw().prepare(
         `SELECT id FROM sessions
-         WHERE status IN ('queued','starting','running','input_required','idle') ${dedicatedMedia}`,
+         WHERE status IN ('queued','starting','running','input_required','idle') ${dedicatedMedia} ${tied}`,
       ).all() as Array<{ id: string }>;
       // A child-creation approval is refreshed only by its agent's next create call, which could
       // not reach this process while it was down. The provisional stop below gives it only the
@@ -9697,7 +9708,7 @@ export class ControlPlaneDb {
       this.raw().prepare(
         `UPDATE sessions SET status = 'stopped', updated_at = ?,
            stop_cause = 'startup_settlement', stop_confirmation = NULL, stop_confirmed_at = NULL
-         WHERE status IN ('queued','starting','running','input_required','idle') ${dedicatedMedia}`,
+         WHERE status IN ('queued','starting','running','input_required','idle') ${dedicatedMedia} ${tied}`,
       ).run(now);
       // Terminality is the retry fence on every path: a runner disconnect already fences these
       // commands, and a control-plane restart is no less disruptive — without this the outbox
@@ -11819,7 +11830,7 @@ export class ControlPlaneDb {
   }
 
   markOffline(runnerId: string, now: number): void {
-    this.stmt("UPDATE sessions SET background_work_state=NULL WHERE runner_id=? AND background_work_state='provider_running'").run(runnerId);
+    if (!this.isBackgroundRunner(runnerId)) this.stmt("UPDATE sessions SET background_work_state=NULL WHERE runner_id=? AND background_work_state='provider_running'").run(runnerId);
     this.stmt(
         "UPDATE runners SET status='offline', connected_at=NULL, last_seen=?, updated_at=? WHERE runner_id=?",
       )
@@ -16547,7 +16558,32 @@ export class ControlPlaneDb {
     }
   }
 
-  setBoxStatus(boxId: string, status: BoxStatus, now: number, lastError: string | null = null): void {
+  // Older control planes always pass ssh_port to ssh -p, even on forced reconnect.
+  // Reserve invalid port 0 atomically with the service binding, before remote installation.
+  bindBackgroundService(boxId: string, service: BackgroundService): void {
+    this.stmt("UPDATE boxes SET ssh_service=?, ssh_port=0 WHERE box_id=?").run(JSON.stringify(service), boxId);
+  }
+
+  clearBackgroundService(boxId: string, port: number): void {
+    this.stmt("UPDATE boxes SET ssh_service=NULL, ssh_port=? WHERE box_id=?").run(port, boxId);
+  }
+
+  isBackgroundRunner(runnerId: string): boolean {
+    return !!this.stmt("SELECT 1 FROM boxes WHERE runner_id=? AND ssh_service IS NOT NULL").get(runnerId);
+  }
+
+  serviceCredentialAccepted(runnerId: string, credentialId: string): boolean {
+    return !!this.stmt(`SELECT 1 FROM runner_credentials WHERE runner_id=? AND credential_id=?
+      AND (status='active' OR (status='pending' AND expires_at>?))`).get(runnerId, credentialId, Date.now());
+  }
+
+  // A setup fallback explains the current connection. It is neither a persisted failure
+  // nor an update warning, and expires with the connection that selected it.
+  private readonly connectionNotices = new Map<string, string>();
+
+  setBoxStatus(boxId: string, status: BoxStatus, now: number, lastError: string | null = null, notice?: string): void {
+    if (status === "online" && notice) this.connectionNotices.set(boxId, notice);
+    else this.connectionNotices.delete(boxId);
     this.stmt("UPDATE boxes SET status=?, last_error=?, updated_at=? WHERE box_id=?")
       .run(status, lastError, now, boxId);
   }
@@ -17097,6 +17133,7 @@ export class ControlPlaneDb {
       this.assistantThreads.retireRunnerSessionCosts(row.runner_id); // spend is never refunded (#4663)
       this.stmt("DELETE FROM sessions WHERE runner_id=?").run(row.runner_id); // cascades session_events
       this.stmt("DELETE FROM boxes WHERE box_id=?").run(boxId);
+      this.connectionNotices.delete(boxId);
       // No FK ties overrides/extras to runners — clean up explicitly, or a later runner reusing
       // this id would inherit a stale display name / project for a matching workspace id.
       this.stmt("DELETE FROM machine_overrides WHERE runner_id=?").run(row.runner_id);
@@ -17148,6 +17185,8 @@ export class ControlPlaneDb {
       this.campaignBudgets.noteUnpriced(); // before the usage rows the deletion cascades away (#2940)
       this.assistantThreads.retireRunnerSessionCosts(runnerId); // spend is never refunded (#4663)
       this.stmt("DELETE FROM sessions WHERE runner_id=?").run(runnerId); // cascades session_events
+      const removedBox = this.boxIdForRunner(runnerId);
+      if (removedBox) this.connectionNotices.delete(removedBox);
       this.stmt("DELETE FROM boxes WHERE runner_id=?").run(runnerId); // if it was a box
       // No FK ties overrides/extras to runners — clean up explicitly (see deleteBox).
       this.stmt("DELETE FROM machine_overrides WHERE runner_id=?").run(runnerId);
@@ -17207,9 +17246,12 @@ export class ControlPlaneDb {
   }
 
   private boxView(row: BoxRow): BoxView {
-    const accountAdoption = this.legacySshAccountAdoption(row.ssh_target, row.ssh_port);
+    const service = row.ssh_service ? JSON.parse(row.ssh_service) as BackgroundService : undefined;
+    const accountAdoption = this.legacySshAccountAdoption(row.ssh_target, service?.port ?? row.ssh_port);
     return {
       boxId: row.box_id,
+      ...(service ? { background: true } : {}),
+      ...(this.connectionNotices.has(row.box_id) ? { connectionNotice: this.connectionNotices.get(row.box_id) } : {}),
       displayName: this.machineDisplayName(row.runner_id),
       sshTarget: row.ssh_target,
       runnerId: row.runner_id,
@@ -17240,12 +17282,14 @@ export class ControlPlaneDb {
     } catch {
       /* malformed; treat as none */
     }
-    const accountAdoption = this.legacySshAccountAdoption(row.ssh_target, row.ssh_port);
+    const service = row.ssh_service ? JSON.parse(row.ssh_service) as BackgroundService : undefined;
+    const accountAdoption = this.legacySshAccountAdoption(row.ssh_target, service?.port ?? row.ssh_port);
     return {
       boxId: row.box_id,
       runnerId: row.runner_id,
       sshTarget: row.ssh_target,
-      sshPort: row.ssh_port,
+      sshPort: service?.port ?? row.ssh_port,
+      ...(service ? { service } : {}),
       workspaces,
       autoReconnect: row.auto_reconnect === 1,
       deployedVersion: row.deployed_version,

@@ -1333,6 +1333,7 @@ const orchestrator = new BoxOrchestrator({
   hub,
   get cpPort() { return boundPort; },
   issueCredential: makeManagedBoxRunnerCredentialIssuer(db),
+  backgroundSsh: process.env.WOLLIPOG_BACKGROUND_SSH === "1",
   resolveBinary: makeBinaryResolver({
     repo: "picoduck/wollipog",
     releaseTag: RUNNER_RELEASE_TAG,
@@ -2371,8 +2372,10 @@ app.register(async (instance) => {
     // runner is already detached from the hub; contain any cleanup failure to keep the CP alive.
     try {
       db.markOffline(runnerId, Date.now());
-      hub.clearRunnerQueues(runnerId); // in-memory queues die with the runner
-      svc.failRunnerSessions(runnerId);
+      if (!db.isBackgroundRunner(runnerId)) {
+        hub.clearRunnerQueues(runnerId);
+        svc.failRunnerSessions(runnerId);
+      }
       // Preserve v57 shell rows while the runner transport reconnects. Older runners have no
       // authoritative inventory and therefore resolve as exited at disconnect.
       const reconnectingShells = shellRegistry.markReconnecting(runnerId, Date.now());
@@ -3843,14 +3846,14 @@ app.post("/api/boxes/:id/reconnect", async (req, reply) => {
   const decision = decideScopedBoxLifecycle(
     db.listSessions({ includeArchived: true }),
     box.runnerId,
-    force.force,
+    box.background || force.force,
     "reconnect",
     (sessionId) => db.canAccessSession(principal, sessionId),
   );
   if (!decision.ok) return reply.code(409).send(decision.conflict);
   const result = await orchestrator.reconnect(id);
   if (result === "not_found") return reply.code(404).send({ error: "box not found" });
-  if (result === "in_progress") return reply.code(409).send({ error: "another lifecycle operation is already stopping this box's managed runner" });
+  if (result === "in_progress") return reply.code(409).send({ error: "another machine connection operation is already in progress" });
   if (result === "stop_failed") return reply.code(409).send({ error: "the managed runner could not be stopped; reconnect was not started" });
   if (result === "superseded") return reply.code(409).send({ error: "a newer box lifecycle operation superseded reconnect" });
   return { ok: true, forced: force.force };
@@ -3883,6 +3886,9 @@ app.post("/api/boxes/:id/update-runner", async (req, reply) => {
       releaseTag: RUNNER_RELEASE_TAG,
     };
   }
+  if (box.background) return reply.code(409).send({
+    error: "A runner update is available. Installing it requires a separate background service restart.",
+  });
   const principal = requestHuman(req) ?? localApiPrincipal().principal;
   const decision = decideScopedBoxLifecycle(
     db.listSessions({ includeArchived: true }),

@@ -95,7 +95,7 @@ function fixture(t: TestContext) {
     store: { registrationSessions: () => [] },
     providerProfileGrants: { reportedProfileIds: () => [] },
     PROTOCOL_VERSION, parseMessage, runnerSupportsProtocol, reviewRetirementPeerRefusal, antigravitySetupForControlPlane,
-    randomUUID, setTimeout, clearTimeout,
+    randomUUID, setTimeout, clearTimeout, setInterval, clearInterval, parkDisconnected: undefined, AbortController, TUNNEL_UNREACHABLE: "offline",
     projectMessageForCurrentProtocol: (message: SkillsStateMessage) => message,
     stagedRunnerCredential: { promote() {} }, backoff: 99, INITIAL_BACKOFF_MS: 1,
     log: (message: string) => logs.push(message), errText: (error: Error) => error.message,
@@ -297,6 +297,25 @@ test("the register frame's Antigravity setup always has the v403 shape, whatever
   assertLegacy("initial register metadata");
   options!.onUpdate(managed);
   assertLegacy("register metadata after an update");
+});
+
+test("only a private SSH peer retains launch permissions across a disconnect and registration retry", t => {
+  const f = fixture(t);
+  f.initial.socket.emit("close");
+  assert.equal(f.scope.controlPlaneProtocolVersion, null);
+  f.scope.tunnel = {};
+  const current = f.start();
+  assert.equal(f.scope.controlPlaneProtocolVersion, PROTOCOL_VERSION);
+  try {
+    current.socket.emit("close");
+    const retry = f.start(false);
+    assert.equal(f.scope.registered, false);
+    assert.equal(f.scope.controlPlaneProtocolVersion, PROTOCOL_VERSION);
+    retry.socket.emit("close");
+    assert.equal(f.scope.controlPlaneProtocolVersion, PROTOCOL_VERSION);
+  } finally {
+    clearInterval(f.scope.parkDisconnected);
+  }
 });
 
 test("registered Location lookup keeps timeouts and socket loss distinct from a correlated refusal", async t => {
