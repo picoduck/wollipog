@@ -751,6 +751,8 @@ for (const mode of ["bwrap", "provider"] as const) {
     store.sessionIdsMissingFrom = () => null;
     manager.setCodexHomes(() => configuredCodexHomes("/home/operator", { sessions: manager.writableSessions() }));
     const journal = () => new WorktreeCleanupJournal(dataDir);
+    const portsHeld = () => JSON.parse(readFileSync(join(dataDir, "worktree-port-allocations.json"), "utf8")).allocations.length;
+    assert.equal(portsHeld(), 1);
 
     await manager.delete("s_unlisted");
     if (mode === "bwrap") {
@@ -760,14 +762,18 @@ for (const mode of ["bwrap", "provider"] as const) {
       const pending = journal().list().find((record) => record.worktreeId === worktree.id);
       assert.ok(pending);
       assert.equal(pending.teardown?.completedAt, undefined);
+      assert.equal(portsHeld(), 1);
+      // Every sweep retries it, and the first after the store can be listed again completes it.
+      await manager.reconcileWorktreePullRequests();
+      assert.equal(existsSync(ran), false);
+      assert.equal(existsSync(worktree.path), true);
       store.sessionIdsMissingFrom = list;
-      const internals = manager as unknown as {
-        cleanupJournal: WorktreeCleanupJournal; reapWorktree(record: object): Promise<unknown>;
-      };
-      await internals.reapWorktree(internals.cleanupJournal.list().find((record) => record.worktreeId === worktree.id)!);
+      await manager.reconcileWorktreePullRequests();
     }
     assert.equal(readFileSync(ran, "utf8"), "released\n");
     assert.equal(existsSync(worktree.path), false);
+    assert.equal(portsHeld(), 0);
+    assert.deepEqual(journal().list(), []);
     assert.equal(journal().history().find((entry) => entry.worktreeId === worktree.id)?.teardown?.status, "completed");
   });
 }

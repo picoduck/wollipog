@@ -2386,6 +2386,9 @@ export class SessionManager {
   private readonly reusedWorktreeClaims = new Map<string, string>();
   /** The reap under way for each cleanup journal key, so two never run at once (#4209). */
   private readonly worktreeReapsInFlight = new Map<string, Promise<void>>();
+  /** Cleanups whose teardown waits until the store can be listed again. The sweep retries them, and a
+   * restart replays every cleanup anyway. */
+  private readonly cleanupsAwaitingStore = new WeakSet<WorktreeCleanupRecord>();
   /** A fork being given back, by the session it was forked from, so a keep tells that session (#4209). */
   private readonly failingForks = new Map<string, string>();
   private sharedDirectoryForbiddenRoots: readonly string[] = [];
@@ -5855,8 +5858,11 @@ export class SessionManager {
       environment = this.worktreeSetupRuntimeEnvironment(isolation, hostEnvironment);
       isolation = this.worktreeSetupIsolationEnvironment(isolation, environment);
     } catch (error) {
-      // Passes by itself: the cleanup stays recorded, and its next attempt runs the teardown.
-      if (error instanceof StoredSessionsUnlistedError) throw error;
+      // Passes by itself: the cleanup stays recorded, and the sweep's next attempt runs the teardown.
+      if (error instanceof StoredSessionsUnlistedError) {
+        this.cleanupsAwaitingStore.add(record);
+        throw error;
+      }
       const now = Date.now();
       this.persistCleanupTeardownState(record, {
         status: "completed_with_failures",
@@ -7404,7 +7410,8 @@ export class SessionManager {
   private async replayDeferredWorktreeRetirements(): Promise<void> {
     for (const record of this.cleanupJournal.list()) {
       if (this.shuttingDown) return;
-      if (record.removalMode !== "safe" && !this.rollbackRetryDue(record)) continue;
+      const awaitedStore = this.cleanupsAwaitingStore.delete(record);
+      if (record.removalMode !== "safe" && !awaitedStore && !this.rollbackRetryDue(record)) continue;
       try {
         await this.reapWorktree(record);
       } catch (error) {
