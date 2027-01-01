@@ -46,7 +46,7 @@ function harness(t: TestContext, sessions: SessionMeta[]) {
       protectedHomes.push(state.codexHomes);
     },
   });
-  manager.setCodexHomes(() => configuredCodexHomes("/home/operator", { sessions: manager.writableSessions() }));
+  manager.setCodexHomes((stored) => configuredCodexHomes("/home/operator", { sessions: stored }));
   /** The step of every launch that decides its sandbox. */
   const launch = () => (manager as unknown as { resolveIsolation(...args: unknown[]): Promise<unknown> })
     .resolveIsolation({ mode: "bwrap" }, { kind: "native" }, {}, { env: {} });

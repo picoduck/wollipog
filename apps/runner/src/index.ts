@@ -2235,9 +2235,9 @@ const sessionWritableSources = (): SessionWritableSources => ({
   removedWorkspaces: workspaceRemovals.entries(),
   sessions: sessions.writableSessions(), hostEnv: process.env,
 });
-sessions.setCodexHomes(() => configuredCodexHomes(homedir(), {
+sessions.setCodexHomes((stored) => configuredCodexHomes(homedir(), {
   providerAccounts: config.providerAccounts, agents: config.agents,
-  sessions: sessions.writableSessions(), hostEnv: process.env,
+  sessions: stored, hostEnv: process.env,
 }));
 const codexProtection = () => sessions.codexReviewerProtection();
 sessions.setReviewerInstallations(() => reviewerInstallations(agentsForControlPlane(),

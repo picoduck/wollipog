@@ -718,8 +718,8 @@ test("session deletion retires provider and terminals before frozen teardown, th
   assert.deepEqual(allocations.allocations, []);
 });
 
-for (const mode of ["bwrap", "provider"] as const) {
-  test(`teardown is not lost while the stored sessions cannot be listed (${mode})`, {
+for (const [mode, end] of [["bwrap", "deletion"], ["bwrap", "interrupted deletion"], ["bwrap", "discard"], ["provider", "deletion"]] as const) {
+  test(`a teardown still runs while the stored sessions cannot be listed (${mode}, ${end})`, {
     skip: process.platform !== "linux",
   }, async (t) => {
     const root = mkdtempSync(join(tmpdir(), "wollipog-worktree-teardown-unlisted-"));
@@ -737,44 +737,57 @@ for (const mode of ["bwrap", "provider"] as const) {
     await exec("git", ["-C", repo, "commit", "-qm", "teardown config"]);
     const store = new SessionStore(join(dataDir, "sessions"));
     meta(store, "s_unlisted", repo);
-    const manager: SessionManager = new SessionManager((message) => {
-      if (message.type === "session_event" && message.payload.kind === "permission_request" &&
-          message.payload.context?.toolName === "wollipog.worktree_setup") {
-        const { requestId } = message.payload;
-        setImmediate(() => manager.resolvePermission("s_unlisted", requestId, "trust"));
-      }
-    }, () => {}, store, "runner", undefined, undefined, dataDir, undefined, undefined, undefined, undefined,
-    { mode, network: "inherit" }, async () => undefined);
-    t.after(() => manager.shutdownAll());
+    meta(store, "s_known", repo);
+    store.patchMeta("s_known", { providerCredentialHome: "/accounts/known" });
+    const protectedHomes: Array<readonly string[] | undefined> = [];
+    const start = (stored: SessionStore) => {
+      const manager: SessionManager = new SessionManager((message) => {
+        if (message.type === "session_event" && message.payload.kind === "permission_request" &&
+            message.payload.context?.toolName === "wollipog.worktree_setup") {
+          const { requestId } = message.payload;
+          setImmediate(() => manager.resolvePermission("s_unlisted", requestId, "trust"));
+        }
+      }, () => {}, stored, "runner", undefined, undefined, dataDir, undefined, undefined, undefined, undefined,
+      { mode, network: "inherit" }, async (_policy, _context, _deps, state) => {
+        protectedHomes.push(state?.codexHomes);
+        return undefined;
+      });
+      t.after(() => manager.shutdownAll());
+      manager.setCodexHomes((known) => configuredCodexHomes("/home/operator", { sessions: known }));
+      return manager;
+    };
+    const manager = start(store);
     const { worktree } = await manager.requestWorktree("s_unlisted", { baseRef: "HEAD", branch: "fix/unlisted" });
-    const list = store.sessionIdsMissingFrom.bind(store);
-    store.sessionIdsMissingFrom = () => null;
-    manager.setCodexHomes(() => configuredCodexHomes("/home/operator", { sessions: manager.writableSessions() }));
-    const journal = () => new WorktreeCleanupJournal(dataDir);
-    const portsHeld = () => JSON.parse(readFileSync(join(dataDir, "worktree-port-allocations.json"), "utf8")).allocations.length;
-    assert.equal(portsHeld(), 1);
-
-    await manager.delete("s_unlisted");
-    if (mode === "bwrap") {
-      // Its sandbox cannot be built yet, so neither the teardown nor the worktree is given up.
-      assert.equal(existsSync(ran), false);
-      assert.equal(existsSync(worktree.path), true);
-      const pending = journal().list().find((record) => record.worktreeId === worktree.id);
-      assert.ok(pending);
-      assert.equal(pending.teardown?.completedAt, undefined);
-      assert.equal(portsHeld(), 1);
-      // Every sweep retries it, and the first after the store can be listed again completes it.
-      await manager.reconcileWorktreePullRequests();
-      assert.equal(existsSync(ran), false);
-      assert.equal(existsSync(worktree.path), true);
-      store.sessionIdsMissingFrom = list;
-      await manager.reconcileWorktreePullRequests();
+    const completed = () => new WorktreeCleanupJournal(dataDir).history().find((entry) => entry.worktreeId === worktree.id);
+    if (end === "interrupted deletion") {
+      manager.setWorktreeShellRetirement(async () => { throw new Error("the runner stops here"); });
+      await manager.delete("s_unlisted");
     }
+    if (end === "discard") {
+      // A live session's worktree only goes once its branch is published.
+      await exec("git", ["clone", "-q", "--bare", repo, join(root, "origin.git")]);
+      await exec("git", ["-C", repo, "remote", "add", "origin", join(root, "origin.git")]);
+      await exec("git", ["-C", worktree.path, "push", "-q", "-u", "origin", "HEAD"]);
+    }
+    manager.shutdownAll();
+    assert.equal(existsSync(ran), false);
+
+    // A runner that has not listed the store yet. The teardown gets one attempt before its worktree
+    // goes, so it protects the homes that are known.
+    const reopened = new SessionStore(join(dataDir, "sessions"));
+    reopened.sessionIdsMissingFrom = () => null;
+    const restarted = start(reopened);
+    assert.throws(() => restarted.writableSessions(), /could not be listed/u);
+    if (end === "deletion") await restarted.delete("s_unlisted");
+    else if (end === "discard") await restarted.discardWorktree("s_unlisted", worktree.path);
+    else {
+      restarted.reconcileStore();
+      for (let wait = 0; wait < 500 && !completed(); wait++) await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(protectedHomes.at(-1), mode === "bwrap" ? ["/home/operator/.codex", "/accounts/known"] : undefined);
     assert.equal(readFileSync(ran, "utf8"), "released\n");
     assert.equal(existsSync(worktree.path), false);
-    assert.equal(portsHeld(), 0);
-    assert.deepEqual(journal().list(), []);
-    assert.equal(journal().history().find((entry) => entry.worktreeId === worktree.id)?.teardown?.status, "completed");
+    assert.equal(completed()?.teardown?.status, "completed");
   });
 }
 

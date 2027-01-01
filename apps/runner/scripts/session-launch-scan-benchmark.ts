@@ -78,9 +78,8 @@ async function measure(metaCacheEntries?: number) {
     // Without an installation here, recording the writer would stop before it reads the homes.
     mkdirSync(join(root, ".codex", "packages"), { recursive: true });
     let homeLookups = 0;
-    const codexHomes = () => { homeLookups++; return configuredCodexHomes(root, { sessions: sessions() }); };
     const writable = () => ({ removedWorkspaces, sessions: sessions() });
-    manager.setCodexHomes(codexHomes);
+    manager.setCodexHomes((stored) => { homeLookups++; return configuredCodexHomes(root, { sessions: stored }); });
     let protectedHomes: readonly string[] = [];
     Object.assign(manager, {
       resolveIsolationBoundary: (_policy: object, _context: object, _deps: object, state: { codexHomes: readonly string[] }) => {
