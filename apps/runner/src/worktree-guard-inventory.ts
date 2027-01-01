@@ -61,11 +61,12 @@ export class WorktreeGuardInventory {
 
   /** The stored sessions that could not be read when this was filled, and were not written since: the
    * caller reads each again and records it. `missingFrom` lists the store once, because the store
-   * reports every later write and removal; a listing that fails is made again on the next call. */
-  unreadSessions(missingFrom: (known: (sessionId: string) => boolean) => string[] | null): string[] {
+   * reports every later write and removal. Null when that listing fails, so that which sessions are
+   * missing is not known; it is made again on the next call. */
+  unreadSessions(missingFrom: (known: (sessionId: string) => boolean) => string[] | null): string[] | null {
     if (!this.unread) {
       const missing = missingFrom((sessionId) => this.entries?.has(sessionId) ?? false);
-      if (!missing) return [];
+      if (!missing) return null;
       this.unread = new Set(missing);
     }
     return [...this.unread];

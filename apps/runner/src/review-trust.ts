@@ -43,6 +43,17 @@ export function homeWritableRoots(home: string): string[] {
 }
 
 /**
+ * Every directory `path` can name. Some readers of a grant drop `.` and `..` before they follow links,
+ * and others, such as a provider given its home, hand the path to the system as written, which follows
+ * links first. Resolved natively: one call instead of an lstat of each ancestor (#5371).
+ */
+function writableSpellings(path: string): string[] {
+  const real = (spelling: string) => { try { return [realpathSync.native(spelling)]; } catch { return []; } };
+  const normalized = resolve(path);
+  return [path, ...real(normalized), ...(normalized === path ? [] : real(path))];
+}
+
+/**
  * Every root a session can write, so nothing the runner runs may live there. `extra` carries the
  * configured project checkouts (their git directories are writable), provider account and
  * session provider homes, and any provider homes set through the runner's environment.
@@ -59,11 +70,7 @@ export function sessionWritableRoots(
     ...temporary,
     ...extra,
   ];
-  return [...new Set(roots.flatMap((root) => {
-    // Native: one call per root instead of an lstat of each of its ancestors (#5371). Like every reader
-    // of a grant, and unlike the native call, drop `.` and `..` before following links.
-    try { return [root, realpathSync.native(resolve(root))]; } catch { return [root]; }
-  }))];
+  return [...new Set(roots.flatMap(writableSpellings))];
 }
 
 export interface CodexReviewerProtection {
@@ -292,9 +299,9 @@ function label(value: string): string {
 export function explainSessionWritableRefusal(error: unknown, grants: readonly SessionWritableGrant[],
   relocation: string, builtInRoots: readonly string[]): unknown {
   if (!(error instanceof SessionWritableRootError)) return error;
-  const canonical = (path: string) => { try { return realpathSync(path); } catch { return path; } };
+  const covers = (root: string) => writableSpellings(root).some((path) => within(path, error.path));
   // Every grant that would refuse the path, not only the first root found.
-  const matching = grants.filter((grant) => within(grant.path, error.path) || within(canonical(grant.path), error.path));
+  const matching = grants.filter((grant) => covers(grant.path));
   const sessions = [...new Set(matching.flatMap((grant) => grant.sessionId ? [grant.sessionId] : []))];
   const others = matching.filter((grant) => !grant.sessionId);
   const names = [...new Set(others.map((grant) => grant.grant))];
@@ -308,7 +315,7 @@ export function explainSessionWritableRefusal(error: unknown, grants: readonly S
   // state or temporary directory, whatever a configured grant also names) contains the path, and
   // every grant has a withdrawal: a provider account or the runner's own environment has none.
   const withdrawable = recoveries.length > 0 && others.every((grant) => grant.recovery) &&
-    !builtInRoots.some((root) => within(root, error.path) || within(canonical(root), error.path));
+    !builtInRoots.some(covers);
   // Relocation always works and comes first, so a capability reason cut to its first 450
   // characters still carries a complete recovery; the runner log keeps every grant.
   const remedy = withdrawable ? `${relocation}, or ${listed(recoveries)}` : relocation;

@@ -155,13 +155,14 @@ test("a session that could not be read when startup filled the inventory again s
   h.assertFresh("read again");
 });
 
-test("sessions count as soon as the store can be listed, when it could not be at first", async (t) => {
+test("a launch fails until the store can be listed, and then counts every session", async (t) => {
   const h = harness(t, [meta("s_a", { providerCredentialHome: "/accounts/a" })]);
   let failing = true;
   await h.countListings(() => {
-    assert.deepEqual(h.manager.writableSessions(), []);
+    assert.throws(() => h.launch(), /stored sessions could not be listed/u);
+    // Knowing one session says nothing about the others.
     h.store.create(meta("s_b", { createdAt: 2000, providerCredentialHome: "/accounts/b" }));
-    assert.deepEqual(h.manager.writableSessions().map((session) => session.sessionId), ["s_b"]);
+    assert.throws(() => h.launch(), /stored sessions could not be listed/u);
     failing = false;
     assert.deepEqual(h.manager.writableSessions().map((session) => session.sessionId), ["s_a", "s_b"]);
   }, () => failing);
