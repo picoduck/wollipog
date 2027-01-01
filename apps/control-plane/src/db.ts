@@ -5341,6 +5341,9 @@ export interface NewSessionInput {
 
 /** Full box record the SSH orchestrator needs to (re)bootstrap a box's runner. */
 export interface BackgroundService {
+  allowDetached?: boolean;
+  detached?: boolean;
+  switchCredential?: string;
   /** New setup is provisional until the service manager confirms startup. */
   installing?: true;
   /** Owned transition. Never launch a supervised runner before confirmed removal. */
@@ -17321,8 +17324,8 @@ export class ControlPlaneDb {
     const accountAdoption = this.legacySshAccountAdoption(row.ssh_target, service?.port ?? row.ssh_port);
     return {
       boxId: row.box_id,
-      disconnectMode: service && !service.transition && !service.installing ? "service" : "supervised",
-      ...(row.ssh_reason ? { disconnectReason: row.ssh_reason } : {}),
+      disconnectMode: service && !service.transition && !service.installing ? (service.detached ? "until_reboot" : "service") : "supervised",
+      ...(service?.detached ? { disconnectReason: row.ssh_reason ?? service.reason } : row.ssh_reason ? { disconnectReason: row.ssh_reason } : {}),
       ...(service?.transition || service?.installing ? { modeChange: "changing" as const } : row.ssh_change ? { modeChange: "waiting" as const } : {}),
       ...(service ? { background: true } : {}),
       ...(this.connectionNotices.has(row.box_id) ? { connectionNotice: this.connectionNotices.get(row.box_id) } : {}),

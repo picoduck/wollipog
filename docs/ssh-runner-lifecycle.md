@@ -215,9 +215,9 @@ Each service belongs to one machine and one control
 plane. The service uses the private tunnel above and needs no public address or project config.
 
 The control plane verifies the binary and probes `--version --background-ssh --automatic` before sending
-service commands. New installations require `ssh-auto-v1`. Older builds return an earlier
-marker or their ordinary version and keep the supervised launch.
-A refused user manager, delegation or lingering check during setup also retains that launch.
+service commands. Builds reporting `ssh-auto-v1` support the user service. Builds reporting
+`ssh-auto-v2` can also run detached on Linux. Earlier runners keep their supervised launch.
+An existing machine keeps its mode until you explicitly request a change.
 Check When Disconnected for the reason. An uncertain installation stays reserved for inspection.
 One nullable machine field binds the full deployment digest, credential ID and port. While bound,
 the old SSH port field holds zero, which OpenSSH refuses even on an older dashboard's forced
@@ -228,6 +228,26 @@ missing installation from the staged credential. For a running unit it opens onl
 connection. A remote stdin reader ties that connection to the control plane. The service has
 independent stdin. Neither a new release nor a connection loss replaces the runner. A revoked
 credential needs a separate service restart with a fresh credential. Reconnect cannot renew it.
+
+#### Running Until Reboot
+
+If the user manager, cgroup delegation or lingering is unavailable during setup, a current
+runner can detach under the same account. Setup closes the SSH login, waits two seconds and
+opens a separate login to check the same process and launch ID before showing **Keeps Running
+Until Reboot**. If the runner exited, setup removes the installation and returns to **Stops
+With Control Plane** with the reason. Another active login or a delayed logout policy can
+mask host cleanup during this check. No cron entry or boot service is installed.
+
+After a reboot the next connection starts the runner. When a user service becomes available,
+choose **Switch to User Service** under **When Disconnected**. Wollipog checks service support
+and work before switching. If the service is still blocked, the detached runner keeps working.
+**Stop With Control Plane** returns to the original connection lifetime.
+
+The detached runner owns a Linux socket lock before attestation. Status and stop use a
+control socket inside the private service directory. Never signal a PID from status. The
+runner uses process scanning when delegation is unavailable. After an abrupt exit, a provider
+sign-in directory can stay blocked if the runner cannot prove cleanup. Preserve its recovery
+records. The private runner log rotates at 1 MiB and keeps one previous file.
 
 #### Restarting, Updating and Removing a Service
 
@@ -329,8 +349,11 @@ Each command writes one JSON object. Check `ok` and the exit code. On success, `
 and `running` describe systemd state, independent of control-plane connectivity. Installed
 units also report PID, version, deployment SHA-256 when available, transition state and the
 last systemd stop reason when known. Retry `service-busy` after the concurrent operation.
-If installation reports `user-manager-unavailable`, `cgroup-delegation-unavailable` or
-`linger-refused`, keep the supervised path and surface the reason. Never infer absence
+With `ssh-auto-v2`, replace `install` with `auto-install` and append the expected owner
+credential ID after `ssh-tunnel` to allow detached fallback. The other commands use the
+installed mode. Detached replies include `detached: true` and the reason the service was
+unavailable. If neither mode works, keep the supervised path and surface the reason.
+Never infer absence
 from a failed status call. On `unsafe-path`, keep the supervised path and report the
 home-relative directory in `path`. Check ownership, symlinks and permissions there,
 including the files inside. A group-writable `~/.agent-manager` or `~/.config` from an

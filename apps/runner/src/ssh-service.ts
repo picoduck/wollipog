@@ -2,6 +2,7 @@ import { lstatSync, readdirSync } from "node:fs";
 import { createServer } from "node:net";
 import { userInfo } from "node:os";
 import { basename, dirname, join, relative, resolve } from "node:path";
+import { detachedProcess } from "./detached-ssh.js";
 import { providerContainmentIdentity } from "./linux-cgroup.js";
 import { defaultServiceHost, type ServiceHost } from "./service-cli.js";
 import { execQuote, parseSystemctlShow, runnerShutdown, unitPath, unitQuote } from "./systemd-service.js";
@@ -12,18 +13,23 @@ const marker = "# Wollipog SSH service ";
 const fail = (reason: string) => ({ ok: false as const, reason });
 class UnsafePath extends Error {}
 
-function render(host: ServiceHost, shell: string, box: string, dir: string, port: string, credential: string,
-  workspaces: string[], adopted: boolean) {
-  // Read startup files at each boot. Quote separately for the login shell and systemd.
-  const words = [
-    "/usr/bin/env", "-u", "WOLLIPOG_SSH_SUPERVISED", "-u", "BASH_ENV",
-    "WOLLIPOG_SSH_REQUIRE_CGROUP=1", host.execPath, "--runner-id", box,
+function launchArgs(host: ServiceHost, box: string, dir: string, port: string, workspaces: string[], adopted: boolean) {
+  return [
+    "--runner-id", box,
     ...(port === "ssh-tunnel" ? (workspaces.length ? workspaces : ["home:."]).flatMap(spec => {
       const colon = spec.indexOf(":");
       return ["--workspace", spec.slice(0, colon + 1) + resolve(host.home, spec.slice(colon + 1))];
     }) : []),
     "--control-plane-url", port === "ssh-tunnel" ? port : `ws://127.0.0.1:${port}/runner`, "--token-file", join(dir, "token"),
     "--data-dir", adopted ? join(host.home, ".agent-manager") : join(host.home, ".agent-manager/runner-data", box),
+  ];
+}
+
+function render(host: ServiceHost, shell: string, box: string, dir: string, port: string, credential: string,
+  args: string[]) {
+  const words = [
+    "/usr/bin/env", "-u", "WOLLIPOG_SSH_SUPERVISED", "-u", "BASH_ENV",
+    "WOLLIPOG_SSH_REQUIRE_CGROUP=1", host.execPath, ...args,
   ];
   // sshd starts a non-login Bash that reads .bashrc. Source it at the top level
   // only. Exporting BASH_ENV would recursively source it in Bash-based setup tools.
@@ -79,14 +85,17 @@ function removeConsumerTokens(host: ServiceHost, box: string, instance: string) 
   }
 }
 
-async function manage(host: ServiceHost, shell: string, action: string, box: string, args: string[]) {
+async function manage(host: ServiceHost, shell: string, action: string, box: string, args: string[], automatic: boolean) {
   const unit = `wollipog-ssh-${box}.service`;
   const file = join(host.home, ".config/systemd/user", unit);
   const dir = join(host.home, ".agent-manager/ssh-services", box);
   const token = join(dir, "token");
   const last = join(dir, "last-stop");
   const ctl = (...args: string[]) => host.exec("/usr/bin/systemctl", ["--user", "--no-ask-password", ...args], { timeoutMs: 45_000 });
-  if ((await ctl("show", "--property=Version")).code !== 0) return fail("user-manager-unavailable");
+  const manifest = join(dir, "detached.json");
+  checkPath(host, manifest, true, true);
+  const detached = host.exists(manifest);
+  const manager = !detached && (await ctl("show", "--property=Version")).code === 0;
 
   checkPath(host, file, true);
   checkPath(host, dir, false, true);
@@ -95,7 +104,11 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   const installed = host.exists(file) ? host.readFile(file) : null;
   if (installed !== null && !installed.startsWith(marker + box + "\n")) return fail("unit-conflict");
   const absent = { ok: true, installed: false, running: false };
-  if (installed === null && action !== "install" && action !== "uninstall") {
+  if (detached && installed !== null) return fail("unit-conflict");
+  if (!manager && !detached && (installed !== null || !automatic && action !== "status" && action !== "uninstall")) {
+    return fail("user-manager-unavailable");
+  }
+  if (!detached && installed === null && action !== "install" && action !== "uninstall") {
     return action === "start" ? fail("not-installed") : absent;
   }
 
@@ -117,7 +130,23 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
     };
   }
 
-  const state = installed === null ? null : await inspect();
+  type Deployment = { credentialId: string; sha256: string; version: string; args: string[]; reason: string };
+  const deployment: Deployment | null = detached ? JSON.parse(host.readFile(manifest)) : null;
+  if (detached) {
+    if (!deployment || !/^rcred_[a-f0-9]{32}$/u.test(deployment.credentialId) ||
+        !/^[a-f0-9]{64}$/u.test(deployment.sha256)) return fail("invalid-deployment");
+    checkPath(host, token + "." + deployment.credentialId, true, true);
+    checkPath(host, join(dir, "launch"), true, true);
+  }
+  async function inspectDetached(record: Deployment, operation: string) {
+    if (operation === "start" && basename(dirname(host.execPath)) !== record.sha256) return fail("build-mismatch");
+    const live = await detachedProcess(host, box, dir, operation, record.args);
+    return { ok: true, installed: true, detached: true, running: !!live, pid: live?.pid ?? null,
+      generation: live?.generation, credentialId: record.credentialId, sha256: record.sha256,
+      version: record.version, reason: record.reason, transitioning: false };
+  }
+  const state = deployment ? await inspectDetached(deployment, "status") : installed === null ? null : await inspect();
+  if (state && !state.ok) return state;
   // Check ownership under the service lock, including when a cleanup command is copied
   // from an offline control plane and run much later on a shared SSH account.
   const owner = action === "install" ? args[2] : args[0];
@@ -125,8 +154,27 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   if (owner && state && state.credentialId !== owner &&
       (!retiring || state.credentialId !== retiring)) return fail("credential-mismatch");
   if (action === "status") return state ?? absent;
+  async function serviceBlocker() {
+    // Probe the daemon's actual native helper and delegation in a transient user unit.
+    const probe = await host.exec("/usr/bin/systemd-run", ["--user", "--wait", "--collect", "--quiet",
+      "--no-ask-password", "--property=Delegate=yes", "--setenv=TMPDIR=" + host.home,
+      "--", host.execPath, "--ssh-service", "probe"], { timeoutMs: 30_000 });
+    if (probe.code !== 0) return "cgroup-delegation-unavailable";
+    const login = (...args: string[]) => host.exec("/usr/bin/loginctl", ["--no-ask-password", ...args], { timeoutMs: 10_000 });
+    const linger = await login("show-user", String(host.uid), "--property=Linger", "--value");
+    if (linger.code !== 0 || (linger.stdout.trim() !== "yes" &&
+        (await login("enable-linger")).code !== 0)) return "linger-refused";
+    return null;
+  }
+  if (action === "check") {
+    if (!deployment || !state?.running) return fail("not-detached");
+    if ((await ctl("show", "--property=Version")).code !== 0) return fail("user-manager-unavailable");
+    const reason = await serviceBlocker();
+    return reason ? fail(reason) : state;
+  }
   if (action === "start") {
     if (state?.running) return state;
+    if (deployment) return inspectDetached(deployment, action);
     // Allow explicit recovery after fixing a crash. Inactive units may have
     // been unloaded already, so let the actual start determine success.
     await ctl("reset-failed", unit);
@@ -135,6 +183,10 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
     return started.running ? started : fail("start-failed");
   }
   if (action === "stop" || action === "uninstall") {
+    if (deployment) {
+      const result = await inspectDetached(deployment, action);
+      if (action === "stop") return result;
+    }
     if (installed !== null && (await ctl("stop", unit)).code !== 0) return fail("stop-failed");
     if (installed !== null) {
       const stopped = await inspect();
@@ -156,11 +208,16 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
     // copy behind. Only unlink its exact staging names inside this checked box.
     if (host.exists(dir)) {
       for (const name of readdirSync(dir)) {
-        if (/^token\.tmp-\d+$/u.test(name)) host.removeFile(join(dir, name));
+        if (/^(?:token\.tmp-\d+|token\.rcred_[a-f0-9]{32}(?:\.tmp-\d+)?|(?:launch|detached\.json)\.tmp-\d+)$/u.test(name)) host.removeFile(join(dir, name));
       }
     }
+    if (detached) {
+      host.removeFile(join(dir, "runner.log"));
+      host.removeFile(join(dir, "runner.log.1"));
+      host.removeFile(manifest);
+    }
     if (installed !== null) host.removeFile(file);
-    if ((await ctl("daemon-reload")).code !== 0) return fail("reload-failed");
+    if (manager && (await ctl("daemon-reload")).code !== 0) return fail("reload-failed");
     return absent;
   }
 
@@ -170,7 +227,9 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   const source = join(host.home, ".agent-manager/credentials", credential);
   checkPath(host, source, true, true);
   // Staging files expire after seven days. An update keeps the bound private copy.
-  const current = state?.credentialId === credential && host.exists(token) ? token : source;
+  const bound = deployment ? token + "." + credential : token;
+  checkPath(host, bound, true, true);
+  const current = state?.credentialId === credential && host.exists(bound) ? bound : source;
   if (!host.exists(current)) return fail("credential-unavailable");
   const secret = host.readFile(current).trim();
   if (!secret) return fail("credential-unavailable");
@@ -178,19 +237,36 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
   const adopted = args[3] === "--adopted";
   const workspaces = args.slice(adopted ? 4 : 3).map(arg => Buffer.from(arg, "base64url").toString());
   if (workspaces.some(spec => !/^[\w.-]+:[^\x00-\x1f]+$/u.test(spec))) return fail("invalid-workspace");
-  const contents = render(host, shell, box, dir, port, credential, workspaces, adopted);
+  const launch = launchArgs(host, box, dir, port, workspaces, adopted);
+  const contents = render(host, shell, box, dir, port, credential, launch);
   if (state?.running || state?.transitioning) {
+    if (deployment && deployment.credentialId === credential && deployment.sha256 === basename(dirname(host.execPath)) &&
+        port === "ssh-tunnel" && JSON.stringify(deployment.args) === JSON.stringify(launch.map(arg => arg === token ? bound : arg))) return state;
     return installed === contents && host.readFile(token) === secret ? state : fail("stop-before-refresh");
   }
-  // Probe the daemon's actual native helper and delegation in a transient user unit.
-  const probe = await host.exec("/usr/bin/systemd-run", ["--user", "--wait", "--collect", "--quiet",
-    "--no-ask-password", "--property=Delegate=yes", "--setenv=TMPDIR=" + host.home,
-    "--", host.execPath, "--ssh-service", "probe"], { timeoutMs: 30_000 });
-  if (probe.code !== 0) return fail("cgroup-delegation-unavailable");
-  const login = (...args: string[]) => host.exec("/usr/bin/loginctl", ["--no-ask-password", ...args], { timeoutMs: 10_000 });
-  const linger = await login("show-user", String(host.uid), "--property=Linger", "--value");
-  if (linger.code !== 0 || (linger.stdout.trim() !== "yes" &&
-      (await login("enable-linger")).code !== 0)) return fail("linger-refused");
+  function fallback(reason: string) {
+    if ((!automatic && !deployment) || installed !== null || port !== "ssh-tunnel" || !credential || !owner) return fail(reason);
+    const sha256 = basename(dirname(host.execPath));
+    if (!/^[a-f0-9]{64}$/u.test(sha256) || Buffer.byteLength(join(dir, "runner.sock")) > 107) return fail("unsupported-host");
+    const privateToken = token + "." + credential;
+    launch[launch.indexOf("--token-file") + 1] = privateToken;
+    const record = { credentialId: credential, sha256, version: VERSION, args: launch, reason };
+    host.ensureDir(dir, 0o700);
+    // Keep the binding and token together even across an interrupted renewal.
+    host.writeFile(privateToken, secret, 0o600);
+    host.writeFile(manifest, JSON.stringify(record), 0o600);
+    if (owner !== credential) {
+      host.removeFile(token + "." + owner);
+      const retired = join(host.home, ".agent-manager/credentials", owner);
+      checkPath(host, retired, true, true);
+      host.removeFile(retired);
+    }
+    return inspectDetached(record, "status");
+  }
+  if (deployment) return fallback(deployment.reason);
+  if (!manager) return fallback("user-manager-unavailable");
+  const reason = await serviceBlocker();
+  if (reason) return fallback(reason);
 
   host.ensureDir(dir, 0o700);
   host.ensureDir(dirname(file), 0o700);
@@ -223,11 +299,13 @@ async function manage(host: ServiceHost, shell: string, action: string, box: str
 }
 
 export async function runSshService(host: ServiceHost, shell: string, argv: string[]) {
-  const [action, box, ...args] = argv;
+  const [operation, box, ...args] = argv;
+  const automatic = operation === "auto-install";
+  const action = automatic ? "install" : operation;
   if (host.platform !== "linux" || !host.uid || !host.isSea || resolve(host.home) !== host.home || host.home === "/") {
     return fail("unsupported-host");
   }
-  if (!action || !["install", "start", "stop", "status", "uninstall"].includes(action) ||
+  if (!action || !["install", "start", "stop", "status", "uninstall", "check"].includes(action) ||
       !box || !/^box-[a-f0-9]{8}$/u.test(box)) return fail("invalid-arguments");
   const required = action === "install" ? 2 : 0;
   const scopedCleanup = action === "uninstall" &&
@@ -244,7 +322,7 @@ export async function runSshService(host: ServiceHost, shell: string, argv: stri
     });
   } catch { return fail("service-busy"); }
   try {
-    return await manage(host, shell, action, box, args);
+    return await manage(host, shell, action, box, args, automatic);
   } catch (error) {
     return error instanceof UnsafePath ? { ...fail("unsafe-path"), path: error.message } : fail("service-error");
   }

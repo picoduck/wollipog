@@ -611,11 +611,11 @@ function DisconnectMode({ box, runner, manage }: { box: BoxView; runner?: Runner
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [open, setOpen] = useState(false);
-  const change = async (when: "now" | "idle" | "cancel") => {
+  const change = async (when: "now" | "idle" | "cancel", upgrade = false) => {
     setBusy(true);
     setError("");
     try {
-      await api.changeDisconnectMode(box.boxId, !box.background, when);
+      await api.changeDisconnectMode(box.boxId, upgrade || !box.background, when, upgrade);
       setOpen(false);
     } catch (cause) {
       setError((cause as Error).message);
@@ -642,7 +642,10 @@ function DisconnectMode({ box, runner, manage }: { box: BoxView; runner?: Runner
         <div className="section-note">
           {changing ? "Checking the runner before starting new work." :
             mode === "service" ? "Work continues while nobody is connected. The runner starts again after a reboot." :
-            mode === "until_reboot" ? "Work continues while nobody is connected until the machine reboots." :
+            mode === "until_reboot" ? <>
+              {box.disconnectReason} Work continues until reboot. Wollipog starts the runner on the next connection.
+              {" "}Switching to a user service checks availability and restarts the runner only if idle. The service starts at boot.
+            </> :
             box.disconnectReason ?? box.connectionNotice ?? reason}
           {waiting && " The runner will restart once when the machine is idle. Sessions and worktrees stay in place."}
         </div>
@@ -651,6 +654,8 @@ function DisconnectMode({ box, runner, manage }: { box: BoxView; runner?: Runner
         <button className="btn sm" type="button" disabled={busy} onClick={() => void change("cancel")}>Cancel Change</button>
         : box.disconnectMode && linux && current && !legacy && box.status === "online" && (
           <>
+            {mode === "until_reboot" && !open && <button className="btn sm" type="button" disabled={busy}
+              onClick={() => void change("now", true)}>Switch to User Service</button>}
             <button className="btn sm" type="button" aria-expanded={open} onClick={() => setOpen(!open)}>{action}</button>
             {open && <>
               <div className="section-note">

@@ -535,6 +535,8 @@ if (sshState && runner) {
   };
   if (fixtureParams.has("background") || fixtureParams.has("supervised")) {
     box.disconnectMode = fixtureParams.has("untilReboot") ? "until_reboot" : box.background ? "service" : "supervised";
+    if (fixtureParams.has("untilReboot")) box.disconnectReason = "The systemd user manager is unavailable.";
+    if (fixtureParams.has("logout")) box.disconnectReason = "The runner stopped after SSH logout. This machine may end background processes at logout.";
     if (fixtureParams.has("waiting")) box.modeChange = "waiting";
     runner.os = "linux";
     box.triple = "x86_64-unknown-linux-gnu";
@@ -1121,9 +1123,9 @@ const client = {
     return { version: agent.version };
   },
   rediscover: async () => ({ ok: true as const }),
-  changeDisconnectMode: async (_boxId: string, _background: boolean, when: "now" | "idle" | "cancel") => {
+  changeDisconnectMode: async (_boxId: string, _background: boolean, when: "now" | "idle" | "cancel", upgrade = false) => {
     if (!box) throw new Error("Missing SSH fixture");
-    if (when === "now" && busyMachine) throw new ApiError("Wait for work to finish or choose When Idle.", 409);
+    if (when === "now" && busyMachine) throw new ApiError(upgrade ? "Wait for work to finish before switching to a user service." : "Wait for work to finish or choose When Idle.", 409);
     box.modeChange = when === "idle" ? "waiting" : undefined;
     socket?.push({ type: "box_upsert", box: structuredClone(box) });
     return { ok: true as const };

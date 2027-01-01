@@ -1916,9 +1916,9 @@ export function createApiClient(transport: ApiTransport) {
       body: JSON.stringify({ force }),
     }),
 
-  changeDisconnectMode: (boxId: string, background: boolean, when: "now" | "idle" | "cancel") =>
+  changeDisconnectMode: (boxId: string, background: boolean, when: "now" | "idle" | "cancel", upgrade = false) =>
     req<{ ok: true }>(`/api/boxes/${encodeURIComponent(boxId)}/disconnect-mode`, {
-      method: "POST", body: JSON.stringify({ background, when }),
+      method: "POST", body: JSON.stringify({ background, when, upgrade }),
     }),
   restartBoxRunner: (boxId: string, force = false) =>
     req<{ ok: true }>(`/api/boxes/${encodeURIComponent(boxId)}/restart-runner`, {

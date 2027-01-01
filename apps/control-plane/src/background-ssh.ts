@@ -8,7 +8,7 @@ export class ServiceUnavailable extends Error {}
 export class CredentialRejected extends Error {}
 
 function remote(cfg: BoxConfig, command: string): Promise<string> {
-  return runSsh(["-p", String(cfg.sshPort), ...SSH_BASE_OPTS, "--", cfg.sshTarget, command]);
+  return runSsh(["-p", String(cfg.sshPort), ...SSH_BASE_OPTS, "-o", "ControlMaster=no", "-o", "ControlPath=none", "--", cfg.sshTarget, command]);
 }
 
 function runSsh(args: string[]): Promise<string> {
@@ -40,6 +40,9 @@ function runSsh(args: string[]): Promise<string> {
 
 export async function checkServiceBinary(cfg: BoxConfig, path: string) {
   // Older runners recognize --version and safely ignore the second argument.
+  if (cfg.service?.detached && await remote(cfg, path + " --version --background-ssh --automatic") !== "ssh-auto-v2") {
+    throw new ServiceUnavailable("This build cannot manage a detached runner.");
+  }
   if (await remote(cfg, path + " --version --background-ssh") !== "ssh-tunnel-v2") {
     throw new ServiceUnavailable("This runner lacks background SSH support.");
   }
@@ -47,7 +50,8 @@ export async function checkServiceBinary(cfg: BoxConfig, path: string) {
 
 export async function checkServiceSupport(cfg: BoxConfig, path: string, cpPort: number) {
   // Builds with only the earlier opt-in service lack automatic migration and catch-up.
-  if (await remote(cfg, path + " --version --background-ssh --automatic") !== "ssh-auto-v1") {
+  const support = await remote(cfg, path + " --version --background-ssh --automatic");
+  if (support !== "ssh-auto-v1" && support !== "ssh-auto-v2") {
     throw new ServiceUnavailable("This runner lacks background SSH support. Update the runner first.");
   }
   if ((await serviceState(cfg, path, "status")).installed) throw new Error("An existing SSH service already owns this machine ID.");
@@ -58,9 +62,10 @@ export async function checkServiceSupport(cfg: BoxConfig, path: string, cpPort: 
   const probe = await backgroundTunnel(cfg, cpPort, false);
   probe[probe.length - 1] = "true";
   await runSsh(probe);
+  return support === "ssh-auto-v2";
 }
 
-type ServiceAction = "start" | "status" | "install" | "stop" | "uninstall";
+type ServiceAction = "check" | "start" | "status" | "install" | "stop" | "uninstall";
 
 // A v1 install (including rollback) always reads the staged token, which can expire.
 // Recreate that private copy before interrupting the runner. Never transfer its bytes.
@@ -117,7 +122,8 @@ export function serviceCommand(cfg: BoxConfig, path: string, action: ServiceActi
   if (instance !== undefined && !/^[a-f0-9-]{36}$/iu.test(instance)) throw new Error("Invalid instance ID");
   const retiring = instance && cfg.service?.replacing;
   if (retiring && !/^rcred_[a-f0-9]{32}$/u.test(retiring)) throw new Error("Invalid previous owner ID");
-  const command = path + " --ssh-service " + action + " " + cfg.boxId +
+  const operation = action === "install" && cfg.service?.allowDetached ? "auto-install" : action;
+  const command = path + " --ssh-service " + operation + " " + cfg.boxId +
     (action === "install" ? " " + credential + " ssh-tunnel" : "");
   if (owner && !cfg.service?.lifecycle) return legacyCommand(cfg, path, command, owner, instance);
   // Only launch coordinates cross SSH. Never serialize display names or project metadata.
@@ -138,7 +144,15 @@ export async function serviceState(cfg: BoxConfig, path: string, action: Service
   if (action === "uninstall" && state.installed ||
       action === "stop" && (state.running || state.pid != null) ||
       action === "install" && (!state.installed || state.running)) throw new Error("SSH service operation was not confirmed.");
-  return { installed: state.installed as boolean, running: state.running as boolean, sha256: state.sha256 as unknown };
+  const detached = state.detached === true;
+  if (detached && state.running && (!Number.isSafeInteger(state.pid) || typeof state.generation !== "string")) {
+    throw new Error("Cannot verify detached SSH runner identity.");
+  }
+  return { installed: state.installed as boolean, running: state.running as boolean, sha256: state.sha256 as unknown,
+    detached, pid: state.pid as unknown, generation: state.generation as unknown,
+    reason: state.reason === "linger-refused" ? "The user service cannot stay active after logout." :
+      state.reason === "cgroup-delegation-unavailable" ? "The user service cannot manage its own group of processes." :
+      "The systemd user manager is unavailable." };
 }
 
 export async function backgroundTunnel(cfg: BoxConfig, cpPort: number, stdinNullSupported: boolean) {
