@@ -856,6 +856,63 @@ for (const scenario of [
   });
 }
 
+for (const mode of ["full", "available", "handoff"]) {
+  test(`Run Now resumes the selected prompt before new arrivals (turn capacity ${mode})`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-run-resume-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const store = new SessionStore(join(root, "sessions"));
+    store.create({ ...meta("waiting"), status: "idle", repoPath: root, agentVersion: "2.1.284",
+      agentSessionId: "saved" });
+    const prompts: string[] = [];
+    const initializing = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const factory = () => ({
+      pid: 1,
+      initialize: async () => { initializing.resolve(); await ready.promise; },
+      newSession: async () => {}, loadSession: async () => {},
+      prompt: async (text: string) => { prompts.push(text); return "end_turn" as const; },
+      cancel: () => {}, dispose: () => {}, setConfig: () => {}, resolvePermission: () => false,
+      agentSessionId: () => "saved",
+    });
+    const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, root, 1);
+    t.after(() => manager.shutdownAll());
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const gate = manager as any;
+    const prepare = gate.launchPreparationProviderHome.bind(manager);
+    gate.launchPreparationProviderHome = () => {
+      const scope = prepare();
+      const settle = scope.settle.bind(scope);
+      scope.settle = async () => {
+        await settle();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      };
+      return scope;
+    };
+    const request = { sessionId: "busy", agentId: "claude", weight: 1 };
+    assert.ok(new BoxAdmission(root, 1).acquire(request));
+    const turns = new BoxAdmission(join(root, "active-turns"), 1);
+    if (mode === "full") assert.ok(turns.acquire(request));
+    assert.ok(manager.prompt("waiting", "first"));
+    const waitId = store.readMeta("waiting")?.capacityWait?.waitId;
+    assert.ok(waitId);
+    if (mode === "handoff") manager.setProjectMemory("waiting", { projectId: "project", sharing: "shared" });
+    assert.ok(manager.runSessionNow("waiting", waitId));
+    await initializing.promise;
+    assert.ok(manager.prompt("waiting", "second"));
+    ready.resolve();
+    for (let i = 0; i < 100 && prompts.length < 2; i++) {
+      if (store.readMeta("waiting")?.capacityWait?.kind === "active_turn_capacity") break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    if (mode === "full") {
+      assert.deepEqual(prompts, ["first"]);
+      turns.releaseAll();
+      await gate.drain("waiting");
+    }
+    assert.deepEqual(prompts, ["first", "second"]);
+  });
+}
+
 test("Run Now dispatches just one prompt from an active-turn wait and preserves the next wait", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-run-turn-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));

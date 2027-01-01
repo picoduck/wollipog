@@ -16299,8 +16299,10 @@ export class SessionManager {
       if (ownsPreLaunch) {
         this.preLaunchAdmissionGenerations.delete(sessionId);
       }
-      if (!launched && queueBeforeLaunch && ownsPreLaunch) {
-        this.rejectPreLaunchQueue(sessionId, "provider authentication retry failed before runner admission");
+      if (!launched && ownsPreLaunch) {
+        this.rejectPreLaunchQueue(sessionId, queueBeforeLaunch
+          ? "provider authentication retry failed before runner admission"
+          : "session resume failed before provider startup");
       }
     };
     if (!(await this.acquireAdmission(sessionId, { initialPromptId: queueBeforeLaunch ? undefined : resumePromptId }))) {
@@ -16332,10 +16334,17 @@ export class SessionManager {
     let ok: boolean;
     let stillOwnsLaunch = false;
     let superseded = false;
+    // A normal resume holds its initial prompt locally until launch returns. Keep
+    // later arrivals in the same pre-launch FIFO as a new Run Now session.
+    const manualResume = !queueBeforeLaunch && this.runNowPromptIds.get(sessionId) === resumePromptId;
+    if (manualResume) this.preLaunchAdmissionGenerations.set(sessionId, launchGeneration);
     try {
       ok = await this.launch(fresh, resumeId, launchGeneration);
       stillOwnsLaunch = this.launchIsCurrent(sessionId, launchGeneration);
       superseded = this.launchWasSuperseded(sessionId, launchGeneration);
+    } catch (error) {
+      if (manualResume) finishPreLaunch(false);
+      throw error;
     } finally {
       this.finishLaunchGeneration(sessionId, launchGeneration);
     }
@@ -16457,6 +16466,11 @@ export class SessionManager {
         providerRecovery,
         promptOrigin,
       );
+      // The initial drain can already have moved both queues to a new generation.
+      if (manualResume && this.preLaunchAdmissionGenerations.get(sessionId) === launchGeneration) {
+        this.activatePreLaunchQueue(sessionId);
+        finishPreLaunch(true);
+      }
     }
   }
 
