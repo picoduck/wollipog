@@ -7,6 +7,7 @@ import { promisify } from "node:util";
 import test from "node:test";
 import { PROTOCOL_VERSION, type RunnerToControlPlane } from "@wollipog/protocol";
 import { isolateFromAmbientIgnores } from "./git-test-repo.js";
+import { configuredCodexHomes } from "./review-trust.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore } from "./session-store.js";
 import { WorktreeCleanupJournal } from "./worktree.js";
@@ -716,6 +717,60 @@ test("session deletion retires provider and terminals before frozen teardown, th
   const allocations = JSON.parse(readFileSync(join(dataDir, "worktree-port-allocations.json"), "utf8")) as { allocations: unknown[] };
   assert.deepEqual(allocations.allocations, []);
 });
+
+for (const mode of ["bwrap", "provider"] as const) {
+  test(`teardown is not lost while the stored sessions cannot be listed (${mode})`, {
+    skip: process.platform !== "linux",
+  }, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-worktree-teardown-unlisted-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const repo = await repository(root);
+    const dataDir = join(root, "data");
+    const ran = join(repo, "released.txt");
+    writeFileSync(join(repo, ".wollipog.json"), JSON.stringify({
+      version: 1,
+      setup: [],
+      teardown: [{ name: "Release", timeoutSeconds: 10,
+        command: [process.execPath, "-e", `require('fs').appendFileSync(${JSON.stringify(ran)}, 'released\\n')`] }],
+    }), "utf8");
+    await exec("git", ["-C", repo, "add", ".wollipog.json"]);
+    await exec("git", ["-C", repo, "commit", "-qm", "teardown config"]);
+    const store = new SessionStore(join(dataDir, "sessions"));
+    meta(store, "s_unlisted", repo);
+    const manager: SessionManager = new SessionManager((message) => {
+      if (message.type === "session_event" && message.payload.kind === "permission_request" &&
+          message.payload.context?.toolName === "wollipog.worktree_setup") {
+        const { requestId } = message.payload;
+        setImmediate(() => manager.resolvePermission("s_unlisted", requestId, "trust"));
+      }
+    }, () => {}, store, "runner", undefined, undefined, dataDir, undefined, undefined, undefined, undefined,
+    { mode, network: "inherit" }, async () => undefined);
+    t.after(() => manager.shutdownAll());
+    const { worktree } = await manager.requestWorktree("s_unlisted", { baseRef: "HEAD", branch: "fix/unlisted" });
+    const list = store.sessionIdsMissingFrom.bind(store);
+    store.sessionIdsMissingFrom = () => null;
+    manager.setCodexHomes(() => configuredCodexHomes("/home/operator", { sessions: manager.writableSessions() }));
+    const journal = () => new WorktreeCleanupJournal(dataDir);
+
+    await manager.delete("s_unlisted");
+    if (mode === "bwrap") {
+      // Its sandbox cannot be built yet, so neither the teardown nor the worktree is given up.
+      assert.equal(existsSync(ran), false);
+      assert.equal(existsSync(worktree.path), true);
+      const pending = journal().list().find((record) => record.worktreeId === worktree.id);
+      assert.ok(pending);
+      assert.equal(pending.teardown?.completedAt, undefined);
+      store.sessionIdsMissingFrom = list;
+      const internals = manager as unknown as {
+        cleanupJournal: WorktreeCleanupJournal; reapWorktree(record: object): Promise<unknown>;
+      };
+      await internals.reapWorktree(internals.cleanupJournal.list().find((record) => record.worktreeId === worktree.id)!);
+    }
+    assert.equal(readFileSync(ran, "utf8"), "released\n");
+    assert.equal(existsSync(worktree.path), false);
+    assert.equal(journal().history().find((entry) => entry.worktreeId === worktree.id)?.teardown?.status, "completed");
+  });
+}
 
 test("an activation failure after absent-config discovery leaves no ghost worktree identity", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-worktree-setup-activation-failure-"));

@@ -49,7 +49,7 @@ function harness(t: TestContext, sessions: SessionMeta[]) {
   manager.setCodexHomes(() => configuredCodexHomes("/home/operator", { sessions: manager.writableSessions() }));
   /** The step of every launch that decides its sandbox. */
   const launch = () => (manager as unknown as { resolveIsolation(...args: unknown[]): Promise<unknown> })
-    .resolveIsolation({ mode: "provider" }, { kind: "native" }, {}, { env: {} });
+    .resolveIsolation({ mode: "bwrap" }, { kind: "native" }, {}, { env: {} });
   /** Count the listings of the store's directory during `work`, each failing while `fails` says so. */
   const countListings = async (work: () => unknown, fails: () => boolean = () => false) => {
     const list = fs.readdirSync as (...args: unknown[]) => unknown;

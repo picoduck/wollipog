@@ -89,7 +89,7 @@ async function measure(metaCacheEntries?: number) {
     });
     const steps = manager as unknown as LaunchSteps;
     const launch = () => {
-      steps.resolveIsolation({ mode: "provider" }, { kind: "native" }, {}, { env: {} });
+      steps.resolveIsolation({ mode: "bwrap" }, { kind: "native" }, {}, { env: {} });
       steps.beginProviderReviewWriter({ sessionId: "s_launching", context: { kind: "native" } }, { backend: "bwrap" }, root);
     };
     const trust = defaultReviewSessionDependencies(join(root, "data"), () => {}, writable);

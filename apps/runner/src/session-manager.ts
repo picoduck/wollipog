@@ -1906,6 +1906,11 @@ export interface SessionManagerColdCacheStats {
   retainedResumableKnown: number;
 }
 
+/** The store's directory could not be listed, so what its sessions can write is not known yet. */
+class StoredSessionsUnlistedError extends Error {
+  constructor() { super("the stored sessions could not be listed, so what they can write is unknown"); }
+}
+
 export class SessionManager {
   backgroundPolicies?: import("./background-policies.js").BackgroundPolicies;
   /** A reconnect/restart can reconstruct the same queue id and content; tokens from the previous
@@ -2565,7 +2570,7 @@ export class SessionManager {
   writableSessions(): readonly WritableSession[] {
     const inventory = this.guardInventory();
     const unread = inventory.unreadSessions((known) => this.store.sessionIdsMissingFrom(known));
-    if (!unread) throw new Error("the stored sessions could not be listed, so what they can write is unknown");
+    if (!unread) throw new StoredSessionsUnlistedError();
     for (const id of unread) {
       const meta = this.store.readMeta(id);
       if (meta) inventory.recordWrite(meta);
@@ -3038,9 +3043,10 @@ export class SessionManager {
   }
 
   private resolveIsolation(...[policy, context, deps, state]: Parameters<typeof resolveExecutionIsolation>) {
-    const homes = this.codexHomes();
-    const installations = state && context.kind === "native" && (policy.mode === "bwrap" || policy.mode === "seatbelt")
-      ? this.reviewerInstallations() : undefined;
+    // Only these sandboxes protect installations. The others must not fail over what they do not use.
+    const protects = state && context.kind === "native" && (policy.mode === "bwrap" || policy.mode === "seatbelt");
+    const homes = protects ? this.codexHomes() : [];
+    const installations = protects ? this.reviewerInstallations() : undefined;
     return this.resolveIsolationBoundary(policy, context, deps, state
       ? { ...state, ...(homes.length ? { codexHomes: homes } : {}),
           ...(installations?.reviewerInstallationPaths.length ? { reviewerInstallationPaths: installations.reviewerInstallationPaths } : {}),
@@ -5849,6 +5855,8 @@ export class SessionManager {
       environment = this.worktreeSetupRuntimeEnvironment(isolation, hostEnvironment);
       isolation = this.worktreeSetupIsolationEnvironment(isolation, environment);
     } catch (error) {
+      // Passes by itself: the cleanup stays recorded, and its next attempt runs the teardown.
+      if (error instanceof StoredSessionsUnlistedError) throw error;
       const now = Date.now();
       this.persistCleanupTeardownState(record, {
         status: "completed_with_failures",

@@ -139,8 +139,12 @@ test("a writable directory named through a link covers the directory it leads to
   symlinkSync(join(root, "other", "deep"), join(root, "links", "hop"));
   const home = `${root}/links/hop/../account`;
   assert.deepEqual(roots([home]), [home, join(root, "links/account"), join(root, "other/account")]);
-  const grants = configuredSessionWritableGrants({ agents: [{ id: "codex", env: { CODEX_HOME: home } }] });
-  for (const directory of ["links/account", "other/account"]) {
+  // The same two readings of a link's target, of a home spelled without any `..`.
+  const alias = join(root, "alias");
+  symlinkSync("links/hop/../account", alias);
+  assert.deepEqual(roots([alias]).sort(), [alias, join(root, "links/account"), join(root, "other/account")]);
+  for (const spelling of [home, alias]) for (const directory of ["links/account", "other/account"]) {
+    const grants = configuredSessionWritableGrants({ agents: [{ id: "codex", env: { CODEX_HOME: spelling } }] });
     const error = new SessionWritableRootError(join(root, directory, "bin"), join(root, directory));
     assert.match((explainSessionWritableRefusal(error, grants, RELOCATION, []) as Error).message, /Granted by CODEX_HOME in agent "codex"/u);
   }

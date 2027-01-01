@@ -43,14 +43,19 @@ export function homeWritableRoots(home: string): string[] {
 }
 
 /**
- * Every directory `path` can name. Some readers of a grant drop `.` and `..` before they follow links,
- * and others, such as a provider given its home, hand the path to the system as written, which follows
- * links first. Resolved natively: one call instead of an lstat of each ancestor (#5371).
+ * Every directory `path` can name. Some readers drop `..` before they follow links, in the path and in
+ * each link's target, as `realpathSync` does. Others, such as a provider given its home, hand the path
+ * to the system as written, which follows links first.
  */
 function writableSpellings(path: string): string[] {
-  const real = (spelling: string) => { try { return [realpathSync.native(spelling)]; } catch { return []; } };
+  const attempt = (real: () => string) => { try { return [real()]; } catch { return []; } };
   const normalized = resolve(path);
-  return [path, ...real(normalized), ...(normalized === path ? [] : real(path))];
+  const native = attempt(() => realpathSync.native(normalized));
+  return [path, ...native,
+    // A path that is its own real path has no link to read differently. Most are, and one native call
+    // replaces an lstat of every ancestor (#5371).
+    ...(native[0] === normalized ? [] : attempt(() => realpathSync(normalized))),
+    ...(normalized === path ? [] : attempt(() => realpathSync.native(path)))];
 }
 
 /**
