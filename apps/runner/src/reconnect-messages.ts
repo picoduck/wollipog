@@ -91,6 +91,7 @@ export const reconnectMessages = {
   recover_provider_home_lease_result: "discard",
   registered_location_switch_lookup: "discard",
   release_queue_hold_result: "discard",
+  run_session_now_result: "discard",
   remove_provider_account_result: "discard",
   remove_workspace_result: "discard",
   reprocess_session_result: "discard",
