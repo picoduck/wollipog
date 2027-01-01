@@ -15946,8 +15946,9 @@ export class SessionManager {
     else this.preLaunchQueues.delete(sessionId);
     this.cancelQueued(removed, "queued command was canceled");
     if (retained.length !== before) {
-      if (fromPreLaunch && !retained.length && !entry?.queue.length) this.runNextTurn.delete(sessionId);
-      if (entry && !fromPreLaunch && retained.length === 0 && !entry.running && this.cancelActiveTurnWait(sessionId) &&
+      // A launch still owns its initial prompt outside both queues. Its ready callback
+      // clears unused exceptions once the initial prompt has actually been admitted.
+      if (entry && !entry.providerLaunchPending && !fromPreLaunch && retained.length === 0 && !entry.running && this.cancelActiveTurnWait(sessionId) &&
           this.store.readMeta(sessionId)?.status === "queued") {
         this.emitStatus(sessionId, "idle");
       }
@@ -18018,6 +18019,16 @@ export class SessionManager {
   /** These handoffs keep both the resident admission and the pending work. Retire
    * the old provider's waiter, carrying the one-shot exception only with its FIFO. */
   private detachForReplacement(sessionId: string, entry: ActiveSession): void {
+    const queued = entry.queue.splice(0);
+    if (queued.length) {
+      // The initial prompt can trigger a handoff before the launch activates its
+      // follow-ups. Keep them after that prompt when the replacement sorts by ordinal.
+      for (const followUp of this.preLaunchQueues.get(sessionId) ?? []) {
+        followUp.ordinal = this.nextQueueOrdinal(sessionId);
+        queued.push(followUp);
+      }
+      this.preLaunchQueues.set(sessionId, queued);
+    }
     const carry = this.runNextTurn.has(sessionId) && this.preLaunchQueues.get(sessionId)?.length;
     if (this.deleteActiveSession(sessionId, entry, false, false) && carry) this.runNextTurn.add(sessionId);
   }
@@ -18058,8 +18069,6 @@ export class SessionManager {
 
     const launchGeneration = this.beginLaunchGeneration(sessionId);
     this.preLaunchAdmissionGenerations.set(sessionId, launchGeneration);
-    const queued = entry?.queue.splice(0);
-    if (queued?.length) this.preLaunchQueues.set(sessionId, queued);
     if (entry) this.detachForReplacement(sessionId, entry);
     this.emitQueue(sessionId);
     let launched = false;
@@ -19139,13 +19148,11 @@ export class SessionManager {
         entry.queue.unshift(continuation!);
       }
     }
-    const queued = entry.queue.splice(0);
-    if (queued.length) this.preLaunchQueues.set(sessionId, queued);
     // The session's own switch into exactly this worktree continues once the relaunch has run
     // (#3810). Capture it before the entry retires; prompts already waiting run instead of it.
     const selectedBranch = this.attributedWorktreeForPath(meta, selectedPath)?.branch;
     const requested = entry.worktreeRebindContinuation;
-    const continuation = !queued.length && selectedBranch && requested &&
+    const continuation = !entry.queue.length && !this.preLaunchQueues.get(sessionId)?.length && selectedBranch && requested &&
         sameWorktreePath(meta.context, requested.path, selectedPath)
       ? { path: selectedPath, branch: selectedBranch }
       : undefined;

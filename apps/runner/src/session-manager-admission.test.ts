@@ -768,14 +768,18 @@ test("Run Now becomes available for an active-turn wait that began while disconn
   assert.equal(store.readMeta("waiting")?.capacityWait?.waitId, wait.waitId);
 });
 
-test("Run Now follows the queued prompt through a project memory relaunch", async (t) => {
+for (const cancel of [true, false]) test(`Run Now preserves the initial prompt through relaunch with a ${cancel ? "cancelled" : "pending"} follow-up`, async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-run-rebind-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const store = new SessionStore(join(root, "sessions"));
   const prompts: string[] = [];
   let launches = 0;
+  const initializing = Promise.withResolvers<void>();
+  const readyToLaunch = Promise.withResolvers<void>();
   const factory = () => ({
-    pid: ++launches, initialize: async () => {}, newSession: async () => {}, loadSession: async () => {},
+    pid: ++launches,
+    initialize: async () => { initializing.resolve(); await readyToLaunch.promise; },
+    newSession: async () => {}, loadSession: async () => {},
     prompt: async (text: string) => { prompts.push(text); return "end_turn" as const; },
     cancel: () => {}, dispose: () => {}, setConfig: () => {}, resolvePermission: () => false,
     agentSessionId: () => "memory-conversation",
@@ -784,7 +788,8 @@ test("Run Now follows the queued prompt through a project memory relaunch", asyn
   t.after(() => manager.shutdownAll());
   const request = { sessionId: "busy", agentId: "claude", weight: 1 };
   assert.ok(new BoxAdmission(root, 1).acquire(request));
-  assert.ok(new BoxAdmission(join(root, "active-turns"), 1).acquire(request));
+  const turns = new BoxAdmission(join(root, "active-turns"), 1);
+  assert.ok(turns.acquire(request));
   const ready = Promise.withResolvers<boolean>();
   const start = manager.start({ ...launchSpec(root, "waiting"), agentVersion: "2.1.284" }, "first", undefined, undefined, ready.resolve);
   assert.ok(await ready.promise);
@@ -792,7 +797,11 @@ test("Run Now follows the queued prompt through a project memory relaunch", asyn
   assert.ok(waitId);
   // The launch captured its memory policy before admission. Change it while still queued.
   manager.setProjectMemory("waiting", { projectId: "project", sharing: "shared" });
+  assert.ok(manager.prompt("waiting", "second", [], undefined, undefined, undefined, false, undefined, false, undefined, undefined, "follow-up"));
   assert.ok(manager.runSessionNow("waiting", waitId));
+  await initializing.promise;
+  if (cancel) manager.removeQueuedPrompt("waiting", "follow-up");
+  readyToLaunch.resolve();
   assert.ok(await start);
   for (let i = 0; i < 100 && !prompts.length; i++) {
     if (store.readMeta("waiting")?.capacityWait?.kind === "active_turn_capacity") break;
@@ -800,6 +809,10 @@ test("Run Now follows the queued prompt through a project memory relaunch", asyn
   }
   assert.equal(launches, 2);
   assert.deepEqual(prompts, ["first"]);
+  turns.releaseAll();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  await (manager as any).drain("waiting");
+  assert.deepEqual(prompts, cancel ? ["first"] : ["first", "second"]);
 });
 
 test("Run Now dispatches just one prompt from an active-turn wait and preserves the next wait", async (t) => {
