@@ -60,7 +60,8 @@ export function sessionWritableRoots(
     ...extra,
   ];
   return [...new Set(roots.flatMap((root) => {
-    try { return [root, realpathSync(root)]; } catch { return [root]; }
+    // Native: one call per root instead of an lstat of each of its ancestors (#5371).
+    try { return [root, realpathSync.native(root)]; } catch { return [root]; }
   }))];
 }
 
@@ -153,14 +154,23 @@ export function trustedPath(path: string, roots: readonly string[], uid: number,
 
 /** Provider home variables a session's environment can point at a writable directory. */
 const PROVIDER_HOME_VARIABLES = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] as const;
+/** Every variable of a session's environment that decides what it can write. */
+export const SESSION_HOME_VARIABLES = [...PROVIDER_HOME_VARIABLES, "HOME"] as const;
+
+/** The stored facts that say what one session can write. */
+export type WritableSession = Pick<SessionMeta, "sessionId" | "repoPath" | "worktreePath" | "env" |
+  "providerCredentialHome" | "providerConversationHome" | "pendingProviderCredentialHome"> & {
+  workspaceId?: string | null;
+  worktrees?: ReadonlyArray<{ path: string }>;
+  adoptedProviderState?: { sessionDir: string };
+};
 
 /** Where the runner's configuration and its sessions say provider state lives. */
 export interface SessionWritableSources {
   workspaces?: ReadonlyArray<Pick<RunnerConfigWorkspace, "name" | "path" | "additionalDirectoryGrants" | "sharedWritableDirectories">>;
   providerAccounts?: ReadonlyArray<Pick<RunnerProviderAccount, "label" | "directory">>;
   agents?: ReadonlyArray<Pick<RunnerConfigAgent, "id" | "env">>;
-  sessions?: Iterable<Pick<SessionMeta, "sessionId" | "repoPath" | "worktreePath" | "worktrees" | "env" | "providerCredentialHome" |
-    "providerConversationHome" | "pendingProviderCredentialHome" | "adoptedProviderState"> & { workspaceId?: string | null }>;
+  sessions?: Iterable<WritableSession>;
   /** Workspaces removed in Wollipog (#4123), with the directory grants they had: a session that ran
    * in one could have written them, so they stay that session's grants. */
   removedWorkspaces?: ReadonlyArray<Pick<RunnerConfigWorkspace, "id" | "additionalDirectoryGrants" | "sharedWritableDirectories">>;
@@ -189,13 +199,28 @@ export interface SessionWritableGrant {
  */
 export function configuredSessionWritableGrants(sources: SessionWritableSources): SessionWritableGrant[] {
   const grants: SessionWritableGrant[] = [];
+  visitSessionWritablePaths(sources, (path, grant) => grants.push({ path, ...grant }));
+  return grants;
+}
+
+/** The distinct paths of `configuredSessionWritableGrants`, in the same order. Trust checks need only
+ * these, and naming every grant of several thousand sessions costs more than the check (#5371). */
+export function configuredSessionWritablePaths(sources: SessionWritableSources): string[] {
+  const paths = new Set<string>();
+  visitSessionWritablePaths(sources, (path) => paths.add(path));
+  return [...paths];
+}
+
+function visitSessionWritablePaths(sources: SessionWritableSources,
+  visit: (path: string, grant: Omit<SessionWritableGrant, "path">) => void): void {
   const add = (path: string | null | undefined, grant: Omit<SessionWritableGrant, "path">) => {
-    if (typeof path === "string" && isAbsolute(path)) grants.push({ path, ...grant });
+    if (typeof path === "string" && isAbsolute(path)) visit(path, grant);
   };
   const fromEnvironment = (read: (name: string) => string | undefined, owner: Omit<SessionWritableGrant, "path">,
     change?: (name: string) => string) => {
     for (const name of PROVIDER_HOME_VARIABLES) {
-      add(read(name), { ...owner, grant: `${name} in ${owner.grant}`, ...(change ? { recovery: change(name) } : {}) });
+      const path = read(name);
+      if (path) add(path, { ...owner, grant: `${name} in ${owner.grant}`, ...(change ? { recovery: change(name) } : {}) });
     }
     const home = read("HOME");
     if (home && isAbsolute(home)) {
@@ -245,12 +270,6 @@ export function configuredSessionWritableGrants(sources: SessionWritableSources)
     const env = meta.env ?? {};
     fromEnvironment((name) => env[name], session);
   }
-  return grants;
-}
-
-/** The distinct paths of `configuredSessionWritableGrants`. */
-export function configuredSessionWritablePaths(sources: SessionWritableSources): string[] {
-  return [...new Set(configuredSessionWritableGrants(sources).map((grant) => grant.path))];
 }
 
 /** "a", "a and b", "a, b and c". */

@@ -40,8 +40,8 @@ import {
   type PullRequestFacts, type ReviewExec, type ReviewSnapshotter,
 } from "./review-snapshot.js";
 import {
-  discoverReviewTools, explainSessionWritableRefusal, reviewerInterpreter, SessionWritableRefusal, sessionWritableRoots, trustedPath, type ReviewTools,
-  type CodexReviewerProtection, type SessionWritableGrant,
+  configuredSessionWritableGrants, configuredSessionWritablePaths, discoverReviewTools, explainSessionWritableRefusal, reviewerInterpreter,
+  SessionWritableRefusal, sessionWritableRoots, trustedPath, type ReviewTools, type CodexReviewerProtection, type SessionWritableSources,
 } from "./review-trust.js";
 import type { SessionStore } from "./session-store.js";
 
@@ -92,8 +92,8 @@ export interface ReviewSessionDependencies {
 export function defaultReviewSessionDependencies(
   dataDir: string,
   log: (message: string) => void,
-  /** Directories sessions can write and what grants each (see `configuredSessionWritableGrants`), read at each use. */
-  sessionWritableGrants: () => readonly SessionWritableGrant[] = () => [],
+  /** What names the directories sessions can write (see `configuredSessionWritableGrants`), read at each use. */
+  sessionWritableSources: () => SessionWritableSources = () => ({}),
   agents: () => readonly AgentDefinition[] = () => [],
   agentPath: ReviewSessionDependencies["agentPath"] = () => process.env.PATH,
   codexProtection: () => CodexReviewerProtection | undefined = () => undefined,
@@ -102,7 +102,7 @@ export function defaultReviewSessionDependencies(
   const uid = process.getuid?.() ?? -1;
   const hostProviderHomes = () =>
     [process.env.CODEX_HOME, process.env.CLAUDE_CONFIG_DIR].filter((value): value is string => Boolean(value));
-  const extraRoots = (grants = sessionWritableGrants()) => [...new Set(grants.map((grant) => grant.path)), ...hostProviderHomes()];
+  const extraRoots = (sources = sessionWritableSources()) => [...configuredSessionWritablePaths(sources), ...hostProviderHomes()];
   return {
     exec: async (command, args, options = {}) => (await execFileAsync(command, args, {
       encoding: "utf8", timeout: options.timeoutMs ?? 30_000, maxBuffer: 8_000_000,
@@ -138,13 +138,13 @@ export function defaultReviewSessionDependencies(
     gitlabHostConfigured: (glab, host, env) => gitlabHostConfigured(glab, host, env),
     tools: () => discoverReviewTools({ home: homedir(), dataDir, uid, pathEnv: process.env.PATH, extraRoots: extraRoots(), securityPolicy: securityPolicy() }),
     verifyCommand: (command, pathEnv = process.env.PATH) => {
-      const grants = sessionWritableGrants();
+      const sources = sessionWritableSources();
       try {
-        verifySpawnedCommand(command, pathEnv, sessionWritableRoots(homedir(), dataDir, extraRoots(grants)), uid, undefined, codexProtection(), securityPolicy());
+        verifySpawnedCommand(command, pathEnv, sessionWritableRoots(homedir(), dataDir, extraRoots(sources)), uid, undefined, codexProtection(), securityPolicy());
       } catch (error) {
         // Name the grant that makes the reviewer session-writable and how to withdraw it (#4122).
         // Roots no configured grant names can only be avoided by moving the reviewer.
-        throw explainSessionWritableRefusal(error, grants,
+        throw explainSessionWritableRefusal(error, configuredSessionWritableGrants(sources),
           "install the reviewer where no session can write and set its agent's command to that absolute path",
           sessionWritableRoots(homedir(), dataDir, hostProviderHomes()));
       }

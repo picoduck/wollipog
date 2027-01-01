@@ -1,11 +1,12 @@
 import { isOrchestratorLaunch } from "@wollipog/protocol";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
+import { SESSION_HOME_VARIABLES, type WritableSession } from "./review-trust.js";
 import type { SessionMeta } from "./session-store.js";
 
-/** The stored facts that decide what a session's managed-worktree guard protects. */
-export type GuardedSession = Pick<SessionMeta,
-  "sessionId" | "createdAt" | "repoPath" | "context" | "worktrees" | "worktreePath" | "worktreeBranch" |
-  "orchestrator" | "config">;
+/** The stored facts that decide what a session's managed-worktree guard protects, and which
+ * directories and provider homes the session can write. */
+export type GuardedSession = WritableSession & Pick<SessionMeta,
+  "createdAt" | "context" | "worktrees" | "worktreeBranch" | "orchestrator" | "config">;
 
 interface InventoryEntry {
   session: GuardedSession;
@@ -14,11 +15,17 @@ interface InventoryEntry {
   protections: ManagedWorktreeProtection[] | null;
 }
 
-/** Keeps only what identifies a worktree: setup, port and hook state can be large and decides nothing. */
+/** Keeps only what identifies a worktree or names a writable directory: setup, port and hook state can
+ * be large and decides nothing, and no other environment value belongs in a long-lived copy. */
 function guardedSession(meta: SessionMeta): GuardedSession {
-  const { sessionId, createdAt, repoPath, context, worktreePath, worktreeBranch, orchestrator } = meta;
+  const { sessionId, createdAt, repoPath, context, worktreePath, worktreeBranch, orchestrator, workspaceId,
+    providerCredentialHome, providerConversationHome, pendingProviderCredentialHome, adoptedProviderState } = meta;
   return {
-    sessionId, createdAt, repoPath, context, worktreePath, worktreeBranch, orchestrator,
+    sessionId, createdAt, repoPath, context, worktreePath, worktreeBranch, orchestrator, workspaceId,
+    providerCredentialHome, providerConversationHome, pendingProviderCredentialHome,
+    adoptedProviderState: adoptedProviderState && { sessionDir: adoptedProviderState.sessionDir },
+    env: Object.fromEntries(SESSION_HOME_VARIABLES.flatMap((name) =>
+      meta.env?.[name] === undefined ? [] : [[name, meta.env[name]]])),
     config: { permissionMode: meta.config?.permissionMode },
     worktrees: meta.worktrees?.map(({ id, path, branch, source, reusedInPlace }) =>
       ({ id, path, branch, source, reusedInPlace })),
@@ -33,9 +40,9 @@ function attributionReadsFilesystem(session: GuardedSession): boolean {
 }
 
 /**
- * What every stored session contributes to the managed-worktree guards, and which sessions have a
- * worktree at all, kept in step with the store instead of rescanning it for each protection change or
- * pull request reconciliation (#5371).
+ * What every stored session contributes to the managed-worktree guards, which sessions have a worktree
+ * at all, and what each can write, kept in step with the store instead of rescanning it for each
+ * protection change, pull request reconciliation or launch (#5371).
  *
  * The runner holds the data-directory lease, so its own store is the only writer, and the store
  * reports each metadata write and each removed session. A session stays until its files are gone: a
@@ -105,6 +112,11 @@ export class WorktreeGuardInventory {
   sessionsWithWorktrees(): GuardedSession[] {
     return this.oldestFirst().map((entry) => entry.session)
       .filter((session) => session.worktreePath != null || (session.worktrees?.length ?? 0) > 0);
+  }
+
+  /** Every stored session, oldest first, deleted ones included until their files are gone. */
+  sessions(): GuardedSession[] {
+    return this.oldestFirst().map((entry) => entry.session);
   }
 
   /** Session ids break ties, so the order never depends on how the inventory was built. */

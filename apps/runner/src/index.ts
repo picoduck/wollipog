@@ -3,8 +3,7 @@ import { runAdministration } from "./remote-administration.js";
 import { projectMemoryAgentVersion } from "./project-memory.js";
 import { assertLegacyReviewsDrained, retiredReviewReceipt } from "./retired-review-jobs.js";
 import { reviewRetirementPeerRefusal, projectProviderAccountReadinessForPeer } from "@wollipog/protocol";
-import { configuredSessionWritableGrants } from "./review-trust.js";
-import { configuredCodexHomes } from "./review-trust.js";
+import { configuredCodexHomes, type SessionWritableSources } from "./review-trust.js";
 import { reviewerInstallations } from "./reviewer-installations.js";
 import { ReviewWriterRegistry } from "./review-writers.js";
 import { ProviderProcessOwnership } from "./provider-process-ownership.js";
@@ -2231,20 +2230,20 @@ function recoverStaleSessionCommands(): void {
 sessions.setSend(sendUp);
 // Shared trusted-tool roots for review sessions, with the configuration that grants each. A removed
 // Workspace's directory grants stay with the sessions that ran there (#4123).
-const sessionWritableGrants = () => configuredSessionWritableGrants({
+const sessionWritableSources = (): SessionWritableSources => ({
   workspaces: config.workspaces, providerAccounts: config.providerAccounts, agents: config.agents,
   removedWorkspaces: workspaceRemovals.entries(),
-  sessions: store.listSessions(), hostEnv: process.env,
+  sessions: sessions.writableSessions(), hostEnv: process.env,
 });
 sessions.setCodexHomes(() => configuredCodexHomes(homedir(), {
   providerAccounts: config.providerAccounts, agents: config.agents,
-  sessions: store.listSessions(), hostEnv: process.env,
+  sessions: sessions.writableSessions(), hostEnv: process.env,
 }));
 const codexProtection = () => sessions.codexReviewerProtection();
 sessions.setReviewerInstallations(() => reviewerInstallations(agentsForControlPlane(),
   (agentId, driver) => runnerLocalAgentEnv(agentId, driver ?? "acp", { kind: "native" }).PATH ?? process.env.PATH));
 const reviewerSecurity = new ReviewerSecurity();
-const reviewDependencies = defaultReviewSessionDependencies(config.dataDir, log, sessionWritableGrants, agentsForControlPlane,
+const reviewDependencies = defaultReviewSessionDependencies(config.dataDir, log, sessionWritableSources, agentsForControlPlane,
   (agentId, driver) => runnerLocalAgentEnv(agentId, driver ?? "acp", { kind: "native" }).PATH ?? process.env.PATH,
   codexProtection, () => reviewerSecurity.policy);
 const reviewSnapshots = new ReviewSnapshotter(resolve(config.dataDir, "review-snapshots"), reviewDependencies.exec, log);

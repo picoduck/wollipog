@@ -170,6 +170,7 @@ import { makeDriver, type Driver } from "./drivers/factory.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import type { ClaudeGuardRefreshOutcome as ManagedWorktreeGuardRefreshOutcome } from "./hook-settings.js";
 import { WorktreeGuardInventory, type GuardedSession } from "./worktree-guard-inventory.js";
+import type { WritableSession } from "./review-trust.js";
 import type { AntigravitySuggestions } from "./antigravity-suggestion.js";
 import { conversationMessages, recentConversation } from "./conversation-excerpt.js";
 import {
@@ -2540,9 +2541,9 @@ export class SessionManager {
 
   private capacityRevision = 0;
   private capacityAuthority: RunnerCapacityState["authority"] = "runner_local";
-  /** What each stored session contributes to the worktree guards and which ones have a worktree, so an
-   * Orchestrator launch, a protection change and pull request reconciliation do not scan every
-   * retained meta.json (#5371). */
+  /** What each stored session contributes to the worktree guards, which ones have a worktree and what
+   * each can write, so a launch, a protection change and pull request reconciliation do not scan
+   * every retained meta.json (#5371). */
   private readonly worktreeGuardInventory = new WorktreeGuardInventory(
     (session) => this.managedWorktreeProtections(session));
 
@@ -2555,6 +2556,18 @@ export class SessionManager {
   private guardInventory(): WorktreeGuardInventory {
     if (!this.worktreeGuardInventory.seeded) this.worktreeGuardInventory.seed(this.store.listSessions());
     return this.worktreeGuardInventory;
+  }
+
+  /** What every stored session can write, for the trust checks and sandbox of a launch. A session that
+   * could not be read before is read again on every call, and one that still fails to read throws, as a
+   * scan of the store would: a launch must not go ahead without knowing that session's directories. */
+  writableSessions(): readonly WritableSession[] {
+    const inventory = this.guardInventory();
+    for (const id of this.store.sessionIdsMissingFrom((known) => inventory.has(known))) {
+      const meta = this.store.readMeta(id);
+      if (meta) inventory.recordWrite(meta);
+    }
+    return inventory.sessions();
   }
 
   private isSessionInFlight(sessionId: string): boolean {
