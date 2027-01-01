@@ -3,6 +3,7 @@ import { runnerSupportsProtocol, type RunnerView, type SessionView } from "@woll
 import { useApi } from "../api-context.js";
 import { sessionCommandRefusal } from "../session-command-permissions.js";
 import { Notice } from "./Notice.js";
+import { BusyButton } from "./ui/BusyButton.js";
 import { SESSION_NOTICE_RANK, type SessionNoticeContext, type SessionNoticeEntry } from "./SessionNoticeSlot.js";
 
 export function capacityWaitNotice(
@@ -45,9 +46,9 @@ function CapacityWaitNotice({ title, sessionId, waitId, trailing }: SessionNotic
   }
   return (
     <Notice tone={error ? "warning" : "info"} title={title} trailing={trailing} role={error ? "alert" : "status"}
-      actions={<button type="button" className="btn sm" disabled={busy} onClick={() => void runNow()}>
-        {busy ? "Starting…" : "Run Now"}
-      </button>}>
+      actions={<BusyButton className="btn sm" busy={busy} progress="Starting the session…" onClick={() => void runNow()}>
+        Run Now
+      </BusyButton>}>
       <p>{error ?? "Run this session over capacity once without changing the machine’s limits."}</p>
     </Notice>
   );

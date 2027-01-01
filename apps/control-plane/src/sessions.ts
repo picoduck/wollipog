@@ -9698,7 +9698,7 @@ export class SessionsService {
   async runSessionNow(sessionId: string, waitId: string): Promise<ServiceResult<{ sessionId: string }>> {
     const session = this.db.getSession(sessionId);
     if (!session) return fail("session not found", 404);
-    const unsupported = this.capabilityFailure(session.runnerId, "sessionCapacityOverride", "Run Now");
+    const unsupported = this.capabilityFailure(session.runnerId, "sessionCapacityOverride", "session capacity overrides");
     if (unsupported) return unsupported;
     if (session.status !== "queued" || session.archived || session.capacityWait?.waitId !== waitId) {
       return fail("This session is no longer waiting for the same capacity.", 409);
