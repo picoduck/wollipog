@@ -11,7 +11,7 @@
  */
 import { closeSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   resolveAgentEnvironmentValue, type RunnerConfigAgent, type RunnerConfigWorkspace, type RunnerProviderAccount,
 } from "./config.js";
@@ -60,8 +60,9 @@ export function sessionWritableRoots(
     ...extra,
   ];
   return [...new Set(roots.flatMap((root) => {
-    // Native: one call per root instead of an lstat of each of its ancestors (#5371).
-    try { return [root, realpathSync.native(root)]; } catch { return [root]; }
+    // Native: one call per root instead of an lstat of each of its ancestors (#5371). Like every reader
+    // of a grant, and unlike the native call, drop `.` and `..` before following links.
+    try { return [root, realpathSync.native(resolve(root))]; } catch { return [root]; }
   }))];
 }
 

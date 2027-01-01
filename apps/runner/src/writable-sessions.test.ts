@@ -5,7 +5,8 @@
  */
 
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -49,19 +50,38 @@ function harness(t: TestContext, sessions: SessionMeta[]) {
   /** The step of every launch that decides its sandbox. */
   const launch = () => (manager as unknown as { resolveIsolation(...args: unknown[]): Promise<unknown> })
     .resolveIsolation({ mode: "provider" }, { kind: "native" }, {}, { env: {} });
+  /** Count the listings of the store's directory during `work`, each failing while `fails` says so. */
+  const countListings = async (work: () => unknown, fails: () => boolean = () => false) => {
+    const list = fs.readdirSync as (...args: unknown[]) => unknown;
+    let count = 0;
+    const mock = t.mock.method(fs, "readdirSync", (...args: unknown[]) => {
+      if (args[0] === storeRoot) {
+        count++;
+        if (fails()) throw Object.assign(new Error("too many open files"), { code: "EMFILE" });
+      }
+      return list(...args);
+    });
+    syncBuiltinESMExports();
+    try {
+      await work();
+    } finally {
+      mock.mock.restore();
+      syncBuiltinESMExports();
+    }
+    return count;
+  };
   const assertFresh = (message: string) => assert.deepEqual(
     answers(manager.writableSessions()), answers(new SessionStore(storeRoot).listSessions()), message);
-  return { storeRoot, store, manager, launch, protectedHomes, assertFresh };
+  return { storeRoot, store, manager, launch, protectedHomes, countListings, assertFresh };
 }
 
-test("a launch reads no stored session and protects the homes a fresh scan names", async (t) => {
+test("a launch neither lists nor reads the stored sessions, and protects the homes a fresh scan names", async (t) => {
   const h = harness(t, Array.from({ length: 40 }, (_, i) =>
     meta(`s_${i}`, { createdAt: 1000 + i, providerCredentialHome: `/accounts/${i % 3}` })));
   await h.launch();
   const scans = t.mock.method(h.store, "listSessions");
   const reads = t.mock.method(h.store, "readMeta");
-  await Promise.all([h.launch(), h.launch(), h.launch()]);
-  h.manager.writableSessions();
+  assert.equal(await h.countListings(() => Promise.all([h.launch(), h.launch(), h.launch()])), 0);
   assert.equal(scans.mock.callCount(), 0);
   assert.equal(reads.mock.callCount(), 0);
   const expected = ["/home/operator/.codex", "/accounts/0", "/accounts/1", "/accounts/2"];
@@ -117,6 +137,35 @@ test("a session that could not be read at first counts as soon as it can be", (t
   writeFileSync(file, stored);
   assert.ok(answers(h.manager.writableSessions()).homes.includes("/accounts/late"));
   h.assertFresh("read again");
+  const reads = t.mock.method(h.store, "readMeta");
+  h.manager.writableSessions();
+  assert.equal(reads.mock.callCount(), 0, "and is not read for it again");
+});
+
+test("a session that could not be read when startup filled the inventory again still comes back", (t) => {
+  const h = harness(t, [meta("s_ok"), meta("s_late", { createdAt: 2000, providerCredentialHome: "/accounts/late" })]);
+  const file = join(h.storeRoot, "s_late", "meta.json");
+  const stored = JSON.stringify(new SessionStore(h.storeRoot).readMeta("s_late"));
+  assert.equal(h.manager.writableSessions().length, 2);
+  writeFileSync(file, "{");
+  h.manager.reconcileStore();
+  assert.deepEqual(h.manager.writableSessions().map((session) => session.sessionId), ["s_ok"]);
+  writeFileSync(file, stored);
+  assert.ok(answers(h.manager.writableSessions()).homes.includes("/accounts/late"));
+  h.assertFresh("read again");
+});
+
+test("sessions count as soon as the store can be listed, when it could not be at first", async (t) => {
+  const h = harness(t, [meta("s_a", { providerCredentialHome: "/accounts/a" })]);
+  let failing = true;
+  await h.countListings(() => {
+    assert.deepEqual(h.manager.writableSessions(), []);
+    h.store.create(meta("s_b", { createdAt: 2000, providerCredentialHome: "/accounts/b" }));
+    assert.deepEqual(h.manager.writableSessions().map((session) => session.sessionId), ["s_b"]);
+    failing = false;
+    assert.deepEqual(h.manager.writableSessions().map((session) => session.sessionId), ["s_a", "s_b"]);
+  }, () => failing);
+  h.assertFresh("listed");
 });
 
 test("a launch fails while a session's directories cannot be known", async (t) => {

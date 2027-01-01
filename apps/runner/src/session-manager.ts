@@ -2563,7 +2563,7 @@ export class SessionManager {
    * scan of the store would: a launch must not go ahead without knowing that session's directories. */
   writableSessions(): readonly WritableSession[] {
     const inventory = this.guardInventory();
-    for (const id of this.store.sessionIdsMissingFrom((known) => inventory.has(known))) {
+    for (const id of inventory.unreadSessions((known) => this.store.sessionIdsMissingFrom(known))) {
       const meta = this.store.readMeta(id);
       if (meta) inventory.recordWrite(meta);
     }
@@ -7279,7 +7279,7 @@ export class SessionManager {
       // This only names the sessions to look at: each is read again before anything is decided. One
       // that could not be read when the inventory was seeded, and is not written since, is retried here.
       const inventory = this.guardInventory();
-      for (const id of this.store.sessionIdsMissingFrom((known) => inventory.has(known))) {
+      for (const id of inventory.unreadSessions((known) => this.store.sessionIdsMissingFrom(known))) {
         try {
           const meta = this.store.readMeta(id);
           if (meta) inventory.recordWrite(meta);

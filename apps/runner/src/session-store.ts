@@ -4921,12 +4921,17 @@ export class SessionStore {
   }
 
   private sessionDirectoryIds(): string[] {
+    return this.listSessionDirectoryIds() ?? [];
+  }
+
+  /** Null when the store's directory could not be listed. */
+  private listSessionDirectoryIds(): string[] | null {
     try {
       return readdirSync(this.root, { withFileTypes: true })
         .filter((d) => d.isDirectory() && !d.name.startsWith("."))
         .map((d) => d.name);
     } catch {
-      return [];
+      return null;
     }
   }
 
@@ -4946,11 +4951,11 @@ export class SessionStore {
     return out.sort((a, b) => a.createdAt - b.createdAt);
   }
 
-  /** The ids stored here that `known` does not name, without reading any session. A session whose
-   * metadata could not be read is left out of a listing; a listing kept in memory gets it back by
-   * reading these. */
-  sessionIdsMissingFrom(known: (sessionId: string) => boolean): string[] {
-    return this.sessionDirectoryIds().filter((id) => !known(id));
+  /** The ids stored here that `known` does not name, without reading any session, or null when they
+   * could not be listed. A session whose metadata could not be read is left out of a listing; a
+   * listing kept in memory gets it back by reading these. */
+  sessionIdsMissingFrom(known: (sessionId: string) => boolean): string[] | null {
+    return this.listSessionDirectoryIds()?.filter((id) => !known(id)) ?? null;
   }
 
   /** Remove legacy launch environments before any writers start, under the runner data-dir lease.

@@ -13,7 +13,7 @@ import { SessionStore } from "../src/session-store.js";
 // it records the provider as a writer. Before it runs Git, a forge CLI or a reviewer outside a sandbox,
 // it works out every directory a session can write. This times those steps over a large synthetic
 // inventory, with a metadata cache that holds the store and with one that does not, and counts
-// whole-store scans and metadata reads (#5371).
+// whole-store scans, listings of the store's directory and metadata reads (#5371).
 //
 // Usage: node --import tsx apps/runner/scripts/session-launch-scan-benchmark.ts
 //   [--sessions 5000] [--worktree-every 25]
@@ -62,7 +62,7 @@ const median = (values: number[]) => values.sort((a, b) => a - b)[Math.floor(val
 /** The two private steps of a launch that read the Codex homes. */
 interface LaunchSteps {
   resolveIsolation(policy: object, context: object, deps: object, state: object): unknown;
-  beginProviderReviewWriter(meta: object, isolation: object): unknown;
+  beginProviderReviewWriter(meta: object, isolation: object, home: string): unknown;
 }
 
 async function measure(metaCacheEntries?: number) {
@@ -75,7 +75,10 @@ async function measure(metaCacheEntries?: number) {
     manager = new SessionManager(() => {}, () => {}, store, "benchmark", undefined, undefined, join(root, "data"));
     const sessions = () => manager!.writableSessions();
     const removedWorkspaces = [{ id: "removed", additionalDirectoryGrants: [join(root, "granted")] }];
-    const codexHomes = () => configuredCodexHomes(root, { sessions: sessions() });
+    // Without an installation here, recording the writer would stop before it reads the homes.
+    mkdirSync(join(root, ".codex", "packages"), { recursive: true });
+    let homeLookups = 0;
+    const codexHomes = () => { homeLookups++; return configuredCodexHomes(root, { sessions: sessions() }); };
     const writable = () => ({ removedWorkspaces, sessions: sessions() });
     manager.setCodexHomes(codexHomes);
     let protectedHomes: readonly string[] = [];
@@ -87,7 +90,7 @@ async function measure(metaCacheEntries?: number) {
     const steps = manager as unknown as LaunchSteps;
     const launch = () => {
       steps.resolveIsolation({ mode: "provider" }, { kind: "native" }, {}, { env: {} });
-      steps.beginProviderReviewWriter({ sessionId: "s_launching", context: { kind: "native" } }, { backend: "bwrap" });
+      steps.beginProviderReviewWriter({ sessionId: "s_launching", context: { kind: "native" } }, { backend: "bwrap" }, root);
     };
     const trust = defaultReviewSessionDependencies(join(root, "data"), () => {}, writable);
     const verdicts: unknown[] = [];
@@ -100,11 +103,14 @@ async function measure(metaCacheEntries?: number) {
     const reviewLaunch = () => { check("git"); launch(); };
     // Not a launch: each agent update the runner sends checks the review tools and both reviewers.
     const agentUpdate = () => check("git", process.execPath);
-    const counts = { scans: 0, reads: 0 };
+    const counts = { scans: 0, listings: 0, reads: 0 };
     const { listSessions, readMeta } = store;
+    const directories = store as unknown as { listSessionDirectoryIds(): string[] | null };
+    const { listSessionDirectoryIds } = directories;
     const timed = (step: () => void) => {
       step(); // The first pass fills the caches; the timed ones are the steady state.
-      counts.scans = counts.reads = 0;
+      counts.scans = counts.listings = counts.reads = 0;
+      directories.listSessionDirectoryIds = () => { counts.listings++; return listSessionDirectoryIds.call(store); };
       store.listSessions = () => { counts.scans++; return listSessions.call(store); };
       store.readMeta = (id) => { counts.reads++; return readMeta.call(store, id); };
       const passMs: number[] = [];
@@ -115,9 +121,13 @@ async function measure(metaCacheEntries?: number) {
       }
       store.listSessions = listSessions;
       store.readMeta = readMeta;
+      directories.listSessionDirectoryIds = listSessionDirectoryIds;
       return { p50Ms: Number(median(passMs).toFixed(2)), maxMs: Number(Math.max(...passMs).toFixed(2)),
-        scans: counts.scans / PASSES, reads: counts.reads / PASSES };
+        scans: counts.scans / PASSES, listings: counts.listings / PASSES, reads: counts.reads / PASSES };
     };
+    homeLookups = 0;
+    launch();
+    assert.equal(homeLookups, 2, "a launch makes both lookups");
     const result = { launch: timed(launch), reviewLaunch: timed(reviewLaunch), agentUpdate: timed(agentUpdate) };
     // Both answers must be what a fresh scan of the files says.
     const stored = new SessionStore(join(root, "sessions")).listSessions();

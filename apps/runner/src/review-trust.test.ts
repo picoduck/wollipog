@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { chmodSync, chownSync, lchownSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
   configuredSessionWritableGrants, configuredSessionWritablePaths, explainSessionWritableRefusal, homeWritableRoots, sessionWritableRoots, trustedPath,
 } from "./review-trust.js";
@@ -130,6 +130,10 @@ test("a writable directory named through a link covers the directory it leads to
   const roots = (extra: string[]) => sessionWritableRoots("/home/operator", "/state", extra, [])
     .filter((path) => path.startsWith(`${root}/`));
   assert.deepEqual(roots([link, missing]), [link, target, missing]);
+  // Every reader of a grant drops `..` before it follows links, whether or not `gone` exists.
+  const indirect = `${root}/gone/../link`;
+  assert.equal(realpathSync(resolve(indirect)), target);
+  assert.deepEqual(roots([indirect]), [indirect, target]);
   // Read at each use: a link repointed since the last check counts as it is now.
   rmSync(link);
   symlinkSync(root, link);

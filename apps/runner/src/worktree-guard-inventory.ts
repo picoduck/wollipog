@@ -50,6 +50,8 @@ function attributionReadsFilesystem(session: GuardedSession): boolean {
  */
 export class WorktreeGuardInventory {
   private entries: Map<string, InventoryEntry> | null = null;
+  /** Stored sessions that could not be read into `entries` yet. Null until the store was listed. */
+  private unread: Set<string> | null = null;
 
   constructor(private readonly protectionsOf: (session: GuardedSession) => ManagedWorktreeProtection[]) {}
 
@@ -57,13 +59,22 @@ export class WorktreeGuardInventory {
     return this.entries !== null;
   }
 
-  has(sessionId: string): boolean {
-    return this.entries?.has(sessionId) ?? false;
+  /** The stored sessions that could not be read when this was filled, and were not written since: the
+   * caller reads each again and records it. `missingFrom` lists the store once, because the store
+   * reports every later write and removal; a listing that fails is made again on the next call. */
+  unreadSessions(missingFrom: (known: (sessionId: string) => boolean) => string[] | null): string[] {
+    if (!this.unread) {
+      const missing = missingFrom((sessionId) => this.entries?.has(sessionId) ?? false);
+      if (!missing) return [];
+      this.unread = new Set(missing);
+    }
+    return [...this.unread];
   }
 
   /** Adopt one whole-store scan. The caller must not yield between the scan and this call. */
   seed(sessions: readonly SessionMeta[]): void {
     this.entries = new Map();
+    this.unread = null;
     for (const meta of sessions) this.recordWrite(meta);
   }
 
@@ -79,10 +90,12 @@ export class WorktreeGuardInventory {
       /* derived again, and reported, by the next refresh */
     }
     this.entries.set(meta.sessionId, entry);
+    this.unread?.delete(meta.sessionId);
   }
 
   recordRemoval(sessionId: string): void {
     this.entries?.delete(sessionId);
+    this.unread?.delete(sessionId);
   }
 
   /** Every protected worktree once, oldest session first. The oldest session naming a worktree decides
