@@ -2139,7 +2139,7 @@ export class SessionManager {
   private activeTurnLimit: number;
   private readonly activeTurnLimitConfigured: boolean;
   private readonly idleProcessPolicy: "retain" | "park_when_needed";
-  private readonly activeTurnWaiters = new Map<string, AdmissionRequest & { waitId: string }>();
+  private readonly activeTurnWaiters = new Map<string, AdmissionRequest & { waitId?: string }>();
   /** Carry a manual admission through the next turn gate only. A stopped launch or a
    * cancelled turn must never lend its override to another wait. */
   private readonly runNextTurn = new Set<string>();
@@ -10642,7 +10642,8 @@ export class SessionManager {
       this.emitStatus(spec.sessionId, "idle");
       durable?.completed();
     }
-    this.activatePreLaunchQueue(spec.sessionId);
+    // The first drain can synchronously transfer the FIFO to a replacement provider.
+    if (this.launchIsCurrent(spec.sessionId, launchGeneration)) this.activatePreLaunchQueue(spec.sessionId);
     // The replaced conversation's finished results reach the new one through the ordinary managed
     // continuation, queued behind the prompts the restart carried (#1779).
     if (restartBackground?.delivering.length) this.scheduleBackgroundContinuation(spec.sessionId);
@@ -11252,11 +11253,15 @@ export class SessionManager {
       this.reportCapacity();
       return true;
     }
-    if (!this.activeTurnWaiters.has(sessionId)) {
-      const waitId = randomUUID();
+    // A wait can begin while disconnected. Publish its identity on the first retry
+    // after negotiating Run Now, then keep that identity stable for the entire wait.
+    const waiter = this.activeTurnWaiters.get(sessionId);
+    const canOverride = runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "sessionCapacityOverride");
+    if (!waiter || (canOverride && !waiter.waitId)) {
+      const waitId = canOverride ? randomUUID() : undefined;
       this.activeTurnWaiters.set(sessionId, { ...request, waitId });
       const blocker = this.activeTurnBlocker(request);
-      if (runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "sessionCapacityOverride")) blocker.waitId = waitId;
+      if (waitId) blocker.waitId = waitId;
       this.emitStatus(sessionId, "queued", blocker.description, undefined, blocker);
       this.reportCapacity();
     }
@@ -15941,6 +15946,7 @@ export class SessionManager {
     else this.preLaunchQueues.delete(sessionId);
     this.cancelQueued(removed, "queued command was canceled");
     if (retained.length !== before) {
+      if (fromPreLaunch && !retained.length && !entry?.queue.length) this.runNextTurn.delete(sessionId);
       if (entry && !fromPreLaunch && retained.length === 0 && !entry.running && this.cancelActiveTurnWait(sessionId) &&
           this.store.readMeta(sessionId)?.status === "queued") {
         this.emitStatus(sessionId, "idle");
@@ -18009,6 +18015,13 @@ export class SessionManager {
     return promise;
   }
 
+  /** These handoffs keep both the resident admission and the pending work. Retire
+   * the old provider's waiter, carrying the one-shot exception only with its FIFO. */
+  private detachForReplacement(sessionId: string, entry: ActiveSession): void {
+    const carry = this.runNextTurn.has(sessionId) && this.preLaunchQueues.get(sessionId)?.length;
+    if (this.deleteActiveSession(sessionId, entry, false, false) && carry) this.runNextTurn.add(sessionId);
+  }
+
   /** Replace one idle persistent provider with a fresh process while preserving the exact
    * conversation, admission slot, cross-process lock, and FIFO. Account switching and accepted
    * external credential changes must cross this same lifecycle boundary: neither path may expose
@@ -18047,7 +18060,7 @@ export class SessionManager {
     this.preLaunchAdmissionGenerations.set(sessionId, launchGeneration);
     const queued = entry?.queue.splice(0);
     if (queued?.length) this.preLaunchQueues.set(sessionId, queued);
-    if (entry) this.deleteActiveSession(sessionId, entry, false, false);
+    if (entry) this.detachForReplacement(sessionId, entry);
     this.emitQueue(sessionId);
     let launched = false;
     let preserveLockForQueue = false;
@@ -19149,7 +19162,7 @@ export class SessionManager {
     }
     // Keep the cached inventory resident until the exact closing-process fence is installed below;
     // otherwise releaseActiveTurn() can publish a transient parked count for a live process.
-    this.deleteActiveSession(sessionId, entry, false, false);
+    this.detachForReplacement(sessionId, entry);
     this.emitQueue(sessionId);
     let launched = false;
     let preserveRebindLockForQueue = false;

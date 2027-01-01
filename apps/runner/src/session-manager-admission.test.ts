@@ -746,6 +746,62 @@ test("cancelling an active-turn lock collision clears its retained failed-attemp
   }
 });
 
+test("Run Now becomes available for an active-turn wait that began while disconnected", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-offline-turn-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  store.create(meta("waiting"));
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, root, 1);
+  t.after(() => manager.shutdownAll());
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const gate = manager as any;
+  const connected = gate.controlPlaneProtocolVersion;
+  gate.controlPlaneProtocolVersion = () => null;
+  assert.ok(gate.acquireActiveTurn("busy"));
+  assert.equal(gate.acquireActiveTurn("waiting"), false);
+  gate.controlPlaneProtocolVersion = connected;
+  assert.equal(gate.acquireActiveTurn("waiting"), false);
+  const wait = gate.snapshot(store.readMeta("waiting")).capacityWait;
+  assert.ok(wait.waitId);
+  assert.equal(wait.kind, "active_turn_capacity");
+  assert.equal(gate.acquireActiveTurn("waiting"), false);
+  assert.equal(store.readMeta("waiting")?.capacityWait?.waitId, wait.waitId);
+});
+
+test("Run Now follows the queued prompt through a project memory relaunch", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-run-rebind-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  const prompts: string[] = [];
+  let launches = 0;
+  const factory = () => ({
+    pid: ++launches, initialize: async () => {}, newSession: async () => {}, loadSession: async () => {},
+    prompt: async (text: string) => { prompts.push(text); return "end_turn" as const; },
+    cancel: () => {}, dispose: () => {}, setConfig: () => {}, resolvePermission: () => false,
+    agentSessionId: () => "memory-conversation",
+  });
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, root, 1);
+  t.after(() => manager.shutdownAll());
+  const request = { sessionId: "busy", agentId: "claude", weight: 1 };
+  assert.ok(new BoxAdmission(root, 1).acquire(request));
+  assert.ok(new BoxAdmission(join(root, "active-turns"), 1).acquire(request));
+  const ready = Promise.withResolvers<boolean>();
+  const start = manager.start({ ...launchSpec(root, "waiting"), agentVersion: "2.1.284" }, "first", undefined, undefined, ready.resolve);
+  assert.ok(await ready.promise);
+  const waitId = store.readMeta("waiting")?.capacityWait?.waitId;
+  assert.ok(waitId);
+  // The launch captured its memory policy before admission. Change it while still queued.
+  manager.setProjectMemory("waiting", { projectId: "project", sharing: "shared" });
+  assert.ok(manager.runSessionNow("waiting", waitId));
+  assert.ok(await start);
+  for (let i = 0; i < 100 && !prompts.length; i++) {
+    if (store.readMeta("waiting")?.capacityWait?.kind === "active_turn_capacity") break;
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+  assert.equal(launches, 2);
+  assert.deepEqual(prompts, ["first"]);
+});
+
 test("Run Now dispatches just one prompt from an active-turn wait and preserves the next wait", async (t) => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-run-turn-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
