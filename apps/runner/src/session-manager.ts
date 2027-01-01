@@ -2139,7 +2139,10 @@ export class SessionManager {
   private activeTurnLimit: number;
   private readonly activeTurnLimitConfigured: boolean;
   private readonly idleProcessPolicy: "retain" | "park_when_needed";
-  private readonly activeTurnWaiters = new Map<string, AdmissionRequest>();
+  private readonly activeTurnWaiters = new Map<string, AdmissionRequest & { waitId?: string; promptId?: string }>();
+  /** Bind Run Now to one prompt. During provider startup it may still be held by the
+   * launch caller, so an empty live queue doesn't mean the prompt was cancelled. */
+  private readonly runNowPromptIds = new Map<string, string>();
   /** The queue hold last published for each session (#1651), kept apart from the active entry so
    * a replacement provider still clears the hold its predecessor reported. */
   private readonly publishedQueueHolds = new Map<string, SessionQueueHoldView>();
@@ -2219,7 +2222,8 @@ export class SessionManager {
   private readonly admitted = new Set<string>();
   private readonly mediaReviewAdmissions = new Map<string,string>();
   private readonly admissionQueue: Array<{
-    request: AdmissionRequest;
+    request: AdmissionRequest & { waitId: string };
+    initialPromptId?: string;
     bypasses: number;
     resolve: (admitted: boolean) => void;
   }> = [];
@@ -5264,6 +5268,7 @@ export class SessionManager {
       }
       // Only the provider process that answered `unconfirmed` can carry that stop out late (#1849).
       this.unconfirmedJobStops.delete(sessionId);
+      this.runNowPromptIds.delete(sessionId);
       this.cancelActiveTurnWait(sessionId);
       this.releaseActiveTurn(sessionId);
       if (refreshCapacityInventory) this.refreshCapacityInventorySession(sessionId);
@@ -10523,7 +10528,8 @@ export class SessionManager {
     // acquireAdmission makes the immediate admit-or-queue decision synchronously. Publish
     // materialization after that durable decision but before waiting for capacity or constructing
     // a provider, so an initial Native TUI can open even while the structured driver is queued.
-    const admission = this.acquireAdmission(spec.sessionId);
+    const initialPromptId = initialPrompt || initialImages?.length ? durable?.commandId ?? randomUUID() : undefined;
+    const admission = this.acquireAdmission(spec.sessionId, { initialPromptId });
     reportMaterialized(true);
     if (!(await admission)) {
       const superseded = this.launchWasSuperseded(spec.sessionId, launchGeneration);
@@ -10619,7 +10625,7 @@ export class SessionManager {
     }
     if (!this.launchIsCurrent(spec.sessionId, launchGeneration)) return false;
     const carriedQueue = this.preLaunchQueues.get(spec.sessionId);
-    if ((initialPrompt || (initialImages && initialImages.length)) && carriedQueue?.length &&
+    if (initialPromptId && carriedQueue?.length &&
         !this.queueCanAccept(carriedQueue, initialPrompt ?? "", initialImages ?? [])) {
       // The prompts queued before this launch were accepted first; a full FIFO refuses the new one
       // rather than evicting one of them (#1779).
@@ -10627,11 +10633,13 @@ export class SessionManager {
       this.emitEvent(spec.sessionId, { kind: "error", message: "prompt queue is full; this message was not sent" });
       this.emitStatus(spec.sessionId, "idle");
       durable?.failed("prompt queue is full", "QUEUE_FULL");
-    } else if (initialPrompt || (initialImages && initialImages.length)) {
+      this.runNowPromptIds.delete(spec.sessionId);
+    } else if (initialPromptId) {
       if (priorResumeId) this.handoffResumeLockToTurn(spec.sessionId, launchGeneration);
       // An automation's launch gets no suggestion until a person writes, so any other launch is a person's.
       if (!this.prompt(spec.sessionId, initialPrompt ?? "", initialImages ?? [], undefined, undefined, durable,
-        false, undefined, false, undefined, undefined, this.personPromptId(durable), false, true)) {
+        false, undefined, false, undefined, undefined, this.personPromptId(initialPromptId), false, true)) {
+        this.runNowPromptIds.delete(spec.sessionId);
         return false;
       }
     } else {
@@ -10639,7 +10647,8 @@ export class SessionManager {
       this.emitStatus(spec.sessionId, "idle");
       durable?.completed();
     }
-    this.activatePreLaunchQueue(spec.sessionId);
+    // The first drain can synchronously transfer the FIFO to a replacement provider.
+    if (this.launchIsCurrent(spec.sessionId, launchGeneration)) this.activatePreLaunchQueue(spec.sessionId);
     // The replaced conversation's finished results reach the new one through the ordinary managed
     // continuation, queued behind the prompts the restart carried (#1779).
     if (restartBackground?.delivering.length) this.scheduleBackgroundContinuation(spec.sessionId);
@@ -11044,13 +11053,16 @@ export class SessionManager {
     return this.latestLaunchGenerations.get(sessionId) ?? 0;
   }
 
-  private acquireAdmission(sessionId: string, { wait = true } = {}): Promise<boolean> {
+  private acquireAdmission(
+    sessionId: string,
+    { wait = true, initialPromptId }: { wait?: boolean; initialPromptId?: string } = {},
+  ): Promise<boolean> {
     if (this.admitted.has(sessionId)) return Promise.resolve(true);
     // Review sessions take no runner slot and count against no agent limit (#3368).
     if (this.isReviewSession(sessionId)) return Promise.resolve(true);
     // A restarted start command supersedes an older not-yet-admitted request for this session.
     this.cancelAdmissionWait(sessionId);
-    const request = this.admissionRequest(sessionId);
+    const request = { ...this.admissionRequest(sessionId), waitId: randomUUID() };
     if (this.admissionQueue.length === 0 && this.boxAdmission.acquire(request)) {
       this.admitted.add(sessionId);
       this.admissionWaitReasons.delete(sessionId);
@@ -11061,14 +11073,19 @@ export class SessionManager {
       this.boxAdmission.clearFailure(sessionId);
       return Promise.resolve(false);
     }
-    const waiting = new Promise<boolean>((resolve) => this.admissionQueue.push({ request, bypasses: 0, resolve }));
+    const waiting = new Promise<boolean>((resolve) =>
+      this.admissionQueue.push({ request, initialPromptId, bypasses: 0, resolve }));
     this.emitAdmissionWait(request);
     this.drainAdmissionQueue();
     return waiting;
   }
 
-  private emitAdmissionWait(request: AdmissionRequest): void {
+  private emitAdmissionWait(request: AdmissionRequest & { waitId: string }): void {
     const blocker = this.capacityBlocker(request);
+    if (runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "sessionCapacityOverride") &&
+        (blocker.kind === "runner_capacity" || blocker.kind === "request_weight" || blocker.kind === "queue_order")) {
+      blocker.waitId = request.waitId;
+    }
     const serialized = JSON.stringify(blocker);
     if (this.admissionWaitReasons.get(request.sessionId) === serialized) return;
     this.admissionWaitReasons.set(request.sessionId, serialized);
@@ -11203,19 +11220,61 @@ export class SessionManager {
     };
   }
 
-  private acquireActiveTurn(sessionId: string): boolean {
-    if (this.activeTurnAdmitted.has(sessionId)) return true;
+  /** Take the selected wait out of order, without relaxing any other session's admission. */
+  runSessionNow(sessionId: string, waitId: string): boolean {
+    const meta = this.store.readMeta(sessionId);
+    if (!waitId || meta?.status !== "queued" || meta.capacityWait?.waitId !== waitId || this.shuttingDown) return false;
+    const turn = this.activeTurnWaiters.get(sessionId);
+    if (turn?.waitId === waitId) {
+      if (!turn.promptId || turn.promptId !== this.active.get(sessionId)?.queue[0]?.id ||
+          this.runNowPromptIds.get(sessionId) === turn.promptId) return false;
+      this.runNowPromptIds.set(sessionId, turn.promptId);
+      this.scheduleDrain(sessionId);
+      return true;
+    }
+    const index = this.admissionQueue.findIndex(({ request }) =>
+      request.sessionId === sessionId && request.waitId === waitId);
+    if (index < 0) return false;
+    const next = this.admissionQueue[index]!;
+    if (!this.boxAdmission.acquire(next.request, { overrideCapacity: true })) {
+      this.emitAdmissionWait(next.request);
+      return false;
+    }
+    this.admissionQueue.splice(index, 1);
+    this.admissionWaitReasons.delete(sessionId);
+    this.admitted.add(sessionId);
+    const promptId = next.initialPromptId ?? this.preLaunchQueues.get(sessionId)?.[0]?.id ??
+      this.recoveryQueues.get(sessionId)?.[0]?.id;
+    if (promptId) this.runNowPromptIds.set(sessionId, promptId);
+    next.resolve(true);
+    this.drainAdmissionQueue();
+    return true;
+  }
+
+  private acquireActiveTurn(sessionId: string, promptId?: string): boolean {
+    if (this.activeTurnAdmitted.has(sessionId)) {
+      this.runNowPromptIds.delete(sessionId);
+      return true;
+    }
     if (this.isReviewSession(sessionId)) return true;
     const request = this.activeTurnRequest(sessionId);
-    if (this.activeTurnAdmission.acquire(request)) {
+    const overrideCapacity = promptId !== undefined && this.runNowPromptIds.get(sessionId) === promptId;
+    if (this.activeTurnAdmission.acquire(request, { overrideCapacity })) {
+      this.runNowPromptIds.delete(sessionId);
       this.activeTurnWaiters.delete(sessionId);
       this.activeTurnAdmitted.add(sessionId);
       this.reportCapacity();
       return true;
     }
-    if (!this.activeTurnWaiters.has(sessionId)) {
-      this.activeTurnWaiters.set(sessionId, request);
+    // A wait can begin while disconnected. Publish its identity on the first retry
+    // after negotiating Run Now, then keep that identity stable for the entire wait.
+    const waiter = this.activeTurnWaiters.get(sessionId);
+    const canOverride = runnerSupportsProtocol(this.controlPlaneProtocolVersion(), "sessionCapacityOverride");
+    if (!waiter || waiter.promptId !== promptId || (canOverride && !waiter.waitId)) {
+      const waitId = canOverride ? randomUUID() : undefined;
+      this.activeTurnWaiters.set(sessionId, { ...request, waitId, promptId });
       const blocker = this.activeTurnBlocker(request);
+      if (waitId) blocker.waitId = waitId;
       this.emitStatus(sessionId, "queued", blocker.description, undefined, blocker);
       this.reportCapacity();
     }
@@ -11225,6 +11284,7 @@ export class SessionManager {
 
   private cancelActiveTurnWait(sessionId: string): boolean {
     if (!this.activeTurnWaiters.delete(sessionId)) return false;
+    this.runNowPromptIds.delete(sessionId);
     this.activeTurnAdmission.clearFailure(sessionId);
     if (this.activeTurnWaiters.size === 0 && this.activeTurnRetryTimer) {
       clearTimeout(this.activeTurnRetryTimer);
@@ -11415,6 +11475,7 @@ export class SessionManager {
   }
 
   private releaseAdmission(sessionId: string): void {
+    this.runNowPromptIds.delete(sessionId);
     if (!this.admitted.delete(sessionId)) return;
     this.boxAdmission.release(sessionId);
     this.drainAdmissionQueue();
@@ -13018,7 +13079,8 @@ export class SessionManager {
     // Release prompts admitted while the provider was starting. Deferred so the caller first
     // activates the pre-launch FIFO, whose ordinals precede anything admitted during startup.
     setImmediate(() => {
-      if (this.active.get(sessionId) === entry && entry.queue.length) this.scheduleDrain(sessionId);
+      if (this.active.get(sessionId) !== entry) return;
+      if (entry.queue.length) this.scheduleDrain(sessionId);
     });
     return true;
   }
@@ -13651,8 +13713,7 @@ export class SessionManager {
   }
 
   /** The id a person's prompt is queued under, which becomes its turn's id. */
-  private personPromptId(durable?: DurableCommandLifecycle): string {
-    const id = durable?.commandId ?? randomUUID();
+  private personPromptId(id: string = randomUUID()): string {
     this.personPrompts.add(id);
     if (this.personPrompts.size > 1_000) this.personPrompts.delete(this.personPrompts.values().next().value!);
     return id;
@@ -13660,7 +13721,7 @@ export class SessionManager {
 
   promptFromControlPlane(command: PromptSessionMessage, durable?: DurableCommandLifecycle): boolean {
     return this.prompt(command.sessionId, command.text, command.images, command.slashCommand, command.config,
-      durable, false, undefined, false, undefined, undefined, command.personMessage ? this.personPromptId(durable) : undefined,
+      durable, false, undefined, false, undefined, undefined, command.personMessage ? this.personPromptId(durable?.commandId) : undefined,
       Boolean(durable && (command.campaignContinuation || command.reviewContinuation)), false, false, command.promptOrigin);
   }
 
@@ -13871,8 +13932,10 @@ export class SessionManager {
     const currentGeneration = this.launchGenerations.get(sessionId);
     // A launch publishes its entry before its provider is ready. While its pre-admission FIFO (such
     // as the prompts a Restart carried, #1779) still waits, a new prompt joins that FIFO rather than
-    // the live queue, so it cannot start ahead of the prompts queued before it.
-    if ((!entry || (!launchInitialPrompt && !!this.preLaunchQueues.get(sessionId)?.length)) &&
+    // the live queue, so it cannot start ahead of the prompts queued before it. A Run Now
+    // launch also reserves first place for its selected prompt while the caller holds it.
+    const pendingLaunchWork = this.preLaunchQueues.get(sessionId)?.length || this.runNowPromptIds.has(sessionId);
+    if ((!entry || (!launchInitialPrompt && pendingLaunchWork)) &&
         currentGeneration !== undefined &&
         this.preLaunchAdmissionGenerations.get(sessionId) === currentGeneration) {
       const queue = this.preLaunchQueues.get(sessionId) ?? [];
@@ -15896,6 +15959,7 @@ export class SessionManager {
     else this.preLaunchQueues.delete(sessionId);
     this.cancelQueued(removed, "queued command was canceled");
     if (retained.length !== before) {
+      if (this.runNowPromptIds.get(sessionId) === promptId) this.runNowPromptIds.delete(sessionId);
       if (entry && !fromPreLaunch && retained.length === 0 && !entry.running && this.cancelActiveTurnWait(sessionId) &&
           this.store.readMeta(sessionId)?.status === "queued") {
         this.emitStatus(sessionId, "idle");
@@ -16210,11 +16274,12 @@ export class SessionManager {
     }
     const launchGeneration = this.beginLaunchGeneration(sessionId);
     if (resumeId) this.resumeLockGenerations.set(sessionId, launchGeneration);
+    const resumePromptId = queuedPromptId ?? durable?.commandId ?? randomUUID();
     if (queueBeforeLaunch) {
       this.preLaunchAdmissionGenerations.set(sessionId, launchGeneration);
       const queue = this.preLaunchQueues.get(sessionId) ?? [];
       this.insertQueuedPrompt(sessionId, queue, {
-        id: queuedPromptId ?? durable?.commandId ?? randomUUID(),
+        id: resumePromptId,
         ordinal: reservedOrdinal ?? this.nextQueueOrdinal(sessionId),
         text,
         images,
@@ -16234,11 +16299,13 @@ export class SessionManager {
       if (ownsPreLaunch) {
         this.preLaunchAdmissionGenerations.delete(sessionId);
       }
-      if (!launched && queueBeforeLaunch && ownsPreLaunch) {
-        this.rejectPreLaunchQueue(sessionId, "provider authentication retry failed before runner admission");
+      if (!launched && ownsPreLaunch) {
+        this.rejectPreLaunchQueue(sessionId, queueBeforeLaunch
+          ? "provider authentication retry failed before runner admission"
+          : "session resume failed before provider startup");
       }
     };
-    if (!(await this.acquireAdmission(sessionId))) {
+    if (!(await this.acquireAdmission(sessionId, { initialPromptId: queueBeforeLaunch ? undefined : resumePromptId }))) {
       const superseded = this.launchWasSuperseded(sessionId, launchGeneration);
       this.finishLaunchGeneration(sessionId, launchGeneration);
       if (superseded) {
@@ -16267,10 +16334,17 @@ export class SessionManager {
     let ok: boolean;
     let stillOwnsLaunch = false;
     let superseded = false;
+    // A normal resume holds its initial prompt locally until launch returns. Keep
+    // later arrivals in the same pre-launch FIFO as a new Run Now session.
+    const manualResume = !queueBeforeLaunch && this.runNowPromptIds.get(sessionId) === resumePromptId;
+    if (manualResume) this.preLaunchAdmissionGenerations.set(sessionId, launchGeneration);
     try {
       ok = await this.launch(fresh, resumeId, launchGeneration);
       stillOwnsLaunch = this.launchIsCurrent(sessionId, launchGeneration);
       superseded = this.launchWasSuperseded(sessionId, launchGeneration);
+    } catch (error) {
+      if (manualResume) finishPreLaunch(false);
+      throw error;
     } finally {
       this.finishLaunchGeneration(sessionId, launchGeneration);
     }
@@ -16386,12 +16460,17 @@ export class SessionManager {
         false,
         backgroundJobIds,
         recoveredQuestion,
-        queuedPromptId,
+        resumePromptId,
         campaignContinuation,
         false,
         providerRecovery,
         promptOrigin,
       );
+      // The initial drain can already have moved both queues to a new generation.
+      if (manualResume && this.preLaunchAdmissionGenerations.get(sessionId) === launchGeneration) {
+        this.activatePreLaunchQueue(sessionId);
+        finishPreLaunch(true);
+      }
     }
   }
 
@@ -16654,6 +16733,9 @@ export class SessionManager {
   private async drain(sessionId: string): Promise<void> {
     const entry = this.active.get(sessionId);
     if (!entry) return;
+    // A preference update can request a handoff while the launch is still settling
+    // its provider HOME. Let the launch enqueue the selected prompt before rebinding.
+    if (!entry.queue.length && this.runNowPromptIds.has(sessionId) && this.launchGenerations.has(sessionId)) return;
     // Containment and rebind failures can clear a FIFO without using removeQueuedPrompt. Prune its
     // durable waiter before any gate returns, otherwise the retry timer and fairness break survive
     // forever even though no provider work remains to dispatch.
@@ -16738,7 +16820,9 @@ export class SessionManager {
         return;
       }
     }
-    if (!this.acquireActiveTurn(sessionId)) return;
+    const promptId = entry.queue[0]!.id;
+    const manualAdmission = this.runNowPromptIds.get(sessionId) === promptId;
+    if (!this.acquireActiveTurn(sessionId, promptId)) return;
     if (!this.store.acquireLock(sessionId, this.lockOwner)) {
       if (this.active.get(sessionId) === entry) this.settleActiveWorkPermit(sessionId, entry);
       if (!this.emitEvent(sessionId, { kind: "error", message: "this session is being driven by another dashboard" })) {
@@ -16917,7 +17001,8 @@ export class SessionManager {
         if (entry.governanceTripped || this.queueHeld(entry)) break;
         // Keep the legacy eager drain when nobody else needs the active-work permit. Once another
         // session is waiting, release after this turn so a deep local FIFO cannot starve it.
-        if (this.activeTurnWaiters.size > 0) break;
+        // A manual exception covers only the first turn, even with no other waiters.
+        if (manualAdmission || this.activeTurnWaiters.size > 0) break;
       }
     } finally {
       entry.running = false;
@@ -17962,6 +18047,26 @@ export class SessionManager {
     return promise;
   }
 
+  /** These handoffs keep both the resident admission and the pending work. Retire
+   * the old provider's waiter, carrying the one-shot exception only with its FIFO. */
+  private detachForReplacement(sessionId: string, entry: ActiveSession): void {
+    const queued = entry.queue.splice(0);
+    if (queued.length) {
+      // The initial prompt can trigger a handoff before the launch activates its
+      // follow-ups. Keep them after that prompt when the replacement sorts by ordinal.
+      for (const followUp of this.preLaunchQueues.get(sessionId) ?? []) {
+        followUp.ordinal = this.nextQueueOrdinal(sessionId);
+        queued.push(followUp);
+      }
+      this.preLaunchQueues.set(sessionId, queued);
+    }
+    const promptId = this.runNowPromptIds.get(sessionId);
+    if (this.deleteActiveSession(sessionId, entry, false, false) && promptId &&
+        this.preLaunchQueues.get(sessionId)?.some((prompt) => prompt.id === promptId)) {
+      this.runNowPromptIds.set(sessionId, promptId);
+    }
+  }
+
   /** Replace one idle persistent provider with a fresh process while preserving the exact
    * conversation, admission slot, cross-process lock, and FIFO. Account switching and accepted
    * external credential changes must cross this same lifecycle boundary: neither path may expose
@@ -17998,9 +18103,7 @@ export class SessionManager {
 
     const launchGeneration = this.beginLaunchGeneration(sessionId);
     this.preLaunchAdmissionGenerations.set(sessionId, launchGeneration);
-    const queued = entry?.queue.splice(0);
-    if (queued?.length) this.preLaunchQueues.set(sessionId, queued);
-    if (entry) this.deleteActiveSession(sessionId, entry, false, false);
+    if (entry) this.detachForReplacement(sessionId, entry);
     this.emitQueue(sessionId);
     let launched = false;
     let preserveLockForQueue = false;
@@ -19079,13 +19182,11 @@ export class SessionManager {
         entry.queue.unshift(continuation!);
       }
     }
-    const queued = entry.queue.splice(0);
-    if (queued.length) this.preLaunchQueues.set(sessionId, queued);
     // The session's own switch into exactly this worktree continues once the relaunch has run
     // (#3810). Capture it before the entry retires; prompts already waiting run instead of it.
     const selectedBranch = this.attributedWorktreeForPath(meta, selectedPath)?.branch;
     const requested = entry.worktreeRebindContinuation;
-    const continuation = !queued.length && selectedBranch && requested &&
+    const continuation = !entry.queue.length && !this.preLaunchQueues.get(sessionId)?.length && selectedBranch && requested &&
         sameWorktreePath(meta.context, requested.path, selectedPath)
       ? { path: selectedPath, branch: selectedBranch }
       : undefined;
@@ -19102,7 +19203,7 @@ export class SessionManager {
     }
     // Keep the cached inventory resident until the exact closing-process fence is installed below;
     // otherwise releaseActiveTurn() can publish a transient parked count for a live process.
-    this.deleteActiveSession(sessionId, entry, false, false);
+    this.detachForReplacement(sessionId, entry);
     this.emitQueue(sessionId);
     let launched = false;
     let preserveRebindLockForQueue = false;
@@ -24167,6 +24268,7 @@ export class SessionManager {
     if (this.activeTurnRetryTimer) clearTimeout(this.activeTurnRetryTimer);
     this.activeTurnRetryTimer = null;
     this.activeTurnWaiters.clear();
+    this.runNowPromptIds.clear();
     this.activeTurnAdmitted.clear();
     this.activeTurnAdmission.releaseAll();
     for (const waiter of this.admissionQueue.splice(0)) {

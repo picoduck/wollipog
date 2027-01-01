@@ -2150,6 +2150,7 @@ app.register(async (instance) => {
       case "ssh_work_result":
       case "stop_background_job_result":
       case "release_queue_hold_result":
+      case "run_session_now_result":
       case "read_queued_prompt_result":
       case "edit_queued_prompt_result":
       case "provider_login_result":
@@ -5475,6 +5476,20 @@ app.post("/api/sessions/:id/background-jobs/:jobId/stop", async (req, reply) => 
   if (refusal) return reply.code(403).send({ error: refusal });
   if (!validParentControlCoordinate(jobId)) return reply.code(400).send({ error: "invalid background job id" });
   return respond(reply, await svc.stopBackgroundJob(id, jobId, backgroundJobStopActor(principal, db.localIdentityContext().userId)));
+});
+
+app.post("/api/sessions/:id/run-now", async (req, reply) => {
+  const { id } = req.params as { id: string };
+  const principal = requestHuman(req);
+  if (!principal || !db.canAccessSession(principal, id)) return reply.code(404).send({ error: "session not found" });
+  const session = db.getSession(id);
+  if (!session) return reply.code(404).send({ error: "session not found" });
+  if (!db.canManageRunner(principal, session.runnerId)) {
+    return reply.code(403).send({ error: "Machine owner or organization admin permission is required" });
+  }
+  const { waitId } = (req.body ?? {}) as { waitId?: unknown };
+  if (!validParentControlCoordinate(waitId)) return reply.code(400).send({ error: "invalid capacity wait id" });
+  return respond(reply, await svc.runSessionNow(id, waitId));
 });
 
 // #3752: release a worktree or provider-account handoff hold now (Proceed Now). It ends every

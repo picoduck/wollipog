@@ -1704,6 +1704,8 @@ const PROTOCOL_VERSION_HISTORY: readonly number[] = [
   // 456: Idle SSH mode changes and durable When Disconnected state.
   456,
   // v457 slot
+  // 457: Run Now admits one specific capacity wait without changing Machine settings.
+  457,
   // v458 slot
   // v459 slot
   // v460 slot

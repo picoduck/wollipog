@@ -9695,6 +9695,30 @@ export class SessionsService {
     }
   }
 
+  async runSessionNow(sessionId: string, waitId: string): Promise<ServiceResult<{ sessionId: string }>> {
+    const session = this.db.getSession(sessionId);
+    if (!session) return fail("session not found", 404);
+    const unsupported = this.capabilityFailure(session.runnerId, "sessionCapacityOverride", "session capacity overrides");
+    if (unsupported) return unsupported;
+    if (session.status !== "queued" || session.archived || session.capacityWait?.waitId !== waitId) {
+      return fail("This session is no longer waiting for the same capacity.", 409);
+    }
+    const requestId = `run_now_${randomUUID()}`;
+    try {
+      const result = await this.hub.requestFromRunner(session.runnerId, requestId, {
+        type: "run_session_now", requestId, sessionId, waitId,
+      });
+      if (result.type !== "run_session_now_result" || result.sessionId !== sessionId || result.waitId !== waitId) {
+        return fail("The runner returned an invalid Run Now response.", 502);
+      }
+      if (result.admitted !== true) return fail("The runner could not admit this session. Check its queue status.", 409);
+      return ok({ sessionId });
+    } catch (error) {
+      if (/offline|not sent/i.test((error as Error).message)) return fail("The runner is offline.", 409);
+      return fail("The runner did not confirm Run Now. Check the session status.", 502);
+    }
+  }
+
   /** Release a session's worktree or provider-account handoff hold now (#3752): the runner ends the
    * work the hold waits on exactly as the hold's deadline would, records every ended job as killed
    * at the actor's request, and then runs the handoff and the queued prompts in order. `holdId` is

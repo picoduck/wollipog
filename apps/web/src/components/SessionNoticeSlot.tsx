@@ -99,6 +99,7 @@ export const SESSION_NOTICE_RANK = {
   // session starts, the busy account its launch is waiting for. Never both at once.
   providerHomeRefusal: 6,
   providerHomeWait: 6,
+  capacityWait: 6.1,
   archived: 7,
   skillsUnavailable: 8,
   setupSuggestion: 9,

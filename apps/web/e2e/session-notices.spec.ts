@@ -12,9 +12,9 @@ const box = (locator: Locator) => locator.evaluate((element) => {
   return { left: rect.left, right: rect.right, top: rect.top, bottom: rect.bottom, height: rect.height };
 });
 
-async function openSession(page: Page, width: number, height: number, hideAccountEmails = false) {
+async function openSession(page: Page, width: number, height: number, hideAccountEmails = false, scenario = "session-notices") {
   await page.setViewportSize({ width, height });
-  const url = "/command-inbox-projects-e2e.html?scenario=session-notices";
+  const url = `/command-inbox-projects-e2e.html?scenario=${scenario}`;
   await page.goto(url);
   await page.evaluate((hide) => {
     localStorage.clear();
@@ -26,6 +26,18 @@ async function openSession(page: Page, width: number, height: number, hideAccoun
   await waitForSessionPreview(page);
   if (await expand.isVisible()) await expand.click();
   await expect(page.locator(".session-notice-slot")).toBeVisible();
+}
+
+for (const width of [1280, 390]) {
+  test(`Run Now starts a capacity-queued session in one click at ${width}px`, async ({ page }) => {
+    await openSession(page, width, 800, false, "capacity-wait");
+    const run = page.getByRole("button", { name: "Run Now", exact: true });
+    await expect(run).toBeInViewport();
+    expect(await page.locator("html").evaluate((element) => element.scrollWidth)).toBe(width);
+    await run.click();
+    await expect(run).toHaveCount(0);
+    await expect(page.getByText("Waiting for Runner Capacity", { exact: true })).toHaveCount(0);
+  });
 }
 
 for (const [width, height] of [[1440, 900], [834, 1112], [390, 844]] as const) {

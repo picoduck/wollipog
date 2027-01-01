@@ -333,6 +333,14 @@ function initialModel(): FixtureModel {
     ],
   };
   const suggestion = FIXTURE_QUERY.get("suggestion");
+  if (SCENARIO === "capacity-wait") {
+    const queued = initial.sessions[0]!;
+    queued.status = "queued";
+    queued.capacityWait = {
+      kind: "runner_capacity", description: "Runner Capacity is 4 of 4 units used", waitId: "wait-alpha",
+      usedUnits: 4, limitUnits: 4, requiredUnits: 1,
+    };
+  }
   if (suggestion) initial.sessions[0]!.promptSuggestion = { id: "turn-1", text: suggestion };
   if (SCENARIO === "former-comparison-member") {
     initial.sessions[0]!.title = "Retry Audit";
@@ -1531,6 +1539,7 @@ function codexAccount(
 }
 
 const runner: RunnerView = {
+  ...(SCENARIO === "capacity-wait" ? { canManage: true } : {}),
   runnerId: "runner-1",
   hostname: "fixture-runner",
   ...(ACP_LOGOUT ? { displayName: "Studio Mac" } : MACHINE_NAME ? { displayName: MACHINE_NAME } : {}),
@@ -2898,6 +2907,15 @@ const client = {
     value.updatedAt += 1;
     pushSession(value);
     return { sessionId: id, jobId, outcome: "stopped" as const, terminalStatus: "killed" as const };
+  },
+  runSessionNow: async (id: string, waitId: string) => {
+    const value = model.sessions.find((candidate) => candidate.id === id);
+    if (!value || value.capacityWait?.waitId !== waitId) throw new ApiError("Capacity wait changed", 409);
+    delete value.capacityWait;
+    value.status = "running";
+    value.updatedAt += 1;
+    pushSession(value);
+    return { sessionId: id };
   },
   // #3752: Proceed Now ends every unfinished job as killed, then the handoff and the queued prompts run.
   releaseQueueHold: async (id: string, holdId: string) => {

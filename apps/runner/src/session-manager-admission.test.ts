@@ -746,6 +746,221 @@ test("cancelling an active-turn lock collision clears its retained failed-attemp
   }
 });
 
+test("Run Now becomes available for an active-turn wait that began while disconnected", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-offline-turn-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  store.create(meta("waiting"));
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, root, 1);
+  t.after(() => manager.shutdownAll());
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const gate = manager as any;
+  const connected = gate.controlPlaneProtocolVersion;
+  gate.controlPlaneProtocolVersion = () => null;
+  assert.ok(gate.acquireActiveTurn("busy"));
+  assert.equal(gate.acquireActiveTurn("waiting"), false);
+  gate.controlPlaneProtocolVersion = connected;
+  assert.equal(gate.acquireActiveTurn("waiting"), false);
+  const wait = gate.snapshot(store.readMeta("waiting")).capacityWait;
+  assert.ok(wait.waitId);
+  assert.equal(wait.kind, "active_turn_capacity");
+  assert.equal(gate.acquireActiveTurn("waiting"), false);
+  assert.equal(store.readMeta("waiting")?.capacityWait?.waitId, wait.waitId);
+});
+
+for (const scenario of [
+  "cancel follow-up", "keep follow-up", "slow lease release", "late follow-up",
+  "empty drain", "drain during release", "cancel initial",
+]) {
+  test(`Run Now follows only the selected prompt during launch and handoff (${scenario})`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-run-rebind-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const store = new SessionStore(join(root, "sessions"));
+    const prompts: string[] = [];
+    let launches = 0;
+    const initializing = Promise.withResolvers<void>();
+    const readyToLaunch = Promise.withResolvers<void>();
+    const replacing = Promise.withResolvers<void>();
+    const readyToReplace = Promise.withResolvers<void>();
+    const factory = () => ({
+      pid: ++launches,
+      initialize: async () => {
+        initializing.resolve();
+        await readyToLaunch.promise;
+        if (launches === 2 && scenario === "cancel initial") {
+          replacing.resolve();
+          await readyToReplace.promise;
+        }
+      },
+      newSession: async () => {}, loadSession: async () => {},
+      prompt: async (text: string) => { prompts.push(text); return "end_turn" as const; },
+      cancel: () => {}, dispose: () => {}, setConfig: () => {}, resolvePermission: () => false,
+      agentSessionId: () => "memory-conversation",
+    });
+    const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, root, 1);
+    t.after(() => manager.shutdownAll());
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const gate = manager as any;
+    if (scenario === "slow lease release" || scenario === "drain during release") {
+      const prepare = gate.launchPreparationProviderHome.bind(manager);
+      gate.launchPreparationProviderHome = () => {
+        const scope = prepare();
+        const settle = scope.settle.bind(scope);
+        scope.settle = async () => {
+          await settle();
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          if (scenario === "drain during release" && launches === 1) await gate.drain("waiting");
+        };
+        return scope;
+      };
+    }
+    const request = { sessionId: "busy", agentId: "claude", weight: 1 };
+    assert.ok(new BoxAdmission(root, 1).acquire(request));
+    const turns = new BoxAdmission(join(root, "active-turns"), 1);
+    assert.ok(turns.acquire(request));
+    const ready = Promise.withResolvers<boolean>();
+    const start = manager.start({ ...launchSpec(root, "waiting"), agentVersion: "2.1.284" }, "first", undefined, undefined, ready.resolve);
+    assert.ok(await ready.promise);
+    const waitId = store.readMeta("waiting")?.capacityWait?.waitId;
+    assert.ok(waitId);
+    // The launch captured its memory policy before admission. Change it while still queued.
+    if (scenario !== "slow lease release") manager.setProjectMemory("waiting", { projectId: "project", sharing: "shared" });
+    if (scenario !== "cancel initial" && scenario !== "late follow-up") {
+      assert.ok(manager.prompt("waiting", "second", [], undefined, undefined, undefined,
+        false, undefined, false, undefined, undefined, "follow-up"));
+    }
+    assert.ok(manager.runSessionNow("waiting", waitId));
+    await initializing.promise;
+    if (scenario === "late follow-up") assert.ok(manager.prompt("waiting", "second"));
+    if (scenario === "empty drain") await gate.drain("waiting");
+    if (scenario === "cancel follow-up") manager.removeQueuedPrompt("waiting", "follow-up");
+    readyToLaunch.resolve();
+    assert.ok(await start);
+    if (scenario === "cancel initial") {
+      await replacing.promise;
+      manager.removeQueuedPrompt("waiting", gate.preLaunchQueues.get("waiting")[0].id);
+      assert.ok(manager.prompt("waiting", "second"));
+      readyToReplace.resolve();
+    }
+    for (let i = 0; i < 100; i++) {
+      if (scenario === "cancel follow-up" && prompts.length) break;
+      if (store.readMeta("waiting")?.capacityWait?.kind === "active_turn_capacity") break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    assert.equal(launches, scenario === "slow lease release" ? 1 : 2);
+    const expected = scenario === "cancel initial" ? [] : ["first"];
+    assert.deepEqual(prompts, expected);
+    turns.releaseAll();
+    await gate.drain("waiting");
+    assert.deepEqual(prompts, scenario === "cancel follow-up" ? expected : [...expected, "second"]);
+  });
+}
+
+for (const mode of ["full", "available", "handoff"]) {
+  test(`Run Now resumes the selected prompt before new arrivals (turn capacity ${mode})`, async (t) => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-run-resume-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const store = new SessionStore(join(root, "sessions"));
+    store.create({ ...meta("waiting"), status: "idle", repoPath: root, agentVersion: "2.1.284",
+      agentSessionId: "saved" });
+    const prompts: string[] = [];
+    const initializing = Promise.withResolvers<void>();
+    const ready = Promise.withResolvers<void>();
+    const factory = () => ({
+      pid: 1,
+      initialize: async () => { initializing.resolve(); await ready.promise; },
+      newSession: async () => {}, loadSession: async () => {},
+      prompt: async (text: string) => { prompts.push(text); return "end_turn" as const; },
+      cancel: () => {}, dispose: () => {}, setConfig: () => {}, resolvePermission: () => false,
+      agentSessionId: () => "saved",
+    });
+    const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, root, 1);
+    t.after(() => manager.shutdownAll());
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const gate = manager as any;
+    const prepare = gate.launchPreparationProviderHome.bind(manager);
+    gate.launchPreparationProviderHome = () => {
+      const scope = prepare();
+      const settle = scope.settle.bind(scope);
+      scope.settle = async () => {
+        await settle();
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      };
+      return scope;
+    };
+    const request = { sessionId: "busy", agentId: "claude", weight: 1 };
+    assert.ok(new BoxAdmission(root, 1).acquire(request));
+    const turns = new BoxAdmission(join(root, "active-turns"), 1);
+    if (mode === "full") assert.ok(turns.acquire(request));
+    assert.ok(manager.prompt("waiting", "first"));
+    const waitId = store.readMeta("waiting")?.capacityWait?.waitId;
+    assert.ok(waitId);
+    if (mode === "handoff") manager.setProjectMemory("waiting", { projectId: "project", sharing: "shared" });
+    assert.ok(manager.runSessionNow("waiting", waitId));
+    await initializing.promise;
+    assert.ok(manager.prompt("waiting", "second"));
+    ready.resolve();
+    for (let i = 0; i < 100 && prompts.length < 2; i++) {
+      if (store.readMeta("waiting")?.capacityWait?.kind === "active_turn_capacity") break;
+      await new Promise<void>((resolve) => setTimeout(resolve, 10));
+    }
+    if (mode === "full") {
+      assert.deepEqual(prompts, ["first"]);
+      turns.releaseAll();
+      await gate.drain("waiting");
+    }
+    assert.deepEqual(prompts, ["first", "second"]);
+  });
+}
+
+test("Run Now dispatches just one prompt from an active-turn wait and preserves the next wait", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-run-turn-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  store.create(meta("waiting"));
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, root, 1);
+  t.after(() => manager.shutdownAll());
+  const sibling = new BoxAdmission(join(root, "active-turns"), 1);
+  assert.ok(sibling.acquire({ sessionId: "busy", agentId: "claude", weight: 1 }));
+  const prompts: string[] = [];
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const gate = manager as any;
+  const entry = {
+    sessionId: "waiting", repoPath: root, cwd: root, worktree: null, status: "running", running: true, queue: [],
+    client: {
+      prompt: async (text: string) => { prompts.push(text); return "end_turn"; },
+      resolvePermission: () => false, cancel: () => {}, dispose: () => {}, setConfig: () => {}, agentSessionId: () => "provider",
+    },
+  };
+  gate.active.set("waiting", entry);
+  manager.prompt("waiting", "cancel me", [], undefined, undefined, undefined,
+    false, undefined, false, undefined, undefined, "cancelled");
+  manager.prompt("waiting", "first");
+  manager.prompt("waiting", "second");
+  entry.running = false;
+  await gate.drain("waiting");
+  const stale = store.readMeta("waiting")?.capacityWait?.waitId;
+  assert.ok(stale);
+  manager.removeQueuedPrompt("waiting", "cancelled");
+  assert.equal(manager.runSessionNow("waiting", stale), false);
+  await gate.drain("waiting");
+  const waitId = gate.snapshot(store.readMeta("waiting")).capacityWait?.waitId;
+  assert.ok(waitId && waitId !== stale);
+  assert.equal(manager.runSessionNow("waiting", waitId), true);
+  for (let attempt = 0; attempt < 100; attempt++) {
+    const current = store.readMeta("waiting")?.capacityWait?.waitId;
+    if (current && current !== waitId) break;
+    await new Promise<void>((resolve) => setTimeout(resolve, 10));
+  }
+  assert.deepEqual(prompts, ["first"]);
+  const next = store.readMeta("waiting")?.capacityWait?.waitId;
+  assert.ok(next && next !== waitId);
+  assert.equal(manager.runSessionNow("waiting", waitId), false);
+  sibling.releaseAll();
+  await gate.drain("waiting");
+  assert.deepEqual(prompts, ["first", "second"]);
+});
+
 test("an active-turn waiter runs before another session drains its deeper local queue", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-active-turn-fairness-"));
   try {
@@ -1825,6 +2040,57 @@ test("parking eligibility is capability-derived and fails closed for provider-ow
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("Run Now counts the selected resident and first turn over capacity without admitting other waiters", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-run-now-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(join(root, "sessions"));
+  for (const id of ["running", "earlier", "selected"]) store.create(meta(id));
+  const manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, undefined, root, 1);
+  t.after(() => manager.shutdownAll());
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const gate = manager as any;
+  assert.equal(await gate.acquireAdmission("running"), true);
+  assert.equal(gate.acquireActiveTurn("running"), true);
+  const earlier = gate.acquireAdmission("earlier");
+  const selected = gate.acquireAdmission("selected", { initialPromptId: "first" });
+  const waitId = store.readMeta("selected")?.capacityWait?.waitId;
+  assert.ok(waitId);
+  assert.equal(manager.runSessionNow("earlier", waitId), false);
+  assert.equal(manager.runSessionNow("selected", waitId), true);
+  assert.equal(manager.runSessionNow("selected", waitId), false);
+  assert.equal(await selected, true);
+  assert.equal(gate.acquireActiveTurn("selected", "first"), true);
+  assert.deepEqual(manager.capacityState().dimensions?.activeTurns, { used: 2, limit: 1, available: 0 });
+  assert.equal(manager.capacityState().configuredUnits, 1);
+  assert.equal(new BoxAdmission(root, 1).usedCapacity(), 2);
+  gate.releaseActiveTurn("selected");
+  assert.equal(gate.acquireActiveTurn("selected"), false, "a subsequent turn waits normally");
+  assert.equal(manager.runSessionNow("selected", waitId), false, "old launch cannot admit a later wait");
+  gate.cancelActiveTurnWait("selected");
+  gate.releaseAdmission("selected");
+  assert.equal(manager.capacityState().queuedSessions, 1);
+  gate.releaseActiveTurn("running");
+  gate.releaseAdmission("running");
+  assert.equal(await earlier, true);
+});
+
+test("Run Now respects independent quotas and counts the full weight across processes", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-override-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const first = new BoxAdmission(root, 1);
+  const second = new BoxAdmission(root, 1);
+  const request = { sessionId: "first", agentId: "a", weight: 1, exclusiveGroup: "home", targetId: "cloud", targetLimit: 1 };
+  assert.ok(first.acquire(request));
+  const next = { sessionId: "next", agentId: "a", weight: 2 };
+  for (const constraint of [{ agentLimit: 1 }, { exclusiveGroup: "home" }, { targetId: "cloud", targetLimit: 1 }]) {
+    assert.equal(second.acquire({ ...next, ...constraint }, { overrideCapacity: true }), false);
+  }
+  assert.ok(second.acquire(next, { overrideCapacity: true }));
+  assert.equal(first.usedCapacity(), 3);
+  second.releaseAll();
+  assert.equal(first.usedCapacity(), 1);
 });
 
 test("box admission is FIFO and a queued launch can be cancelled", async () => {

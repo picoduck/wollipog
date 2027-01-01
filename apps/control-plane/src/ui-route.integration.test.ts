@@ -9,6 +9,7 @@ import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import {
+  startControlPlaneProcess,
   stopControlPlaneProcess,
   waitForControlPlaneListeningPort,
 } from "@wollipog/test-support/control-plane-process";
@@ -463,6 +464,57 @@ function runnerRegistration(runnerId: string, token: string) {
     sessionSnapshots: [],
   };
 }
+
+test("Run Now requires session visibility and machine management", { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-run-now-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const database = join(root, "control-plane.db");
+  const owner = loadOrCreateLocalDeviceToken(defaultLocalDeviceTokenPath(database));
+  const member = "run-now-member-token";
+  const runnerId = "runner-capacity";
+  const token = `wollipogr_${"r".repeat(43)}`;
+  const seed = ControlPlaneDb.open(database);
+  const { organizationId, userId } = seed.localIdentityContext();
+  try {
+    seed.createIdentityMember({ userId: "usr_member", displayName: "Operator", organizationId, role: "operator", now: 1 });
+    seed.createDevice({ id: "dev_member", name: "Operator", tokenHash: hashToken(member), userId: "usr_member", organizationId, now: 2 });
+    seed.issueRunnerCredential({
+      credentialId: "rcred_11111111111111111111111111111111", runnerId, organizationId,
+      ownerKind: "organization", ownerId: organizationId, label: "Run Now", tokenHash: hashToken(token),
+      createdByUserId: userId, now: Date.now(), expiresAt: Date.now() + 60_000,
+    });
+  } finally { seed.close(); }
+  const cp = await startControlPlaneProcess({
+    cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN },
+  });
+  t.after(() => cp.stop());
+  const { socket, inbox } = await openSocketWithInbox(`${cp.wsOrigin}/runner`);
+  t.after(() => socket.close());
+  socket.send(JSON.stringify({ ...runnerRegistration(runnerId, token), providerProfileIds: [] }));
+  await inbox.take(message => message.type === "registered");
+  const live = ControlPlaneDb.attach(database);
+  try {
+    for (const id of ["shared", "private"]) {
+      live.createSession({ id, runnerId, workspaceId: null, agentId: null, title: id, useWorktree: false,
+        driver: "claude-code", config: {}, now: Date.now(),
+        scope: { organizationId, owner: id === "shared" ? { kind: "organization", organizationId } : { kind: "user", userId } } });
+      live.updateSessionStatus(id, "queued", Date.now());
+      live.setSessionCapacityWait(id, { kind: "runner_capacity", description: "Full", usedUnits: 1,
+        limitUnits: 1, requiredUnits: 1, waitId: "current" });
+    }
+  } finally { live.close(); }
+  const run = (id: string, actor: string) => fetchWithBearer(`${cp.origin}/api/sessions/${id}/run-now`, actor, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ waitId: "current" }),
+  });
+  assert.equal((await run("private", member)).status, 404);
+  assert.equal((await run("shared", member)).status, 403);
+  const response = run("shared", owner);
+  const request = await inbox.take(message => message.type === "run_session_now");
+  assert.equal(request.sessionId, "shared");
+  assert.equal(request.waitId, "current");
+  socket.send(JSON.stringify({ ...request, type: "run_session_now_result", admitted: true }));
+  assert.equal((await response).status, 200);
+});
 
 test("Add Account completes its profile grant after the start reply is lost", { timeout: 45_000 }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-add-account-"));

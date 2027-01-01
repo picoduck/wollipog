@@ -764,6 +764,7 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   backgroundJobEndedBy: 192,
   /** v247 releases a worktree or account handoff hold at once (`release_queue_hold`, #3752). */
   queueHoldRelease: 247,
+  sessionCapacityOverride: 457,
   /** `GET /api/admin/status` and `pairing.publicOrigin` on device creation (`wollipog admin`). */
   hostAdministration: 114,
   /** `GET /api/admin/doctor`: pass/warn/fail operational checks (`wollipog admin doctor`). */
@@ -3818,6 +3819,8 @@ export type RunnerCapacityBlockerKind =
 /** Content-free explanation of the exact admission boundary holding one or more sessions. */
 export interface RunnerCapacityBlocker {
   kind: RunnerCapacityBlockerKind;
+  /** Identifies one live, overridable session wait. Never sent on aggregate blockers. */
+  waitId?: string;
   description: string;
   usedUnits: number;
   limitUnits: number;
@@ -10744,6 +10747,18 @@ export type ReleaseQueueHoldRefusal =
   | "no_live_process"
   | "nothing_to_end";
 
+export interface RunSessionNowMessage {
+  type: "run_session_now";
+  requestId: string;
+  sessionId: string;
+  waitId: string;
+}
+
+export interface RunSessionNowResultMessage extends Omit<RunSessionNowMessage, "type"> {
+  type: "run_session_now_result";
+  admitted: boolean;
+}
+
 /** Correlated v247 answer to `release_queue_hold`. */
 export interface ReleaseQueueHoldResultMessage {
   type: "release_queue_hold_result";
@@ -11059,6 +11074,7 @@ export type RunnerToControlPlane =
   | InterruptTurnResultMessage
   | StopBackgroundJobResultMessage
   | ReleaseQueueHoldResultMessage
+  | RunSessionNowResultMessage
   | SteerSessionResultMessage
   | ResolveSteeringAttemptResultMessage
   | ReadQueuedPromptResultMessage
@@ -13361,6 +13377,7 @@ export type ControlPlaneToRunner =
   | InterruptTurnMessage
   | StopBackgroundJobMessage
   | ReleaseQueueHoldMessage
+  | RunSessionNowMessage
   | CancelQueuedPromptMessage
   | ReadQueuedPromptMessage
   | EditQueuedPromptMessage

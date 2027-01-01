@@ -59,6 +59,7 @@ import { convertPreviewReadingState, timelineRowSource } from "../history-previe
 import { useHistoryPreview, type PreviewAnchor, type PreviewHandoff } from "../use-history-preview.js";
 import type { SessionEventsResponse, ArtifactView } from "@wollipog/protocol";
 import { useApi } from "../api-context.js";
+import { capacityWaitNotice } from "./CapacityWaitNotice.js";
 import { startVisiblePolling } from "../visible-polling.js";
 import { outstandingSessionResult } from "../session-follow-up.js";
 import { SkillsUnavailableNotice, skillsUnavailableSentence, useSessionSkillsUnavailable, useSkillsNoticeDismissal } from "./SkillsUnavailableNotice.js";
@@ -5574,6 +5575,8 @@ function SessionDetailLoaded({
       ),
     });
   }
+  const capacityNotice = capacityWaitNotice(session, runner);
+  if (capacityNotice) sessionNotices.push(capacityNotice);
   const noticesBelowDock = assistantSpendingNotices.length > 0 || assistantThreadHealth !== undefined;
   const assistantHealth = assistantThreadHealth?.thread.health;
   const assistantTurnErrorId = assistantHealth?.turn?.errorId;

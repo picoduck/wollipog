@@ -9,6 +9,13 @@ the connected runner immediately. It remains authoritative across control-plane 
 the local `runner.config.json` value is the fallback until the Machine has a saved override. A stale
 browser or runner cannot replace a newer revision.
 
+To make a one-time exception, open the queued session and select **Run Now** above the message
+box. Machine owners and organization administrators can do this on a connected runner with
+protocol 457 or later. The selected launch and its first turn can exceed capacity. If only the
+turn is waiting, the exception applies to that turn. The runner counts the extra usage until the
+leases are released, so other sessions may still have to wait. The configured limits stay the
+same. Provider quotas, execution target limits and exclusive locks still apply.
+
 Operators can add exact agent-id policy in `runner.config.json`:
 
 ```json

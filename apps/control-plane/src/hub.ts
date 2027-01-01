@@ -32,6 +32,7 @@ import type {
   InterruptTurnResultMessage,
   StopBackgroundJobResultMessage,
   ReleaseQueueHoldResultMessage,
+  RunSessionNowResultMessage,
   ListDirectoryResultMessage,
   ListExternalSessionsResultMessage,
   ListSessionFilesResultMessage,
@@ -457,6 +458,7 @@ export type RunnerRequestResult =
   | InterruptTurnResultMessage
   | StopBackgroundJobResultMessage
   | ReleaseQueueHoldResultMessage
+  | RunSessionNowResultMessage
   | ResolveSteeringAttemptResultMessage
   | ReadQueuedPromptResultMessage
   | EditQueuedPromptResultMessage
