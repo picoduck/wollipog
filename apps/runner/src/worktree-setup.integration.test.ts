@@ -776,6 +776,7 @@ for (const [mode, end] of [["bwrap", "deletion"], ["bwrap", "interrupted deletio
     // goes, so it protects the homes that are known.
     const reopened = new SessionStore(join(dataDir, "sessions"));
     reopened.sessionIdsMissingFrom = () => null;
+    protectedHomes.length = 0; // What follows is the teardown's sandbox, not the setup's.
     const restarted = start(reopened);
     assert.throws(() => restarted.writableSessions(), /could not be listed/u);
     if (end === "deletion") await restarted.delete("s_unlisted");
@@ -784,7 +785,7 @@ for (const [mode, end] of [["bwrap", "deletion"], ["bwrap", "interrupted deletio
       restarted.reconcileStore();
       for (let wait = 0; wait < 500 && !completed(); wait++) await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert.deepEqual(protectedHomes.at(-1), mode === "bwrap" ? ["/home/operator/.codex", "/accounts/known"] : undefined);
+    assert.deepEqual(protectedHomes, [mode === "bwrap" ? ["/home/operator/.codex", "/accounts/known"] : undefined]);
     assert.equal(readFileSync(ran, "utf8"), "released\n");
     assert.equal(existsSync(worktree.path), false);
     assert.equal(completed()?.teardown?.status, "completed");
