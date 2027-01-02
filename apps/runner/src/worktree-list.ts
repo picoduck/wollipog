@@ -4,11 +4,13 @@ import { setTimeout } from "node:timers/promises";
 
 /** Apply only to listings: keep porcelain paths intact while stabilizing Git's diagnostics. */
 export const WORKTREE_LIST_ENV = { LC_ALL: "C", LANGUAGE: "C" };
+export const WORKTREE_REGISTRATION_RETRIES = 20;
+export const WORKTREE_REGISTRATION_DELAY_MS = 25;
 
 /** Inspect the opened object, not a path that can change between checking and reading.
  * Nonblocking open rejects FIFOs/devices without waiting; nofollow rejects symlinks where
  * supported. Both fstat and a capped read are needed because a regular file can grow. */
-function readMetadata(path: string): string {
+export function readWorktreeMetadata(path: string): string {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
   try {
     const info = fstatSync(fd);
@@ -19,6 +21,23 @@ function readMetadata(path: string): string {
     if (count > limit) throw new Error("oversized worktree metadata");
     return bytes.toString("utf8", 0, count);
   } finally { closeSync(fd); }
+}
+
+/** Add can print one preparation line before the same registration read fails. */
+export function unfinishedWorktreeRegistration(cwd: string, error: unknown): string | null {
+  const stderr = (error as { stderr?: unknown })?.stderr;
+  if (typeof stderr !== "string") return null;
+  const match = /^(?:Preparing worktree \([^\r\n]*\)\r?\n)?fatal: failed to read (?:'([^\r\n]+)'|([^\r\n]+?commondir))(?:: [^\r\n]*)?\r?\n?$/u.exec(stderr);
+  const reported = match?.[1] ?? match?.[2];
+  if (!reported || !/[/\\]worktrees[/\\][^/\\\r\n]+[/\\]commondir$/u.test(reported)) return null;
+  const path = resolve(cwd, reported);
+  try {
+    const common = readWorktreeMetadata(path);
+    if (common === "../..\n") return path;
+    if (common !== "") return null;
+    readWorktreeMetadata(resolve(dirname(path), "locked"));
+    return path;
+  } catch { return null; }
 }
 
 /** Git creates a lock file before opening commondir, then removes it after registration.
@@ -37,7 +56,7 @@ export async function readWorktreeList<T>(cwd: string, run: () => Promise<T>): P
         ? /^fatal: failed to read (?:'([^\r\n]+)'|([^\r\n]+?(?:commondir|locked)))(?:: ([^\r\n]*))?\r?\n?$/u.exec(stderr) : null;
       const reportedPath = diagnostic?.[1] ?? diagnostic?.[2];
       const metadata = reportedPath && /[/\\]worktrees[/\\][^/\\\r\n]+[/\\](commondir|locked)$/u.exec(reportedPath);
-      if (!metadata || !reportedPath || attempt >= 20) throw original;
+      if (!metadata || !reportedPath || attempt >= WORKTREE_REGISTRATION_RETRIES) throw original;
       const path = resolve(cwd, reportedPath);
       try {
         if (metadata[1] === "locked") {
@@ -48,20 +67,20 @@ export async function readWorktreeList<T>(cwd: string, run: () => Promise<T>): P
           catch (inspection) {
             if ((inspection as NodeJS.ErrnoException).code !== "ENOENT") throw original;
           }
-          if (readMetadata(resolve(dirname(path), "commondir")) !== "../..\n") throw original;
+          if (readWorktreeMetadata(resolve(dirname(path), "commondir")) !== "../..\n") throw original;
         } else {
-          const common = readMetadata(path);
+          const common = readWorktreeMetadata(path);
           // The write can finish between Git's failure and this inspection. A now-complete
           // standard commondir proves that the empty read has already healed.
           if (common !== "../..\n") {
             if (common !== "") throw original;
             // The registering Git process can use another locale. The regular lock file's
             // presence, not its translated text, identifies the incomplete registration.
-            readMetadata(resolve(dirname(path), "locked"));
+            readWorktreeMetadata(resolve(dirname(path), "locked"));
           }
         }
       } catch { throw original; }
-      await setTimeout(25);
+      await setTimeout(WORKTREE_REGISTRATION_DELAY_MS);
     }
   }
 }

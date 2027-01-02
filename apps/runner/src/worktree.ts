@@ -2,6 +2,7 @@
 
 import { spawn } from "node:child_process";
 import { readWorktreeList, WORKTREE_LIST_ENV } from "./worktree-list.js";
+import { addWorktree } from "./worktree-add.js";
 import { createHash, randomUUID } from "node:crypto";
 import { worktreeDirtyPaths } from "@wollipog/protocol";
 import { homedir } from "node:os";
@@ -95,6 +96,8 @@ export function setStatfsForTests(runner?: (path: string) => Promise<StatfsResul
 }
 
 export interface WorktreeOptions {
+  /** Persist that a failed addition is continuing on a branch it cannot claim to have made. */
+  preserveWorktreeBranch?: (path: string, branch: string) => void;
   /** Called before createWorktree makes a new worktree at `path`, and never for one that is already there,
    * so that its caller has it on record however the call ends (#5452). */
   beforeCreate?: (path: string) => void;
@@ -786,8 +789,9 @@ function repoKey(repoPath: string): string {
 
 async function command(context: AgentContext, cwd: string, args: string[], timeoutMs = 30_000): Promise<string> {
   const listing = context.kind === "native" && args[0] === "worktree" && args[1] === "list";
+  const addition = context.kind === "native" && args.includes("worktree") && args.includes("add");
   const run = async () => (await runContextCommand(context, "git", args, {
-    cwd, timeoutMs, ...(listing ? { env: WORKTREE_LIST_ENV } : {}),
+    cwd, timeoutMs, ...(listing || addition ? { env: WORKTREE_LIST_ENV } : {}),
   })).stdout;
   return listing ? readWorktreeList(cwd, run) : run();
 }
@@ -804,6 +808,21 @@ async function checkoutCommand(
   // for a missing or unreadable repository, rather than inventing a different failure here.
   if (!commonGitDir) return run();
   return options.refDeletionLocks.runGitStep(commonGitDir, run);
+}
+
+async function worktreeAddCommand(
+  context: AgentContext, cwd: string, path: string, branch: string, target: string,
+  args: string[], options: WorktreeOptions,
+): ReturnType<typeof addWorktree> {
+  if (context.kind !== "native") {
+    await checkoutCommand(context, cwd, args, options);
+    return { branchPreexisted: false };
+  }
+  return addWorktree({ cwd, path, branch, target, args,
+    run: (next) => checkoutCommand(context, cwd, next, options),
+    git: (directory, next) => command(context, directory, next),
+    preserveBranch: () => options.preserveWorktreeBranch?.(path, branch),
+  });
 }
 
 async function dirtyWorktreeReason(context: AgentContext, cwd: string): Promise<string | null> {
@@ -1164,10 +1183,11 @@ export async function createRequestedWorktree(
     })
     : null;
   if (!claimed) {
-    await materializeWorktree(context, repoPath, path, ["-b", branch, path, baseCommit], options);
+    branchPreexisted = await materializeWorktree(context, repoPath, path, ["-b", branch, path, baseCommit], options);
     if (context.kind === "native" && options.poolAutoWarm !== false) options.pool?.scheduleWarm(repoPath, baseCommit);
   }
-  return { path, branch, baseRef, baseCommit, attached: false, created: true };
+  return { path, branch, baseRef, baseCommit, attached: false, created: true,
+    ...(branchPreexisted ? { branchPreexisted: true } : {}) };
 }
 
 /** Make a new worktree in the three steps that let a rollback tell what it is looking at (#4209):
@@ -1180,10 +1200,21 @@ async function materializeWorktree(
   path: string,
   addArguments: string[],
   options: RequestedWorktreeOptions,
-): Promise<void> {
-  await checkoutCommand(context, repoPath, ["worktree", "add", "--no-checkout", ...addArguments], options);
+): Promise<boolean> {
+  const branchFlag = addArguments.findIndex((arg) => arg === "-b" || arg === "-B");
+  const branch = branchFlag >= 0 ? addArguments[branchFlag + 1]! : addArguments[1]!;
+  const target = branchFlag >= 0 ? addArguments.at(-1)! : branch;
+  const result = await worktreeAddCommand(context, repoPath, path, branch, target,
+    ["worktree", "add", "--no-checkout", ...addArguments], options);
   await options.materializedWorktree?.(path);
   await checkoutCommand(context, path, ["-c", "checkout.workers=0", "checkout", "--force", "HEAD"], options);
+  if (result.recoveredCommit) {
+    const current = await registeredSessionWorktree(repoPath, path, options);
+    if (current.branch !== branch || current.baseCommit !== result.recoveredCommit) {
+      throw result.recoveryError;
+    }
+  }
+  return result.branchPreexisted;
 }
 
 /** Who on this runner still has a claim on a worktree path (#4138): a session that records it as
@@ -1313,6 +1344,7 @@ export async function createRecoveredBranchWorktree(
   const local = (await command(context, repoPath, ["for-each-ref", "--format=%(refname)", branchRef])).trim() === branchRef;
   options.reserveWorktree?.(path, branch);
   await removeExternalDirectory(context, repoPath, path, options);
+  let continuedBranch = false;
   if (local) {
     await materializeWorktree(context, repoPath, path, [path, branch], options);
   } else {
@@ -1320,11 +1352,12 @@ export async function createRecoveredBranchWorktree(
     if (!advertised) throw new Error(`branch ${branch} exists neither in this repository nor on its remote`);
     const trackingRef = `refs/remotes/${remote}/${branch}`;
     await command(context, repoPath, ["fetch", "--no-tags", remote, `+${branchRef}:${trackingRef}`], 120_000);
-    await materializeWorktree(context, repoPath, path, ["--track", "-b", branch, path, trackingRef], options);
+    continuedBranch = await materializeWorktree(context, repoPath, path, ["--track", "-b", branch, path, trackingRef], options);
   }
   const head = (await command(context, path, ["rev-parse", "HEAD"])).trim();
   if (!/^[a-f0-9]{40,64}$/u.test(head)) throw new Error("the recovered branch did not resolve to a commit");
-  return { path, branch, baseRef: branch, baseCommit: head, attached: false, created: true };
+  return { path, branch, baseRef: branch, baseCommit: head, attached: false, created: true,
+    ...(continuedBranch ? { branchPreexisted: true } : {}) };
 }
 
 /** One spelling of a native absolute path, without touching the filesystem: Git for Windows lists
@@ -2105,7 +2138,8 @@ export async function createWorktree(repoPath: string, sessionId: string, option
     !await runWorktreeHistoryGit(context, ["merge-base", "--is-ancestor", branchRef, target], { cwd: repoPath })
       .then(() => true, () => false);
   if (holdsOwnCommits) {
-    await checkoutCommand(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", path, branch], options);
+    await worktreeAddCommand(context, repoPath, path, branch, branch,
+      ["-c", "checkout.workers=0", "worktree", "add", path, branch], options);
     return { path, branch, created: true, branchPreexisted: true };
   }
   const claimed = context.kind === "native" && options.pool && targetCommit
@@ -2118,14 +2152,17 @@ export async function createWorktree(repoPath: string, sessionId: string, option
       autoReplenish: options.poolAutoWarm !== false,
     })
     : null;
+  let recoveredBranch = false;
   if (!claimed) {
-    await checkoutCommand(context, repoPath, ["-c", "checkout.workers=0", "worktree", "add", "-B", branch, path, target], options);
+    recoveredBranch = (await worktreeAddCommand(context, repoPath, path, branch, target,
+      ["-c", "checkout.workers=0", "worktree", "add", "-B", branch, path, target], options)).branchPreexisted;
     if (context.kind === "native" && targetCommit && options.poolAutoWarm !== false) {
       options.pool?.scheduleWarm(repoPath, targetCommit);
     }
   }
   return {
     path, branch, created: true,
+    ...(recoveredBranch ? { branchPreexisted: true } : {}),
     ...(claimed ? { baseCommit: claimed.commit } : targetCommit ? { baseCommit: targetCommit } : {}),
     ...(base?.kind === "remote" ? { baseRef: base.ref } : {}),
     ...(base?.kind === "fallback" ? { baseFallbackWarning: base.message } : {}),
@@ -2250,8 +2287,9 @@ export async function createWorktreeFromTree(
   const branch = context.kind === "wsl" && options.ownerHash
     ? `agent/${options.ownerHash.slice(0, 16)}/${sessionId}`
     : `agent/${sessionId}`;
-  await command(context, repoPath, ["worktree", "add", "-B", branch, path, baseRef], 120_000);
-  const handle = { path, branch, created: true };
+  const result = await worktreeAddCommand(context, repoPath, path, branch, baseRef,
+    ["worktree", "add", "-B", branch, path, baseRef], options);
+  const handle = { path, branch, created: true, ...(result.branchPreexisted ? { branchPreexisted: true } : {}) };
   try {
     await withGitExecutionContext(context, () => restoreWorktreeToTree(path, tree));
     return handle;
@@ -4407,8 +4445,10 @@ export async function removeWorktree(repoPath: string, handle: WorktreeHandle, o
     }
   }
   if (removalConfirmed && !repositoryUnavailable) {
-    try { await command(context, repoPath, ["branch", "-D", handle.branch]); }
-    catch { /* branch may already be absent */ }
+    if (!handle.branchPreexisted) {
+      try { await command(context, repoPath, ["branch", "-D", handle.branch]); }
+      catch { /* branch may already be absent */ }
+    }
     try { await pruneOwnRegistration(context, repoPath, handle.path); }
     catch (error) { failures.push(`prune: ${(error as Error).message}`); }
   }
