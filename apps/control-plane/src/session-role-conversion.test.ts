@@ -205,21 +205,17 @@ test("demotion retains current decision ownership until live children and uncons
   } finally { db.close(); }
 });
 
-test("a live Native TUI and Claude without mutable resumed instructions refuse conversion before dispatch", async () => {
-  for (const boundary of ["tui", "instructions"]) {
-    const h = harness();
-    try {
-      if (boundary === "tui") h.db.createShell({ shellId: "tui", sessionId: "s", runnerId: "r", name: "Agent TUI", createdAt: 20, kind: "agent_tui" });
-      else {
-        delete h.metadata.agents[0]!.capabilities!.claudeMutableSystemPromptFlag;
-        h.db.registerRunner(h.metadata, 20, PROTOCOL_VERSION);
-      }
-      const before = h.db.getSession("s");
-      await assert.rejects(h.conversions.change("s", "orchestrator", "normal", h.defaults, () => null), boundary === "tui" ? /Close the Native TUI/ : /rebuilding system instructions/);
-      assert.deepEqual(h.db.getSession("s"), before);
-      assert.equal(h.commands.length, 0);
-    } finally { h.db.close(); }
-  }
+test("Claude without mutable resumed instructions refuses conversion before dispatch", async () => {
+  const h = harness();
+  try {
+    delete h.metadata.agents[0]!.capabilities!.claudeMutableSystemPromptFlag;
+    h.db.registerRunner(h.metadata, 20, PROTOCOL_VERSION);
+    const before = h.db.getSession("s");
+    await assert.rejects(h.conversions.change("s", "orchestrator", "normal", h.defaults, () => null),
+      /rebuilding system instructions/);
+    assert.deepEqual(h.db.getSession("s"), before);
+    assert.equal(h.commands.length, 0);
+  } finally { h.db.close(); }
 });
 
 test("a lost prepare reply remains fenced and reconciles only the exact runner receipt", async () => {

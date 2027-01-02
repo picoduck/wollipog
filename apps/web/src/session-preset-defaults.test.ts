@@ -144,7 +144,7 @@ test("the Orchestrator preset applies only where independent provider permission
   const runnerRequirement = "This machine needs a newer runner for independent Orchestrator provider permissions. Update and restart the runner.";
   const additive = {
     controlPlaneSupportsRole: true, runnerProtocolVersion: PROTOCOL_VERSION, driver: "claude-code" as const,
-    contextKind: "native", hostExecutionTarget: true, nativeTui: false, strictProjectIsolation: false,
+    contextKind: "native", hostExecutionTarget: true, strictProjectIsolation: false,
     savedOrchestratorDefault: false,
   };
   assert.equal(orchestratorPresetPermissionsReason(additive), undefined);
@@ -191,7 +191,6 @@ test("the Orchestrator preset applies only where independent provider permission
     /^This agent's adapter can't run an Orchestrator with normal permissions, so the preset sets them\.$/);
   assert.match(orchestratorPresetPermissionsReason({ ...additive, contextKind: "wsl" }) ?? "", /Only Claude Code, Codex and Pi on this machine's host keep normal permissions/);
   assert.match(orchestratorPresetPermissionsReason({ ...additive, hostExecutionTarget: false }) ?? "", /on this machine's host/);
-  assert.match(orchestratorPresetPermissionsReason({ ...additive, nativeTui: true }) ?? "", /Native TUI/);
   assert.match(orchestratorPresetPermissionsReason({ ...additive, savedOrchestratorDefault: true }) ?? "", /Your saved default is the Orchestrator preset/);
   const olderServer = orchestratorPresetPermissionsReason({ ...additive, controlPlaneSupportsRole: false }) ?? "";
   assert.equal(olderServer, "This version of Wollipog can't give an Orchestrator normal permissions, so the preset sets them. Update Wollipog to change that.");

@@ -110,7 +110,7 @@ test("every mode that can approve an escalation is withheld from the profile", (
   for (const mode of [undefined, ""] as const) {
     assert.ok(codexPermissionProfileEscalationLoss({ kind: "explicit", permissionMode: mode }), String(mode));
   }
-  // A native TUI and a resumed `codex exec` turn run under Codex's own approval-capable default.
+  // A resumed `codex exec` turn runs under Codex's own approval-capable default.
   assert.ok(codexPermissionProfileEscalationLoss({ kind: "implicit" }));
 });
 
@@ -603,7 +603,7 @@ test("an approval-capable mode keeps its legacy launch, and is never even probed
     { kind: "explicit", permissionMode: "auto-review" },
     { kind: "explicit", permissionMode: "on-request" },
     { kind: "explicit", permissionMode: "read-only" },
-    // A TUI and a resumed `codex exec` turn ran under Codex's own approval-capable default.
+    // A resumed `codex exec` turn ran under Codex's own approval-capable default.
     { kind: "implicit" },
   ] as const) {
     let probed = false;

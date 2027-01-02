@@ -264,105 +264,31 @@ export function TerminalSearchControls({
   );
 }
 
-/** One kind of tab New Tab can open. An unavailable kind stays listed with its reason (§9.1). */
-export interface TerminalTabKind {
-  label: string;
-  description?: string;
-  unavailableReason?: string | null;
-  open: () => void;
-}
-
-/**
- * New Tab: one icon button. With more than one kind of tab (a shell and the agent's own TUI) it opens
- * a menu above the head, so it covers the content over a bottom dock rather than the output under it
- * (below only when there is no room above), each item with its second line; with only a shell it
- * opens one directly. It is busy while a tab opens.
- */
-export function TerminalNewTab({ id, kinds, busy, disabledReason, size = "sm" }: {
+/** New Tab: one icon button that opens a shell. It is busy while the shell opens. */
+export function TerminalNewTab({ id, busy, disabledReason, size = "sm", onOpen }: {
   /** The button's id, so a host can return focus to it. */
   id: string;
-  kinds: readonly TerminalTabKind[];
   busy: boolean;
-  /** Why nothing can open at all (the machine is offline); only used without a menu. */
-  disabledReason?: string | null;
+  /** Why a shell can't open (the machine is offline); null when it can. */
+  disabledReason: string | null;
   size?: TerminalHeadButtonSize;
+  onOpen: () => void;
 }) {
-  const [open, setOpen] = useState(false);
-  const menu = useAccessibleMenu(open, setOpen, "terminal-new-tab", "item", { reachUnavailable: true });
-  const single = kinds.length === 1 ? kinds[0] : null;
   const { className, iconSize } = headButton(size);
-
-  if (single) {
-    return (
-      <BusyButton
-        id={id}
-        className={className}
-        icon={<PlusIcon size={iconSize} />}
-        busy={busy}
-        progress="Opening a shell…"
-        aria-label="New Tab"
-        title={disabledReason ?? "New Tab"}
-        disabled={Boolean(disabledReason)}
-        onClick={single.open}
-      >
-        {null}
-      </BusyButton>
-    );
-  }
-
-  const choose = (kind: TerminalTabKind) => {
-    // A menu opened before a tab started opening (the dock's automatic first shell) stays open, so it
-    // refuses a second open while busy, as the busy trigger does.
-    if (busy || kind.unavailableReason) return;
-    menu.triggerRef.current?.focus();
-    menu.close(false);
-    kind.open();
-  };
   return (
-    <>
-      <BusyButton
-        id={id}
-        ref={menu.triggerRef}
-        className={className}
-        icon={<PlusIcon size={iconSize} />}
-        busy={busy}
-        progress="Opening a tab…"
-        aria-label="New Tab"
-        title="New Tab"
-        aria-haspopup="menu"
-        aria-expanded={open}
-        aria-controls={open ? menu.menuId : undefined}
-        onClick={menu.toggle}
-        onKeyDown={busy ? undefined : menu.onTriggerKeyDown}
-      >
-        {null}
-      </BusyButton>
-      {open && (
-        <MenuSurface
-          surfaceRef={menu.menuRef}
-          anchor={{ trigger: menu.triggerRef }}
-          id={menu.menuId}
-          label="New Tab"
-          align="end"
-          prefer="above"
-          tabIndex={-1}
-          onDismiss={() => menu.close(true)}
-          onKeyDown={menu.onMenuKeyDown}
-        >
-          {kinds.map((kind) => (
-            <MenuItem
-              key={kind.label}
-              data-menu-label={kind.label}
-              aria-disabled={kind.unavailableReason ? true : undefined}
-              description={kind.unavailableReason || kind.description}
-              onClick={() => choose(kind)}
-            >
-              {kind.label}
-            </MenuItem>
-          ))}
-        </MenuSurface>
-      )}
-    </>
+    <BusyButton
+      id={id}
+      className={className}
+      icon={<PlusIcon size={iconSize} />}
+      busy={busy}
+      progress="Opening a shell…"
+      aria-label="New Tab"
+      title={disabledReason ?? "New Tab"}
+      disabled={disabledReason !== null}
+      onClick={onOpen}
+    >
+      {null}
+    </BusyButton>
   );
 }
 
@@ -378,7 +304,8 @@ export interface TerminalMoveAction {
 /**
  * More Terminal Actions (⋯, §9.1): one item, the move to the terminal's other place (Move to Right
  * Panel in the dock, #2869; Move to Bottom Dock in the panel's Terminal tool, #2868), with its second
- * line. From the dock's head it opens above, as New Tab does; on a phone it is a sheet.
+ * line. From the dock's head it opens above, so it covers the content over the dock rather than the
+ * output; on a phone it is a sheet.
  */
 export function TerminalMoreActions({ id, size = "sm", prefer, action }: {
   /** The button's id, so a host can return focus to it. */

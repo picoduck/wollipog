@@ -162,7 +162,6 @@ import {
   markAgentControlCredentialRejected,
   provisionAgentControl,
   relayAgentControlRequest,
-  releaseDeletedSessionAgentControl,
   removeAgentControlFiles,
   sweepAgentControlFiles,
 } from "./agent-control.js";
@@ -244,7 +243,6 @@ import {
   skillReconciliationProviderAccountPlan,
   type ProviderAccountCooldownStore,
 } from "./provider-accounts.js";
-import { providerHomeLaunchRefusal } from "./provider-home-launch-refusal.js";
 import { ProviderHomeLeaseError } from "./provider-home-lease-worker-protocol.js";
 import { providerReadinessObservation, mergeInstallationAndAccountReadiness } from "./provider-readiness.js";
 import { inheritProviderPlugins, pluginProviderForDriver } from "./provider-plugins.js";
@@ -293,9 +291,6 @@ import {
   searchWorkspaceReferences,
 } from "./session-files.js";
 import { ShellManager } from "./shell-manager.js";
-import { AgentTuiPreparations, agentTuiProviderEnvironment, prepareAgentTuiLaunch } from "./agent-tui.js";
-import { provisionAgentTuiManagedWorktreeGuard } from "./agent-tui-guard.js";
-import { UnguardedAgentTuiRegistry } from "./agent-tui-guard-notice.js";
 import { capabilitiesFor } from "./catalog.js";
 import { createPromptImageFetcher } from "./prompt-image-fetch.js";
 import {
@@ -1637,14 +1632,13 @@ const sessions: SessionManager = new SessionManager(() => {}, log, store, config
       sessions.noticeSessionLaunch(meta.sessionId,
         "Wollipog MCP tools are unavailable for Antigravity. The current control plane or execution target does not support session Agent Control.");
     }
-    // #1499: a structured Codex launch carries the same `PreToolUse` guard a Codex TUI has had
-    // since #1377. Without it the managed-worktree veto lives only in the driver's approval
+    // #1499: a Codex launch carries the managed-worktree `PreToolUse` guard. Without it the managed-worktree veto lives only in the driver's approval
     // handling, which is reachable only while every escalation is routed to the human — so
     // `auto-review` silently became manual review in every session that owns a worktree. With it
     // the veto runs at the tool-call boundary whoever reviews, and `buildCodexTurnParams` gives
     // the turn back to Guardian.
     //
-    // Unlike a TUI, a failure here is NOT a refusal. A structured session still has the driver's
+    // A failure here is NOT a refusal. The session still has the driver's
     // own approval-time veto, so an unguarded launch simply keeps routing escalations to the
     // human, which is exactly the behaviour it had before this. The runner says which it got.
     //
@@ -1868,13 +1862,10 @@ authorizeSubscriptionUsageProbe = (agent, env, sourceId) =>
   sessions.prepareSubscriptionUsageProbe(agent, env, sourceId);
 const sessionStarts = new SessionStartFence();
 const pendingShellOpenCancellations = new PendingShellOpenCancellations();
-const agentTuiPreparations = new AgentTuiPreparations();
 
 // Per-session shells (Shells panel). Live output bypasses the general outbox so console spam
 // cannot evict session events. ShellManager retains a bounded sequenced tail and replays an
 // authoritative inventory after every registration instead.
-/** Agent TUIs running without the managed-worktree guard, which a later worktree cannot reach (#1438). */
-const unguardedAgentTuis = new UnguardedAgentTuiRegistry();
 // Writer lifecycle diagnostics are native-Linux only and never gate reviewer admission.
 const reviewWriters = new ReviewWriterRegistry(process.platform === "linux"
   ? join(config.dataDir, "unprotected-agent-writers") : undefined);
@@ -1887,10 +1878,9 @@ const shells = new ShellManager({
     }
   },
   onExit: (shellId, sessionId, code, outputSeq) => {
-    unguardedAgentTuis.exited(shellId);
     sendUp({ type: "shell_exit", sessionId, shellId, code, outputSeq });
   },
-}, undefined, reviewWriters, providerProcesses);
+});
 sessions.setWorktreeShellRetirement((sessionId, context, path) =>
   shells.closeForWorktree(sessionId, context, path));
 // Keep the Claude managed-worktree guard's protection set live: a worktree created, activated,
@@ -1953,20 +1943,8 @@ sessions.setGuardStateSandbox({
     }, isolation, cwd);
   },
 });
-sessions.setManagedWorktreeGuardRefresh((meta, protections) => {
-  const outcome = refreshClaudeGuardProtections(meta.sessionId, protections, claudeHookHost.configDir);
-  // A TUI opened without the guard cannot be given one, so the refresh above does nothing for it.
-  // The first worktree the session acquires under such a TUI is announced instead (#1438).
-  // The caller reads an exception from here as a failed refresh and stops the provider, so a
-  // notice that cannot be delivered is logged and never thrown.
-  try {
-    const notice = unguardedAgentTuis.protectionsChanged(meta.sessionId, protections.length);
-    if (notice) sessions.noticeManagedWorktreeGuard(meta.sessionId, notice);
-  } catch (error) {
-    log(`managed worktree guard notice failed: ${errText(error)}`);
-  }
-  return outcome;
-});
+sessions.setManagedWorktreeGuardRefresh((meta, protections) =>
+  refreshClaudeGuardProtections(meta.sessionId, protections, claudeHookHost.configDir));
 sessions.backgroundPolicies = backgroundPolicies;
 sessions.reconcileStore(!!tunnel); // demote stale sessions and replay cleanup only after shell retirement is wired
 
@@ -3145,7 +3123,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
         : tunnel && runnerSupportsProtocol(controlPlaneProtocolVersion, "backgroundSshLifecycle"))) {
         // A parked provider can be resumed. Detached jobs and pending continuations cannot.
         const active = msg.modeChange
-          ? sessions.hasSshMigrationWork() || sessionStarts.busy || agentTuiPreparations.busy ||
+          ? sessions.hasSshMigrationWork() || sessionStarts.busy ||
             shells.snapshots().some(shell => shell.status !== "exited") || npmRecovery.running || harnessUpdater.running ||
             antigravitySetup.busyWithOperation() ||
             !!metadata.providerLogins?.some(login => ["starting", "awaiting_code", "waiting_for_provider"].includes(login.status))
@@ -3664,9 +3642,6 @@ function handleCommand(msg: ControlPlaneToRunner): void {
     case "stop_session":
       try {
         sessions.stop(msg.sessionId);
-        if (store.readMeta(msg.sessionId)?.config?.permissionMode === "orchestrator") {
-          shells.closeForSession(msg.sessionId, "agent_tui");
-        }
         if (msg.operationId) {
           sendUp({
             type: "stop_session_result",
@@ -3728,7 +3703,6 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       void sessions.delete(msg.sessionId).catch((error) => {
         log(`session deletion failed for ${msg.sessionId}: ${errText(error)}`);
       });
-      agentTuiPreparations.cancel(msg.sessionId);
       shells.closeForSession(msg.sessionId);
       removeClaudeHookFiles(msg.sessionId, claudeHookHost.configDir);
       void guardSockets.close(msg.sessionId);
@@ -3958,7 +3932,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       void harnessUpdater.apply({ ...msg, type: "update_harness" }, () => metadata.agents,
         () => registered && ws === connection && ws?.readyState === WebSocket.OPEN &&
           discoveryCoordinator.idle && sessions.liveSessionIds().length === 0 &&
-          (!automatic || (!sessionStarts.busy && !agentTuiPreparations.busy && !npmRecovery.running &&
+          (!automatic || (!sessionStarts.busy && !npmRecovery.running &&
             !shells.snapshots().some(shell => shell.status !== "exited") &&
             !metadata.providerLogins?.some(login => ["starting", "awaiting_code", "waiting_for_provider"].includes(login.status)))) &&
           antigravitySetup.current().managedInstall?.operation?.status !== "running",
@@ -4440,7 +4414,7 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       runCommandTask("prepare_session_role", sessions.prepareSessionRole(msg, () => {
         removeAgentControlFiles(msg.sessionId, agentControlHost.configDir);
         removeClaudeHookFiles(msg.sessionId, claudeHookHost.configDir);
-      }, () => shells.snapshots().some((shell) => shell.sessionId === msg.sessionId && shell.kind === "agent_tui" && shell.status !== "exited")).then(sendUp));
+      }).then(sendUp));
       break;
     case "commit_session_role":
       sendUp(sessions.commitSessionRole(msg));
@@ -4638,131 +4612,21 @@ function handleCommand(msg: ControlPlaneToRunner): void {
       break;
     case "shell_open": {
       runCommandTask("shell_open", handleShellOpenCommand(msg, {
-        waitForSessionStart: (sessionId) => sessionStarts.wait(sessionId),
-        registerPending: (shellId) => pendingShellOpenCancellations.register(shellId),
-        unregisterPending: (shellId) => pendingShellOpenCancellations.unregister(shellId),
         consumeCancellation: (shellId) => pendingShellOpenCancellations.consume(shellId),
-        sessionCanOpen: (sessionId) => sessions.sessionCanOpen(sessionId),
         resolveTarget: (sessionId) => sessionFilesTarget(sessionId),
         targetError: (target) => sessionFilesTargetError(target),
         resolveCleanupBoundary: (sessionId, worktreePath) =>
           sessions.worktreeShellCleanupBoundary(sessionId, worktreePath),
-        launchEpoch: (sessionId) => sessions.agentTuiLaunchEpoch(sessionId),
-        resolveAgentTuiLaunch: (meta, assertCurrent) => agentTuiPreparations.run(meta.sessionId, (signal) => prepareAgentTuiLaunch(meta, {
-          signal,
-          controlPlaneProtocolVersion,
-          acquireProviderHome: (prepared) => sessions.acquireAgentTuiProviderHome(prepared),
-          executionIsolationMode: config.executionIsolation.mode,
-          prepareScratch: (prepared) => sessions.prepareOrchestratorScratch(prepared),
-          // Deletion arriving during that awaited scratch preparation must refuse the open before
-          // `provision` writes an agent-control credential file or registers a credential (#1379).
-          assertSessionNotDeleted: (sessionId) => void agentTuiSessionMeta(sessionId),
-          assertLaunchCurrent: assertCurrent,
-          agentEnvironment: sessionAgentEnvironment,
-          provision: async (prepared) => {
-            prepared.env = agentTuiProviderEnvironment(prepared, sessionAgentEnvironment(prepared));
-            const providerRelay = await providerAgentControlRelay(prepared);
-            // A session deleted while its relay was prepared mints no credential (#1735).
-            agentTuiSessionMeta(prepared.sessionId);
-            await provisionAgentControl(prepared, {
-              signal,
-              owner: signal, // One per open, so it identifies this launch.
-              controlPlaneUrl: config.controlPlaneUrl, controlPlaneProtocolVersion,
-              allowInsecureTransport, registerCredential: registerAgentControlCredential,
-              executionIsolationMode: config.executionIsolation.mode,
-              ...providerRelay,
-              // Codex's own configuration governs a TUI's approvals, so its boundary stays unrecorded.
-              commandNetwork: { namespace: currentNetworkNamespace() },
-              orchestratorProjectPaths: config.workspaces.map((workspace) => workspace.path),
-              assistantProxy: assistantProxies,
-              assistantConfigDir: claudeHookHost.configDir,
-            }, log, agentControlHost);
-          },
-          releaseProvisioned: (sessionId) => releaseDeletedSessionAgentControl({ sessionId, owner: signal }, {
-            configDir: agentControlHost.configDir,
-            isDeleted: (id) => store.isDeleted(id),
-            closeRelays: (id) => Promise.all([agentControlRelays.close(id), agentControlFifoRelays?.close(id)]),
-            log,
-          }),
-          // A Codex TUI denies the runner's hook state directory through its own sandbox (#1336).
-          hookStateDir: claudeHookHost.configDir,
-          // The TUI is a spawn like any other: it gets the same fresh settings document and the
-          // same live protection list a runner-driven launch gets (#1337).
-          provisionManagedWorktreeGuard: (prepared, cwd, observer) => provisionAgentTuiManagedWorktreeGuard(
-            prepared,
-            {
-              controlPlaneUrl: config.controlPlaneUrl,
-              controlPlaneProtocolVersion,
-              enabled: claudeHookFeatureEnabled,
-              onProcess: observer?.onProcess,
-              allowInsecureTransport,
-              registerCredential: registerPolicyHookCredential,
-              // Resolved when provisioning runs, never from the launch snapshot: that snapshot
-              // predates the awaited worktree proof and the Orchestrator's scratch and credential
-              // preparation, and writing a stale inventory would overwrite the live refresh —
-              // leaving a worktree created in that window unprotected for the running provider
-              // too. A session deleted inside the same window is refused here, before the guard
-              // writes anything (#1337).
-              protections: () => sessions.managedWorktreeGuardProtections(
-                agentTuiSessionMeta(prepared.sessionId),
-              ),
-              guardSocket: () => memoryGuardSocket(prepared, () => sessions.managedWorktreeGuardProtections(
-                agentTuiSessionMeta(prepared.sessionId),
-              )),
-            },
-            log,
-            claudeHookHost,
-            cwd,
-          ),
-        })),
-        open: (message, target, launch, cleanupBoundary) => {
-          // Once the TUI process exists it owns the launch's provider-HOME reference (#3238): the
-          // reference settles on the TUI tree's proof when the TUI ends, however it ends.
-          const providerHome = launch?.providerHome;
-          const opened = shells.open(
-            message.shellId,
-            message.sessionId,
-            target.root,
-            target.context,
-            { cols: message.cols, rows: message.rows },
-            {
-              name: message.name,
-              createdAt: message.createdAt,
-              kind: message.kind,
-              launch,
-              ...cleanupBoundary,
-              ...(providerHome ? {
-                onEnded: (proven: boolean) => {
-                  void providerHome.settle(proven).catch((error) => {
-                    log(`Agent TUI provider-home settlement failed: ${errText(error)}`);
-                  });
-                },
-              } : {}),
-            },
-          );
-          // Recorded only once the TUI really is running. The protection set is read NOW, not from
-          // the launch: a worktree created while the launch was being prepared is as unprotected in
-          // an unguarded TUI as one created afterwards (#1438).
-          // The shell is already running, so bookkeeping must not fail the open it follows.
-          try {
-            const current = launch ? store.readMeta(message.sessionId) : null;
-            const notice = launch && unguardedAgentTuis.opened(
-              message.shellId,
-              message.sessionId,
-              launch.managedWorktreeGuard,
-              current ? sessions.managedWorktreeGuardProtections(current).length : 0,
-            );
-            if (notice) sessions.noticeManagedWorktreeGuard(message.sessionId, notice);
-          } catch (error) {
-            log(`managed worktree guard notice failed: ${errText(error)}`);
-          }
-          return opened;
-        },
+        open: (message, target, cleanupBoundary) => shells.open(
+          message.shellId,
+          message.sessionId,
+          target.root,
+          target.context,
+          { cols: message.cols, rows: message.rows },
+          { name: message.name, createdAt: message.createdAt, ...cleanupBoundary },
+        ),
         send: (result) => sendUp(result),
         errorText: (error) => errText(error),
-        providerHomeRefusal: (error, meta) =>
-          runnerSupportsProtocol(controlPlaneProtocolVersion, "providerHomeAgentTuiRefusals")
-            ? providerHomeLaunchRefusal(error, meta) : undefined,
       }));
       break;
     }
@@ -4817,25 +4681,6 @@ async function handleHostAction(msg: HostActionMessage): Promise<void> {
   }
 }
 
-/**
- * The session's CURRENT metadata for a Native TUI launch, or the shell-open refusal once deletion
- * has fenced it.
- *
- * Every preparation step that writes runner-owned state for a TUI open resolves the session
- * through this, and does so before it writes: `delete_session` removes this session's hook (#1337)
- * and agent-control (#1379) files synchronously, while the availability check that refuses the
- * open runs only after the launch has been built. Recreating either set in that window leaves
- * live-looking credential material behind, for a session that no longer exists, until the next
- * runner startup sweep. Reading the current metadata rather than the launch snapshot matters for
- * the same reason: the snapshot predates the awaited preparation this fence exists to cover.
- */
-function agentTuiSessionMeta(sessionId: string): SessionMeta {
-  const current = store.readMeta(sessionId);
-  if (!current || store.isDeleted(sessionId)) throw new Error("session is being deleted");
-  if (current.roleConversion && current.roleConversion.state !== "applied") throw new Error("wait for the session role change to finish");
-  return current;
-}
-
 /** Files/shells: resolve the session's root from box meta (worktreePath ?? repoPath) — the
  * dashboard only ever names root-relative paths, in this box's own context (native or WSL).
  * "pending" while worktree setup is still in flight: falling back to repoPath in that window
@@ -4848,7 +4693,7 @@ async function sessionFilesTarget(
   if (!meta || store.isDeleted(sessionId)) return null;
   if (meta.worktreePending) return "pending";
   // A selected worktree can disappear or be replaced between turns exactly as it can before a
-  // provider launch, and shells, the Native TUI, and Files would otherwise open on whatever now
+  // provider launch, and shells and Files would otherwise open on whatever now
   // occupies the path — or report a bare ENOENT for a directory the user never chose.
   const failure = await sessions.sessionWorktreeRootFailure(meta);
   // Verification awaits Git. Answer with metadata read after that window, never the snapshot taken

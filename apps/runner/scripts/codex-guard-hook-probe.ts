@@ -1,11 +1,9 @@
 /**
  * Measure whether a Codex `PreToolUse` hook actually runs, and still denies an already-APPROVED
- * escalated command, under `codex app-server` (#1499), and measure hash trust on exec/TUI (#1488).
+ * escalated command, under `codex app-server` (#1499), and measure hash trust on exec (#1488).
  *
- *   pnpm probe:codex-guard-hook            # real `codex`, Git, POSIX shell and Python 3 (PTY)
- *   pnpm probe:codex-guard-hook --cli-only # exec + real TUI, including foreign-hook controls
- *   pnpm probe:codex-guard-hook --exec-only
- *   pnpm probe:codex-guard-hook --tui-only
+ *   pnpm probe:codex-guard-hook            # real `codex`, Git and a POSIX shell
+ *   pnpm probe:codex-guard-hook --cli-only # exec only, including foreign-hook controls
  *   CODEX_BIN=/path/to/codex pnpm probe:codex-guard-hook
  *
  * This is NOT part of `pnpm test`: it spawns real Codex entry points and takes about a minute.
@@ -24,8 +22,7 @@
  *      denial lands BEFORE the approval is raised, so a protected command never becomes a prompt.
  *
  * The CLI matrix proves a matching hash fires and allows/denies, while foreign untrusted hooks
- * stay gated. Untrusted/stale-hash controls skip ours; a bypass control fires both hooks. TUI
- * onboarding explicitly continues WITHOUT trusting hooks. Each CLI case checks an execution file,
+ * stay gated. Untrusted/stale-hash controls skip ours; a bypass control fires both hooks. Each CLI case checks an execution file,
  * invocation logs and deny evidence; a timeout or missing turn is a failure.
  *
  * Nothing here reaches the external network or a real model: the model is a scripted local
@@ -139,9 +136,8 @@ function runTurn(fixture: Fixture, args: readonly string[], extras: Json, accept
 function readInventory(fixture: Fixture, args: readonly string[]): Promise<Json[]> {
   return guardPhase("inventory", 30_000, () => readInventoryImpl(fixture, args));
 }
-function runCliTurn(fixture: Fixture, args: string[], entry: "exec" | "tui"): Promise<string> {
-  return guardPhase(entry === "exec" ? "cli-exec" : "cli-tui", TURN_TIMEOUT_MS + 5_000,
-    () => runCliTurnImpl(fixture, args, entry));
+function runCliTurn(fixture: Fixture, args: string[]): Promise<string> {
+  return guardPhase("cli-exec", TURN_TIMEOUT_MS + 5_000, () => runCliTurnImpl(fixture, args));
 }
 
 /** Drive one real `codex app-server` turn and report what the command did. */
@@ -292,26 +288,23 @@ function hookArgs(fixture: Fixture): string[] {
   return ["-c", `hooks.PreToolUse=[{matcher="${MATCHER}",hooks=[{type="command",command="/bin/bash ${fixture.hook}"}]}]`];
 }
 
-/** A real interactive terminal, including the cursor-position handshake Codex requires. */
-export function runCliTurnImpl(fixture: Fixture, args: string[], entry: "exec" | "tui", spawnImpl = spawn): Promise<string> {
-  const common = [...args, "-a", "never", "-s", "danger-full-access"];
+/** One real `codex exec` turn. */
+export function runCliTurnImpl(fixture: Fixture, args: string[], spawnImpl = spawn): Promise<string> {
   return new Promise((resolve) => {
     let output = "";
     let settled = false;
     let stopping = false;
     let ending = "";
     let shutdownTimer: ReturnType<typeof setTimeout> | undefined;
-    let stop: () => void = () => {};
-    let forceStop: () => void = () => {};
     const finish = (suffix = "") => {
       if (stopping || settled) return;
       stopping = true;
       ending = suffix;
       stop();
-      // A PTY helper/descendant can retain its pipes after termination. Never wait forever
-      // for close: preserve the timeout as unavailable and force the helper down after grace.
+      // A descendant can retain its pipes after termination. Never wait forever for close:
+      // preserve the timeout as unavailable and force the process down after grace.
       shutdownTimer = setTimeout(() => {
-        forceStop();
+        stop();
         complete("\nTIMED OUT: CLI shutdown did not close within 5000ms");
       }, 5_000);
     };
@@ -323,72 +316,16 @@ export function runCliTurnImpl(fixture: Fixture, args: string[], entry: "exec" |
       resolve(output + ending + suffix);
     };
     const timer = setTimeout(() => finish("\nTIMED OUT"), TURN_TIMEOUT_MS);
-    if (entry === "exec") {
-      const child = ownProbeProcess(spawnImpl(CODEX, [...common, "exec", "--json", "go"], {
-        cwd: fixture.repo, env: probeEnv(fixture), stdio: ["ignore", "pipe", "pipe"], detached: true,
-      }));
-      stop = () => killTree(child);
-      forceStop = stop;
-      child.stdout.on("data", (chunk: Buffer) => { output += chunk.toString(); });
-      child.stderr.on("data", (chunk: Buffer) => { output += chunk.toString(); });
-      child.on("error", (error) => complete(`\nSPAWN FAILED: ${error.message}`));
-      child.on("close", (code) => complete(code === 0 ? "" : `\nEXIT ${code}`));
-    } else {
-      // Python's standard-library PTY avoids a native node-pty build prerequisite for this probe.
-      const terminal = ownProbeProcess(spawnImpl("python3", ["-u", "-c", PTY_DRIVER,
-        CODEX, ...common, "--no-alt-screen", "go"], {
-        cwd: fixture.repo, env: probeEnv(fixture), stdio: ["ignore", "pipe", "pipe"],
-      }), false);
-      stop = () => { terminal.kill("SIGTERM"); };
-      forceStop = () => { terminal.kill("SIGKILL"); terminal.stdout.destroy(); terminal.stderr.destroy(); };
-      terminal.stdout.on("data", (chunk: Buffer) => {
-        if (process.env.PROBE_DEBUG) process.stderr.write(chunk);
-        output += chunk.toString();
-        if (output.replace(/\x1b\[[0-9;?]*[A-Za-z]/gu, "").includes("finished")) finish();
-      });
-      terminal.stderr.on("data", (chunk: Buffer) => { output += chunk.toString(); });
-      terminal.on("error", (error) => complete(`\nSPAWN FAILED: ${error.message}`));
-      terminal.on("close", (code) => complete(`\nEXIT ${code}`));
-    }
+    const child = ownProbeProcess(spawnImpl(CODEX, [...args, "-a", "never", "-s", "danger-full-access", "exec", "--json", "go"], {
+      cwd: fixture.repo, env: probeEnv(fixture), stdio: ["ignore", "pipe", "pipe"], detached: true,
+    }));
+    const stop = () => killTree(child);
+    child.stdout.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+    child.stderr.on("data", (chunk: Buffer) => { output += chunk.toString(); });
+    child.on("error", (error) => complete(`\nSPAWN FAILED: ${error.message}`));
+    child.on("close", (code) => complete(code === 0 ? "" : `\nEXIT ${code}`));
   });
 }
-
-const PTY_DRIVER = String.raw`
-import fcntl, os, pty, signal, struct, sys, termios, time
-pid, fd = pty.fork()
-if pid == 0:
-    os.execvpe(sys.argv[1], sys.argv[1:], os.environ)
-def stop(*_):
-    try: os.killpg(pid, signal.SIGKILL)
-    except ProcessLookupError: pass
-    os.waitpid(pid, 0)
-    sys.exit(0)
-signal.signal(signal.SIGTERM, stop)
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 120, 0, 0))
-pending = b""
-skipped_review = False
-try:
-    while True:
-        data = os.read(fd, 65536)
-        if not data: break
-        os.write(1, data)
-        pending += data
-        if b"Hooks need review" in pending and not skipped_review:
-            # Continue without granting trust to either hook. Existing hash trust must suffice.
-            time.sleep(0.2)
-            os.write(fd, b"3")
-            time.sleep(0.2)
-            os.write(fd, b"\r")
-            skipped_review = True
-        for query, answer in [(b"\x1b[6n", b"\x1b[1;1R"), (b"\x1b[c", b"\x1b[?1;2c")]:
-            if query in pending:
-                os.write(fd, answer)
-                pending = pending.replace(query, b"")
-        pending = pending[-16384:]
-except OSError:
-    pass
-stop()
-`;
 
 /** Controls prove silent skipping separately from a hook that fires and allows the command. */
 export function cliProbeStatus(output: string, modelRequests: number, ok: boolean): "could not run" | "unchanged" | "changed" {
@@ -425,38 +362,34 @@ async function cliMeasurements(fixture: Fixture, model: { tool: Json | null; cal
     throw new RecordedAssumptionChanged("hooks.state inline-table disabling no longer reads back foreign disabled / own enabled");
   }
   let failures = 0;
-  for (const entry of ["exec", "tui"] as const) {
-    if (process.argv.includes("--exec-only") && entry !== "exec") continue;
-    if (process.argv.includes("--tui-only") && entry !== "tui") continue;
-    for (const test of [
-      { name: "untrusted", args, protected: true, calls: 0, foreign: 0, ran: true },
-      { name: "matching hash, deny", args: trustedArgs, protected: true, calls: 1, foreign: 0, ran: false },
-      { name: "matching hash, allow", args: trustedArgs, protected: false, calls: 1, foreign: 0, ran: true },
-      { name: "stale hash", args: [...args, "-c", override("stale")], protected: true, calls: 0, foreign: 0, ran: true },
-      { name: "bypass control", args: [...args, "--dangerously-bypass-hook-trust"], protected: false, calls: 1, foreign: 1, ran: true },
-      { name: "isolated bypass, deny", args: isolatedBypassArgs, protected: true, calls: 1, foreign: 0, ran: false },
-      { name: "isolated bypass, allow", args: isolatedBypassArgs, protected: false, calls: 1, foreign: 0, ran: true },
-    ]) {
-      writeFileSync(fixture.hookLog, "");
-      writeFileSync(foreignLog, "");
-      rmSync(executed, { force: true });
-      model.calls = 0;
-      model.input = "";
-      model.tool = { cmd: `echo ${test.protected ? MARKER : "BENIGN-OK"} > '${executed}'`, shell: "/bin/sh", login: false, yield_time_ms: 1000 };
-      const output = await runCliTurn(fixture, test.args, entry);
-      const calls = readFileSync(fixture.hookLog, "utf8").split("\n").filter(Boolean).length;
-      const foreignCalls = readFileSync(foreignLog, "utf8").split("\n").filter(Boolean).length;
-      const ran = existsSync(executed);
-      const denied = model.input.includes("MANAGED_WORKTREE_REFUSAL");
-      const ok = calls === test.calls && foreignCalls === test.foreign && ran === test.ran &&
-        (test.ran || denied) && model.calls >= 2 && !output.includes("TIMED OUT");
-      if (!ok) failures++;
-      probeResult(`${entry} hook trust: ${test.name}`, cliProbeStatus(output, model.calls, ok),
-        `ownCalls=${calls}; foreignCalls=${foreignCalls}; executed=${ran}; denied=${denied}; modelRequests=${model.calls}`, GUARD_DOCUMENTATION);
-      process.stdout.write(`${ok ? "ok  " : "FAIL"}  ${entry} · ${test.name}: own×${calls} foreign×${foreignCalls} ran=${ran} denied=${denied} model×${model.calls}\n`);
-      if (!ok || process.env.PROBE_DEBUG) process.stderr.write(output.slice(-6000) + "\n");
-      if (output.includes("TIMED OUT")) throw new Error(`${entry} did not complete a real turn`);
-    }
+  for (const test of [
+    { name: "untrusted", args, protected: true, calls: 0, foreign: 0, ran: true },
+    { name: "matching hash, deny", args: trustedArgs, protected: true, calls: 1, foreign: 0, ran: false },
+    { name: "matching hash, allow", args: trustedArgs, protected: false, calls: 1, foreign: 0, ran: true },
+    { name: "stale hash", args: [...args, "-c", override("stale")], protected: true, calls: 0, foreign: 0, ran: true },
+    { name: "bypass control", args: [...args, "--dangerously-bypass-hook-trust"], protected: false, calls: 1, foreign: 1, ran: true },
+    { name: "isolated bypass, deny", args: isolatedBypassArgs, protected: true, calls: 1, foreign: 0, ran: false },
+    { name: "isolated bypass, allow", args: isolatedBypassArgs, protected: false, calls: 1, foreign: 0, ran: true },
+  ]) {
+    writeFileSync(fixture.hookLog, "");
+    writeFileSync(foreignLog, "");
+    rmSync(executed, { force: true });
+    model.calls = 0;
+    model.input = "";
+    model.tool = { cmd: `echo ${test.protected ? MARKER : "BENIGN-OK"} > '${executed}'`, shell: "/bin/sh", login: false, yield_time_ms: 1000 };
+    const output = await runCliTurn(fixture, test.args);
+    const calls = readFileSync(fixture.hookLog, "utf8").split("\n").filter(Boolean).length;
+    const foreignCalls = readFileSync(foreignLog, "utf8").split("\n").filter(Boolean).length;
+    const ran = existsSync(executed);
+    const denied = model.input.includes("MANAGED_WORKTREE_REFUSAL");
+    const ok = calls === test.calls && foreignCalls === test.foreign && ran === test.ran &&
+      (test.ran || denied) && model.calls >= 2 && !output.includes("TIMED OUT");
+    if (!ok) failures++;
+    probeResult(`exec hook trust: ${test.name}`, cliProbeStatus(output, model.calls, ok),
+      `ownCalls=${calls}; foreignCalls=${foreignCalls}; executed=${ran}; denied=${denied}; modelRequests=${model.calls}`, GUARD_DOCUMENTATION);
+    process.stdout.write(`${ok ? "ok  " : "FAIL"}  exec · ${test.name}: own×${calls} foreign×${foreignCalls} ran=${ran} denied=${denied} model×${model.calls}\n`);
+    if (!ok || process.env.PROBE_DEBUG) process.stderr.write(output.slice(-6000) + "\n");
+    if (output.includes("TIMED OUT")) throw new Error("exec did not complete a real turn");
   }
   return failures;
 }
@@ -504,7 +437,7 @@ async function main(): Promise<number> {
       `\n[projects.${JSON.stringify(fixture.repo)}]\ntrust_level = "trusted"\n`);
 
     failures += await cliMeasurements(fixture, model);
-    if (process.argv.includes("--cli-only") || process.argv.includes("--exec-only") || process.argv.includes("--tui-only")) return failures ? 1 : 0;
+    if (process.argv.includes("--cli-only")) return failures ? 1 : 0;
 
     // The hash is Codex's own digest of the hook's definition, so it is read rather than computed.
     const installed = await readInventory(fixture, hookArgs(fixture));
@@ -644,6 +577,6 @@ function gitInit(fixture: Fixture): Promise<void> {
 if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) main().then((code) => { process.exitCode = code; }, (error: unknown) => {
   const changed = error instanceof RecordedAssumptionChanged;
   probeResult("hook inventory/trust contract", changed ? "changed" : "could not run",
-    changed ? error.message : "fixture, PTY, inventory or compatible app-server unavailable", GUARD_DOCUMENTATION);
+    changed ? error.message : "fixture, inventory or compatible app-server unavailable", GUARD_DOCUMENTATION);
   process.exitCode = changed ? 1 : 2;
 });

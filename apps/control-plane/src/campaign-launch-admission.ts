@@ -15,6 +15,7 @@ import {
 import type { UiEvidenceReviewEvaluation } from "./ui-evidence-review.js";
 import type { CampaignExcludedLocation } from "@wollipog/protocol";
 import { launchBoundaryRepositories, limitedLaunchLocations, type CampaignProjectLocation } from "./campaign-repository-boundary.js";
+import { launchSurfaceError } from "./launch-surface.js";
 import { issueReferenceSpans, MAX_MESSAGE_ISSUES } from "./first-message-issue-intent.js";
 
 const keys = ["repository", "repositories", "issueNumbers", "otherIssues", "objective", "operations", "delegatablePolicyIds", "issueAuthority", "budgetAuthority"];
@@ -118,7 +119,7 @@ function validOverrides(o: unknown): o is FullControlLaunchOverrides {
   if (v.session !== undefined && (!record(v.session) ||
       !only(v.session, ["agentId", "providerAccountId", "title", "useWorktree", "executionTargetId", "launchSurface", "config", "orchestrator"]) ||
       (v.session.executionTargetId !== undefined && !text(v.session.executionTargetId, 256)) ||
-      (v.session.launchSurface !== undefined && v.session.launchSurface !== "direct" && v.session.launchSurface !== "native_tui"))) return false;
+      launchSurfaceError(v.session.launchSurface)?.status === 400)) return false;
   if (v.objective !== undefined && !text(v.objective, 4000)) return false;
   if (v.operations !== undefined && (!Array.isArray(v.operations) || !v.operations.length ||
       new Set(v.operations).size !== v.operations.length ||
@@ -227,15 +228,14 @@ export function defaultLaunchAgentId(runner: RunnerView): string | undefined {
     eligible.find((agent) => agent.driver === "codex-app-server"))?.id;
 }
 
-/** Why the person's own Harness or Run On choice can't hold a Full Control root, or null (#2940).
- * Only a choice that names a known non-host target or Native TUI is refused here, in words; every
+/** Why the person's own Run On choice can't hold a Full Control root, or null (#2940). Only a
+ * choice that names a known non-host target or the removed Native TUI is refused here, in words; every
  * other choice, an unknown or unavailable target included, goes to the ordinary creation
  * validator, which also refuses both of these. Nothing is ever replaced by the host default. */
 export function fullControlRootPlacementRefusal(request: FullControlLaunchRequest, targets: ReadonlyArray<Pick<ExecutionTargetDefinition, "id" | "adapter">>): string | null {
   const session = request.overrides?.session;
-  if (session?.launchSurface === "native_tui") {
-    return "Full Control needs the Direct harness, because Native TUI doesn't track usage or show approval cards. Choose Direct under Harness.";
-  }
+  const surfaceError = launchSurfaceError(session?.launchSurface);
+  if (surfaceError) return surfaceError.error;
   const target = session?.executionTargetId === undefined ? undefined : targets.find((item) => item.id === session.executionTargetId);
   return target && target.adapter !== "host"
     ? `An Orchestrator runs only on its machine's host, so Full Control can't start on a ${target.adapter} target. Choose a host target under Run On.`

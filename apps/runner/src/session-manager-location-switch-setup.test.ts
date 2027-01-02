@@ -4103,7 +4103,7 @@ test("a launch that fails after its setup keeps work written once setup ended: i
     git(app, "add", ".wollipog.json");
     git(app, "commit", "--quiet", "-m", "base with setup");
     manager.configureSharedDirectories([{ id: "app", name: "App", path: realpathSync(app) }] as never);
-    // Setup has resolved and the worktree is open to the Native TUI, shells and Files. Someone writes there,
+    // Setup has resolved and the worktree is open to shells and Files. Someone writes there,
     // then the provider launch fails.
     let worktree = "";
     const internals = manager as unknown as { launch: (meta: { worktreePath: string | null }, ...rest: unknown[]) => Promise<boolean> };

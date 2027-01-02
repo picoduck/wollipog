@@ -318,18 +318,6 @@ and the same guidance, worded for a fork ("so the fork didn't start. Try again o
 with the runner's message under its details. A fork is never waited for. The source session is
 unaffected. Older peers keep the text-only failure.
 
-### Refused Agent TUIs
-
-An ordinary Agent TUI runs in its session's provider account: the runner resolves the account's
-`CLAUDE_CONFIG_DIR` / `CODEX_HOME` when the TUI opens and leases exactly that HOME, without writing
-the environment to session metadata (#3338). A TUI of a session without an account leases the HOME
-it inherits, including the runner's own `CLAUDE_CONFIG_DIR` / `CODEX_HOME`. A v258 runner returns the
-lease's typed `providerHomeRefusal` in `shell_open_result` for a v258 control plane, which passes it
-on with the open's error. The terminal's notice then shows the guidance of a refused session launch,
-worded for the TUI ("so the Agent TUI didn't open. Try again once it's free."), in place of the
-generic Terminal Error. An Agent TUI is never waited for, and the session itself is unaffected.
-Older peers keep the text-only failure.
-
 ## Set Up and Recover Onboarding
 
 Two control planes connected to the same SSH account share the runner user's own provider HOME,
@@ -398,8 +386,8 @@ see [Profile Marker Operations](provider-home-lease-worker.md#profile-marker-ope
 is no inspect-then-acquire gap:
 
 1. The source must already exist as a real directory (it is never created) and must not be another
-   provider's profile. This runner must not hold it or be acquiring it: a running session, sign-in,
-   Agent TUI or another import of it refuses the import instead of lending its reference.
+   provider's profile. This runner must not hold it or be acquiring it: a running session, sign-in
+   or another import of it refuses the import instead of lending its reference.
 2. Its lease is taken exclusively, with the source's own profile context, so another runner's or
    control plane's lease, and a profile this control plane is not granted, refuse it as an
    acquisition would. For the runner user's own HOME without `CODEX_HOME`, the lease covers the
@@ -536,7 +524,7 @@ the configured account. Provider profiles add one field to it:
   saved without an id binds whatever the target reports when it runs.
 
 The session's recorded `providerProfileId` is the expected id of every acquisition of the session's
-credential HOME: the driver launch, an Agent TUI, launch preparation and provider forks. It takes
+credential HOME: the driver launch, launch preparation and provider forks. It takes
 precedence over the id the configured account records for the path, so a HOME substituted under a
 renamed or re-pointed account, or a replacement directory without the marker, is refused for that
 session as `profile_changed` before any provider starts. An acquisition of any other HOME is not

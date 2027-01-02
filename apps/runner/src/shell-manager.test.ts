@@ -1,51 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "@wollipog/test-support/bounded-child-process";
-import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { test } from "node:test";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   MAX_SHELLS_PER_SESSION,
   ShellManager,
-  agentTuiPlatformSupported,
   clampSize,
-  posixPtyCommandLaunch,
   resizeScriptArgs,
   shellLaunchFor,
-  shellProcessTreeProof,
   type ShellCallbacks,
 } from "./shell-manager.js";
-import { EventEmitter } from "node:events";
-import { waitForPendingKills, type AgentProcess } from "./spawn.js";
-import { WindowsConptyProcess } from "./windows-conpty.js";
-import { ProviderProcessOwnership } from "./provider-process-ownership.js";
 
 const NATIVE = { kind: "native" } as const;
 const ENTER = process.platform === "win32" ? "\r" : "\n";
-
-test("Native TUI ownership is journaled for its session while an ordinary shell creates no provider record",
-  { skip: process.platform !== "linux" }, async () => {
-  const root = mkdtempSync(join(tmpdir(), "tui-provider-ownership-"));
-  const directory = join(root, "ownership");
-  const ownership = new ProviderProcessOwnership(directory, "runner");
-  const manager = new ShellManager({ onOutput() {}, onExit() {} }, undefined, undefined, ownership);
-  const launch = { command: process.execPath, args: ["-e", "setInterval(()=>{},1000);setTimeout(()=>process.exit(0),30000)"], cwd: root, env: { HOME: root } };
-  try {
-    manager.open("human", "human-session", root, NATIVE, undefined, { kind: "shell", launch });
-    assert.deepEqual(readdirSync(directory), []);
-    manager.open("tui", "tui-session", root, NATIVE, undefined, { kind: "agent_tui", launch });
-    const files = readdirSync(directory);
-    assert.equal(files.length, 1);
-    const record = JSON.parse(readFileSync(join(directory, files[0]!), "utf8"));
-    assert.equal(record.sessionId, "tui-session");
-    assert.ok(record.pid > 1 && record.startTime);
-    assert.equal((await ownership.recover()).retired, 0, "startup cannot signal current-generation TUIs");
-  } finally {
-    manager.dispose();
-    await waitForPendingKills(10_000);
-    rmSync(root, { recursive: true, force: true });
-  }
-});
 
 function collector() {
   const out: { shellId: string; stream: string; data: string; seq: number }[] = [];
@@ -117,23 +86,6 @@ test("POSIX shell compatibility treats an explicitly empty Wollipog name as auth
   assert.equal(result.status, 0);
 });
 
-test("provider TUI argv is quoted into a separate POSIX PTY launch", () => {
-  const launch = posixPtyCommandLaunch(100, 25, {
-    command: "/opt/Agent CLI/bin/agent",
-    args: ["--profile", "it's mine", "$(touch nope)"],
-  });
-  assert.equal(launch.pty, true);
-  assert.ok(launch.args[2]?.includes("exec '/opt/Agent CLI/bin/agent' '--profile' 'it'\"'\"'s mine' '$(touch nope)'"));
-  assert.ok(launch.args[2]?.includes("stty rows 25 cols 100"));
-});
-
-test("agent TUI platform gate fails closed instead of opening a macOS pipe shell", () => {
-  assert.equal(agentTuiPlatformSupported("linux", NATIVE), true);
-  assert.equal(agentTuiPlatformSupported("win32", NATIVE), true);
-  assert.equal(agentTuiPlatformSupported("win32", { kind: "wsl", distro: "Ubuntu" }), true);
-  assert.equal(agentTuiPlatformSupported("darwin", NATIVE), false);
-});
-
 test("resizeScriptArgs: tty file + dimensions ride as positional args, with a tty-file wait", () => {
   const args = resizeScriptArgs("/tmp/wollipog-shell-1-2.tty", 132, 45);
   assert.equal(args[0], "-c");
@@ -178,7 +130,6 @@ test("close kills the shell and the map entry; per-session cap enforced", async 
   assert.throws(() => mgr.open("over", "sess", tmpdir(), NATIVE), /already has/);
   assert.throws(() => mgr.open("c0", "other", tmpdir(), NATIVE), /already exists/);
   mgr.open("other1", "other-session", tmpdir(), NATIVE); // cap is per session
-  assert.deepEqual(mgr.unprotectedAgentTuiSessions(), [], "human-operated terminals are the operator boundary");
 
   mgr.close("c0");
   await waitFor(() => exits.some((e) => e.shellId === "c0"));
@@ -228,143 +179,6 @@ test("worktree cleanup owns escaped terminal descendants and closes only the exa
   }
 });
 
-test("orchestrator Stop can close its TUI without closing human shells", {
-  skip: !agentTuiPlatformSupported(process.platform, NATIVE),
-}, async () => {
-  const { exits, cb } = collector();
-  const mgr = new ShellManager(cb);
-  try {
-    mgr.open("human", "parent", tmpdir(), NATIVE);
-    mgr.open("tui", "parent", tmpdir(), NATIVE, undefined, {
-      kind: "agent_tui", launch: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] },
-    });
-    mgr.closeForSession("parent", "agent_tui");
-    await waitFor(() => exits.some((exit) => exit.shellId === "tui"));
-    assert.equal(mgr.snapshots().find((shell) => shell.shellId === "human")?.status, "running");
-  } finally {
-    mgr.dispose();
-    await waitFor(() => mgr.count("parent") === 0);
-  }
-});
-
-test("an agent TUI reports its process-tree proof exactly once when it ends, however it ends (#3238)", {
-  skip: !agentTuiPlatformSupported(process.platform, NATIVE) || process.platform === "win32",
-}, async () => {
-  const { exits, cb } = collector();
-  const mgr = new ShellManager(cb);
-  const ended = new Map<string, boolean[]>();
-  const open = (shellId: string, script: string) => {
-    ended.set(shellId, []);
-    mgr.open(shellId, `session-${shellId}`, tmpdir(), NATIVE, undefined, {
-      kind: "agent_tui",
-      launch: { command: process.execPath, args: ["-e", script] },
-      onEnded: (proven) => ended.get(shellId)!.push(proven),
-    });
-  };
-  try {
-    open("natural", "process.exit(0)");
-    open("closed", "setInterval(() => {}, 1000)");
-    open("session", "setInterval(() => {}, 1000)");
-    assert.deepEqual(new Set(mgr.unprotectedAgentTuiSessions()),
-      new Set(["session-natural", "session-closed", "session-session"]));
-    await waitFor(() => ended.get("natural")!.length === 1);
-    mgr.close("closed");
-    mgr.closeForSession("session-session", "agent_tui");
-    await waitFor(() => ended.get("closed")!.length === 1 && ended.get("session")!.length === 1);
-    // Forgetting an already-exited TUI emits another exit frame but is not a second ending.
-    mgr.close("natural");
-    await waitFor(() => exits.filter((exit) => exit.shellId === "natural").length === 2);
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    assert.deepEqual(Object.fromEntries(ended), { natural: [true], closed: [true], session: [true] },
-      "a spawned TUI's ownerless boundary proves its tree gone, and each ending is reported once");
-    assert.deepEqual(mgr.unprotectedAgentTuiSessions(), []);
-  } finally {
-    mgr.dispose();
-  }
-});
-
-test("unsandboxed Agent TUIs are observed without durable writers; legacy TUI records still block", {
-  skip: !agentTuiPlatformSupported(process.platform, NATIVE) || process.platform === "win32",
-}, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-tui-writers-"));
-  const directory = join(root, "writers");
-  const { cb } = collector();
-  const mgr = new ShellManager(cb, directory);
-  t.after(() => { mgr.dispose(); rmSync(root, { recursive: true, force: true }); });
-  let proof: boolean | undefined;
-  mgr.open("writer", "s_writer", tmpdir(), NATIVE, undefined, {
-    kind: "agent_tui", launch: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] },
-    onEnded: (proven) => { proof = proven; },
-  });
-  assert.equal(readdirSync(directory).length, 0);
-  assert.deepEqual(mgr.unprotectedAgentTuiSessions(), ["s_writer"]);
-  assert.deepEqual(new ShellManager(cb, directory).unprotectedAgentTuiSessions(), []);
-  mgr.close("writer");
-  await waitFor(() => proof !== undefined);
-  assert.equal(proof, true);
-  assert.deepEqual(readdirSync(directory), []);
-  assert.deepEqual(new ShellManager(cb, directory).unprotectedAgentTuiSessions(), []);
-  writeFileSync(join(directory, "uncertain.json"), JSON.stringify({ sessionId: "s_uncertain" }));
-  writeFileSync(join(directory, "partial.json"), "{");
-  assert.deepEqual(new Set(new ShellManager(cb, directory).unprotectedAgentTuiSessions()),
-    new Set(["s_uncertain", "unknown (unreadable agent writer record)"]));
-});
-
-test("runner shutdown reports no agent TUI ending, so it settles no provider-HOME reference", {
-  skip: !agentTuiPlatformSupported(process.platform, NATIVE) || process.platform === "win32",
-}, async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "wollipog-tui-shutdown-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const directory = join(root, "writers");
-  const { exits, cb } = collector();
-  const mgr = new ShellManager(cb, directory);
-  const ended: boolean[] = [];
-  mgr.open("tui", "parent", tmpdir(), NATIVE, undefined, {
-    kind: "agent_tui",
-    launch: { command: process.execPath, args: ["-e", "setInterval(() => {}, 1000)"] },
-    onEnded: (proven) => ended.push(proven),
-  });
-  assert.equal(readdirSync(directory).length, 0);
-  mgr.dispose();
-  assert.equal(await waitForPendingKills(10_000), true);
-  assert.deepEqual(readdirSync(directory), [], "the bounded kill drain includes exact proof and marker retirement");
-  assert.deepEqual(new ShellManager(cb, directory).unprotectedAgentTuiSessions(), []);
-  await waitFor(() => exits.some((exit) => exit.shellId === "tui"));
-  await new Promise((resolve) => setTimeout(resolve, 100));
-  assert.deepEqual(ended, []);
-});
-
-test("only a spawned process's POSIX boundary proves a shell tree gone; ConPTY never does", async () => {
-  const spawned = (terminate?: () => Promise<boolean>) => Object.assign(new EventEmitter(), {
-    ...(terminate ? { posixBoundary: { terminate } } : {}),
-  }) as unknown as AgentProcess;
-  assert.equal(await shellProcessTreeProof(spawned(async () => true)), true);
-  assert.equal(await shellProcessTreeProof(spawned(async () => false)), false, "a surviving descendant");
-  assert.equal(await shellProcessTreeProof(spawned(async () => { throw new Error("unreadable"); })), false);
-  assert.equal(await shellProcessTreeProof(spawned()), false, "a boundary-less spawn, such as WSL");
-  const conpty = Object.create(WindowsConptyProcess.prototype) as WindowsConptyProcess;
-  assert.equal(await shellProcessTreeProof(conpty), false, "a ConPTY root exit is not a tree proof");
-});
-
-test("agent TUI launch uses its private scratch cwd instead of the session project root", {
-  skip: !agentTuiPlatformSupported(process.platform, NATIVE),
-}, async () => {
-  const scratch = mkdtempSync(join(tmpdir(), "wollipog-tui-scratch-"));
-  const { out, exits, cb } = collector();
-  const mgr = new ShellManager(cb);
-  try {
-    mgr.open("scratch-tui", "parent", "/", NATIVE, undefined, {
-      kind: "agent_tui",
-      launch: { command: process.execPath, args: ["-e", "console.log(process.cwd())"], cwd: scratch },
-    });
-    await waitFor(() => exits.some((exit) => exit.shellId === "scratch-tui"));
-    assert.ok(out.some((chunk) => chunk.data.includes(scratch)));
-  } finally {
-    mgr.dispose();
-    rmSync(scratch, { recursive: true, force: true });
-  }
-});
-
 test("spawn failure surfaces as stderr + null exit instead of throwing later", async () => {
   const { out, exits } = collector();
   const mgr = new ShellManager({
@@ -380,23 +194,15 @@ test("spawn failure surfaces as stderr + null exit instead of throwing later", a
   await waitFor(() => exits.some((e) => e.shellId === "bad") || out.some((o) => o.stream === "stderr"), 20_000);
 });
 
-test("agent TUI is a separately spawned durable ConPTY process", { skip: process.platform !== "win32" }, async () => {
+test("a Windows shell is a durable ConPTY process", { skip: process.platform !== "win32" }, async () => {
   const { out, exits, cb } = collector();
   const mgr = new ShellManager(cb);
-  const opened = mgr.open("tui-1", "sess", tmpdir(), NATIVE, { cols: 100, rows: 25 }, {
-    name: "Agent TUI",
-    kind: "agent_tui",
-    launch: { command: "cmd.exe", args: ["/q"] },
-  });
+  const opened = mgr.open("conpty-1", "sess", tmpdir(), NATIVE, { cols: 100, rows: 25 }, { name: "Build" });
   assert.equal(opened.pty, true);
-  assert.equal(mgr.snapshots()[0]?.kind, "agent_tui");
-  assert.throws(() => mgr.open("tui-2", "sess", tmpdir(), NATIVE, undefined, {
-    kind: "agent_tui",
-    launch: { command: "cmd.exe", args: ["/q"] },
-  }), /already has a running agent TUI/);
-  assert.ok(mgr.input("tui-1", `echo WOLLIPOG_SEPARATE_TUI${ENTER}`));
-  await waitFor(() => out.some((chunk) => chunk.data.includes("WOLLIPOG_SEPARATE_TUI")));
-  mgr.close("tui-1");
-  assert.doesNotThrow(() => mgr.resize("tui-1", 120, 40), "an in-flight resize after close is harmless");
-  await waitFor(() => exits.some((entry) => entry.shellId === "tui-1"));
+  assert.equal(mgr.snapshots()[0]?.kind, "shell");
+  assert.ok(mgr.input("conpty-1", `echo WOLLIPOG_CONPTY${ENTER}`));
+  await waitFor(() => out.some((chunk) => chunk.data.includes("WOLLIPOG_CONPTY")));
+  mgr.close("conpty-1");
+  assert.doesNotThrow(() => mgr.resize("conpty-1", 120, 40), "an in-flight resize after close is harmless");
+  await waitFor(() => exits.some((entry) => entry.shellId === "conpty-1"));
 });

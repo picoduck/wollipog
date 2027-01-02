@@ -48,8 +48,8 @@ export function registerAssistantSessionContent(operations: AssistantOperations,
   };
   adapter.register({name: "shell_list", description: "Inspect terminal process metadata for an authorized session. Raw terminal output remains workspace I/O.",
     run: a => ({status: 200, body: deps.shells.list(text(a, "sessionId"))})});
-  adapter.register({name: "shell_open", description: "Open a session terminal or supported Native TUI through the owner's runner path. Existing protocol, provider-home, role-conversion and launch fences remain mandatory; no arbitrary command or terminal input is accepted.",
-    properties: {kind: {type: "string", enum: ["shell", "agent_tui"]}, cols: {type: "integer", minimum: 1}, rows: {type: "integer", minimum: 1}}, mutate: true,
+  adapter.register({name: "shell_open", description: "Open a session terminal through the owner's runner path. Existing protocol and launch fences remain mandatory; no arbitrary command or terminal input is accepted.",
+    properties: {kind: {type: "string", enum: ["shell"]}, cols: {type: "integer", minimum: 1}, rows: {type: "integer", minimum: 1}}, mutate: true,
     run: async (a, ctx) => {
       const opened = await deps.shells.open(text(a, "sessionId"), {kind: a.kind, cols: a.cols, rows: a.rows}, {recheck: ctx.recheck});
       return {status: opened.status, body: opened.ok ? {shell: opened.shell} : failureBody(opened)};

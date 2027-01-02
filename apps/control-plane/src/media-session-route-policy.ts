@@ -7,7 +7,7 @@ export function mediaReviewerApiRouteAllowed(method: string, routePath: string):
     method === "POST" && routePath.startsWith(prefix) && mediaReads.has(routePath.slice(prefix.length));
 }
 /** Human/parent lifecycle stop and archival remain available for verification/cleanup.
- * Generic prompts, restarts, config, TUI/shell launches and conversation forks are prohibited. */
+ * Generic prompts, restarts, config, shell launches and conversation forks are prohibited. */
 export function mediaSessionMutationAllowed(method: string, routePath: string): boolean {
   return ["GET", "HEAD", "OPTIONS"].includes(method) || mediaReviewerApiRouteAllowed(method, routePath) ||
     method === "POST" && ["/api/sessions/:id/stop", "/api/sessions/:id/archive",

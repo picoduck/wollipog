@@ -172,9 +172,8 @@ host listener behind the same `ECONNREFUSED`. The runner therefore puts two fact
 session's environment, and the command compares the first with its own `/proc/self/ns/net`:
 
 - `WOLLIPOG_RUNNER_NETWORK_NAMESPACE`: the runner's network namespace (Linux only).
-- `WOLLIPOG_SESSION_NETWORK`: `inherit` or `deny`, from the runner's `executionIsolation.network`. A
-  native Agent TUI does not get it, because Codex's own configuration governs that TUI's approvals,
-  and the launch drops any value that the runner itself inherited.
+- `WOLLIPOG_SESSION_NETWORK`: `inherit` or `deny`, from the runner's `executionIsolation.network`. The
+  launch drops any value that the runner itself inherited.
 
 For `socket_denied` and `network_isolated` the report adds `approvalRoute`. The runner answers it, on
 the session's relay (the FIFO channel where there is one), from the approval policy it sent Codex
@@ -188,7 +187,7 @@ made, never that it will be granted:
 | Codex with `on-request`: auto-review, on-request, workspace-write, read-only, and full access while the session owns a managed worktree | `available`: an exact command may ask with `sandbox_permissions: "require_escalated"` |
 | Codex with `never` (other full access), or the Orchestrator preset | `unavailable`: the turn accepts no command approval |
 | Codex with `untrusted` or `on-failure` | `unknown`: Codex decides when to ask |
-| Another harness, no confirmed running turn, no relay (`bwrap` and `seatbelt` isolation), a native Agent TUI, or an older runner | `unknown` |
+| Another harness, no confirmed running turn, no relay (`bwrap` and `seatbelt` isolation), or an older runner | `unknown` |
 
 `unknown` is reported as unknown and never as permission. An allocated port block is reported apart
 from access to its ports. Reports contain no paths, credentials or account identifiers. Codex
@@ -562,7 +561,7 @@ it and can run one active review per pull request concurrently. Each new review 
 unreserved original human cost ceiling, when set; campaign allowance reservations still apply.
 Older runners require selecting the worktree and serializing review requests. A review session runs one turn: it takes no
 further messages, steering, configuration or commands, cannot be restarted, relaunched, forked or
-converted to another role, and has no worktree, terminal, Native TUI, side chat or children. It is never
+converted to another role, and has no worktree, terminal, side chat or children. It is never
 parked. Every MCP server Codex would load, from user or project configuration, is disabled by name.
 
 The request returns `reviewSessionId` at once in state `requested`; the review session's own status
@@ -842,12 +841,12 @@ identity on such a row once it can confirm the worktree still carries it — and
 nothing when it does not, because persisting a branch someone switched to would bless the drift and
 retire the check that catches it.
 
-Shells, the Native TUI, and the Files browser resolve the same selection and re-prove it the same
+Shells and the Files browser resolve the same selection and re-prove it the same
 way before opening. They skip only the Project Locations boundary — the coordinate is the session's
 own persisted selection, already located by the create or attach that stored it, and the boundary's
 directory preparation has no business running on a read path a user triggers by opening a folder.
 A session whose worktree is missing, unregistered, unhealthy, or branch-drifted therefore reports
-the invalid path and the remedy instead of a bare filesystem error, and no shell or TUI process is
+the invalid path and the remedy instead of a bare filesystem error, and no shell process is
 started in it.
 
 These requests are interactive and overlap freely, so one positive proof stands for a couple of
@@ -934,9 +933,7 @@ reserved-name collision in the launch arguments is refused with a rename instruc
 **Resume and isolation.** The session entry carries the `WOLLIPOG_SESSION_MCP` marker in its
 environment. Every launch removes a marked entry from the persisted arguments and derives it again,
 so repeated provisioning is idempotent and the user's own arguments are never touched. A role
-conversion to Orchestrator, or a launch whose control plane lacks Agent Control, drops it. So does
-an ordinary Native TUI, which is not provisioned with Agent Control and must not inherit the
-structured launch's credential coordinates.
+conversion to Orchestrator, or a launch whose control plane lacks Agent Control, drops it.
 Integration Isolation applies only to Orchestrators and is unchanged: it keeps Wollipog's own entry
 and disables the rest.
 
@@ -1041,8 +1038,8 @@ macOS: routine coordination is auto-authorized by the shared semantic contract, 
 is denied. In provider mode, a routine-looking command that is not in canonical safe form is denied
 back to the agent with retry guidance instead of producing a human approval card; genuine mutations
 and unknown operations retain the normal provider approval path. Existing human-created root
-campaigns recover missing issue scope from their immutable initial request on restart. Native TUI
-and ACP launches without the channel retain `dontAsk`. Provider permission
+campaigns recover missing issue scope from their immutable initial request on restart. ACP
+launches without the channel retain `dontAsk`. Provider permission
 checks, Parent Control, typed workflow decisions, authentication exclusions, child admission,
 resource limits, and audit provenance are unchanged. The full operation and campaign issue-scope
 contract is recorded in [ADR 0007](adr/0007-separate-orchestrator-role-from-project-isolation.md).
@@ -1052,7 +1049,7 @@ contract is recorded in [ADR 0007](adr/0007-separate-orchestrator-role-from-proj
 A runner-owned session worktree has command-approval protection against removal and unregistration,
 but approval cannot see a write a script or tool performs at runtime. Native Linux provider launches
 whose cwd is a selected runner-owned worktree therefore require runner-owned `bwrap` isolation,
-including when the runner is configured for `provider` mode. Native Agent TUI shell processes use
+including when the runner is configured for `provider` mode. Shells use
 a separate launch path and do not receive this provider boundary. The worktree's `.git` link file
 is the one path inside an otherwise writable worktree where a single stray write is unrecoverable: Git
 reads it to locate the real administrative directory, so a damaged link breaks every later Git
@@ -1393,7 +1390,6 @@ runs, against the list of the session that owns the socket:
 | Direct WSL `bwrap` | No | No guard (WSL hook paths are not translated) | Unchanged |
 | `windows-job` | No: Job Objects do not restrict the filesystem | Protections file, unchanged | Unchanged |
 | `container` and `cloud` targets | Not reachable: the hook state directory is not in the workspace bind or snapshot | No guard (not provisioned there) | Unchanged |
-| Native TUI launches | Not by the runner, which does not sandbox a TUI. A native **Codex** TUI could deny it through Codex's own permission profile, but that is withheld on codex-cli 0.155.1 (see "Codex in `provider` Mode"); neither a Codex nor a Claude TUI denies it today. A Codex TUI does carry the `PreToolUse` guard hook (#1377), now trusted by hash and proven from the inventory rather than by passing a flag (#1499) | In `provider` mode on native Linux, Claude and Codex alike: runner memory over the abstract verdict socket. Elsewhere the protections file, or the session's path socket when a sandboxed launch already provisioned one. Claude ordinarily re-provisions its file-form set before a TUI spawn; any mismatch detected afterward refuses a TUI whose session owns a managed worktree instead of opening it unguarded | `agent-tui-memory-guard.test.ts` and `agent-tui-managed-worktree.test.ts` (real provisioning, real socket/sidecar entry points), and a real Claude TUI under a pty. Codex deny: `agent-tui-codex-permission-profile.test.ts` |
 
 What the providers' own sandboxes can do in `provider` mode was measured (Linux, Claude Code 2.1.278,
 codex-cli 0.155.1). Neither is used by this rule today:
@@ -1488,9 +1484,6 @@ hook command rewritten to `/bin/true` and an allow-everything list was planted:
 - Claude `-p` in `bypassPermissions`: `git worktree remove --force <worktree>` was refused with the
   managed-worktree refusal, at the top level **and from a subagent**; `git status` and the
   subagent's `echo` ran; the worktree was still there afterwards.
-- A real interactive Claude TUI under a pty, with the argv `prepareAgentTuiLaunch` builds: it
-  started with no settings error, ran the `PreToolUse` hook, showed the refusal, and left the
-  worktree in place.
 - `codex exec` with the arguments `provisionCodexGuard` builds: the removal was refused
   (`Command blocked by PreToolUse hook`), `git status` ran, and the hook state directory stayed
   **empty**.
@@ -1643,11 +1636,11 @@ a policy is also present.
   the repository's worktree registry. That has the guard's existing same-user, command-text
   strength: runtime indirection still requires the runner-owned filesystem layer. Because these are
   non-default roots, such a turn does not ride on a plain built-in permission profile.
-- **A launch that never sent a legacy mode is compared with Codex's own default.** A native TUI and
-  a resumed `codex exec` turn have always passed no `-s`, so they ran under whatever the user's Codex
-  configuration selects — not the session's structured mode. They migrate only when that default is
-  the plain `:workspace` built-in, and then as `:workspace`, so a `read-only` session's TUI keeps the
-  write access it has always had.
+- **A launch that never sent a legacy mode is compared with Codex's own default.** A
+  resumed `codex exec` turn has always passed no `-s`, so it ran under whatever the user's Codex
+  configuration selects — not the session's structured mode. It migrates only when that default is
+  the plain `:workspace` built-in, and then as `:workspace`, so a `read-only` session keeps the
+  write access such a turn has always had.
 - **The profile is argv-only.** Both keys travel as one `-c` each
   (`permissions.wollipog-runner-guard={extends=…,filesystem={"<dir>"="deny"}}` and
   `default_permissions="wollipog-runner-guard"`), placed last because the last override of a dotted
@@ -1680,7 +1673,7 @@ every row reads **No**, because the escalation gate refuses them all.
 | An App Server turn in a runner-managed linked worktree | **No.** Its operation-specific Git metadata roots require an explicit legacy policy |
 | `danger-full-access` | **No.** It has no sandbox, and `:danger-full-access` cannot be extended. Narrowed to `on-request` while a managed worktree is live, and then it is denied |
 | Orchestrator preset | **No.** Its policy has non-default writable roots that no projection reads back, so equivalence cannot be asserted |
-| Native Codex TUI, and a resumed `codex exec` turn | Withheld: Codex's own default is approval-capable too. Otherwise: through `:workspace`, when that default is the plain `:workspace` built-in. Neither ever passed `-s` |
+| A resumed `codex exec` turn | Withheld: Codex's own default is approval-capable too. Otherwise: through `:workspace`, when that default is the plain `:workspace` built-in. It never passed `-s` |
 | Any launch that is not native Linux on the runner host | **No.** Nothing proves the deny there |
 | Generic `acp` driver (an ACP-bridged Codex) | **No.** It spawns the catalog's command and arguments verbatim and injects no `-c` |
 | A launch whose own arguments carry `-s`/`--sandbox` (in any spelling, including `-svalue`, `-s=value`, and `--sandbox=value`) or `--dangerously-bypass-approvals-and-sandbox` | **No.** Those defeat a profile, so the launch is left on its legacy policy rather than having the user's flag stripped |
@@ -1696,8 +1689,7 @@ That override was load-bearing rather than cautious. Guardian cannot know which 
 to the runner lifecycle, so the request was routed to the driver, where `commandTargetsManagedWorktree`
 could veto a command targeting a managed worktree before any grant was returned. For a structured
 Codex session that veto was the ONLY managed-worktree protection: a Claude session carries the
-`PreToolUse` guard hook, a Codex TUI has carried it since #1377, and a structured Codex launch
-carried none.
+`PreToolUse` guard hook, and a structured Codex launch carried none.
 
 It now carries one. With the guard proven for the launch, the veto runs at the tool-call boundary
 whoever reviews — measured, a protected command is denied before the approval is even raised, under
@@ -1709,10 +1701,10 @@ again and the driver-side veto becomes a second layer instead of the only one.
   A launch that cannot prove the guard keeps routing escalations to the human, which is the
   pre-#1499 behaviour rather than a new failure mode.
 - **Trust is by hash, because the flag does not work here.** `--dangerously-bypass-hook-trust`
-  carries a TUI and `codex exec`; on `codex app-server` it does nothing at all, and the hook is
+  carries `codex exec`; on `codex app-server` it does nothing at all, and the hook is
   skipped silently. The runner reads Codex's own `currentHash` from the launch's inventory, trusts
   by it, and reads the inventory back to confirm `trustStatus: trusted`.
-- **A failed provisioning is not a refusal.** Unlike a TUI, a structured session still has the
+- **A failed provisioning is not a refusal.** The session still has the
   driver's approval-time veto, so it launches with escalations routed to the human and the runner
   logs why.
 
@@ -1726,7 +1718,7 @@ Known limits of the `provider`-mode form:
 - **The guard hook is unaffected, by design.** Codex hooks run outside the sandbox: in a single run
   the model's own shell call reached the directory indirectly through a script and got
   `Permission denied`, while the `PreToolUse` hook process read its protection list normally. So the
-  sidecar did not NEED a verdict socket here. A Codex TUI on native Linux now asks the abstract
+  sidecar did not NEED a verdict socket here. Codex on native Linux now asks the abstract
   socket anyway (see "The Guard's Verdict in `provider` Mode"), because the deny does not cover the
   unenforced launches in the table above, MCP servers, or anything else outside Codex's sandbox.
 - **Codex tells the model the path is denied.** Asked directly, it declines before issuing any tool
@@ -2827,7 +2819,7 @@ tool table. The bwrap process sees only the one socket directory; it never sees 
 a TCP listener, or a general process-execution RPC. Relay exit removes the socket, provider stop
 reaps both processes, restart rotates the token, and terminal/delete/startup cleanup removes
 credential files. Direct WSL conversation fork/state adoption, provider-mode sessions, non-Orchestrator
-sessions, WSL Native TUI, generic ACP, container, and cloud targets remain fail-closed.
+sessions, generic ACP, container, and cloud targets remain fail-closed.
 
 ## Authorization and compatibility
 

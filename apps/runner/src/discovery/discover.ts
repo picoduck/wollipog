@@ -36,7 +36,6 @@ import { MIN_VERIFIED_CODEX_THREAD_SAMPLE_VERSION, probeNativeCodexAppServer, pr
 import type { CodexVerifications } from "./codex-verifications.js";
 import { discoverAgentModels, type AgentModelDiscovery } from "./models.js";
 import { checkHarnessUpdate } from "./harness-updates.js";
-import { unavailableNativeTuiAccounting } from "./native-tui-accounting.js";
 import { probePiRpc, unavailablePiCapabilities } from "./pi-rpc.js";
 import { installationId, launchTargetStillMatches, listWslDistros, resolveInWsl, resolveInWslCandidates, resolveNativeCandidates, resolvedLaunchIdentity, run, type ExecResult, type ResolvedBinary, type ResolvedLaunch } from "./resolve.js";
 import { invalidateStaleNativeInstallation } from "./stale-installation.js";
@@ -363,18 +362,12 @@ export function verifiedCodexAppServerCapabilities(
 }
 
 function withoutConfiguredProviderAttestations(agent: AgentDefinition): AgentDefinition {
-  // Native TUI accounting is a live provider-contract attestation, never configuration. A stale
-  // persisted value must not survive when a v121 runner cannot rediscover the same launch.
-  const {
-    nativeTuiAccounting: _unverifiedAccounting,
-    piAgentControl: _unverifiedPiAgentControl,
-    ...withoutAccounting
-  } = agent;
-  const codexAppServer = withoutAccounting.codexAppServer;
+  const { piAgentControl: _unverifiedPiAgentControl, ...withoutPiAgentControl } = agent;
+  const codexAppServer = withoutPiAgentControl.codexAppServer;
   const { orchestratorApproval: _unverifiedOrchestratorApproval, ...verifiedCodexAppServer } = codexAppServer ?? {};
   const unattested = withoutConfiguredImageToolResults(codexAppServer
-    ? { ...withoutAccounting, codexAppServer: verifiedCodexAppServer as typeof codexAppServer }
-    : withoutAccounting);
+    ? { ...withoutPiAgentControl, codexAppServer: verifiedCodexAppServer as typeof codexAppServer }
+    : withoutPiAgentControl);
   if ((agent.driver !== "codex-app-server" && agent.driver !== "claude-code" && agent.driver !== "pi") ||
       !(unattested.capabilities?.supportsSteering || unattested.capabilities?.supportsPromptSuggestions)) {
     return unattested;
@@ -603,7 +596,6 @@ export function unavailableCodexAgentDefinition(
     capabilities: withSlashCommands("codex-app-server", []),
     source: "discovered",
     codexAppServer: unavailableCodexAppServer(),
-    nativeTuiAccounting: unavailableNativeTuiAccounting("codex", undefined, false),
   };
 }
 
@@ -628,7 +620,6 @@ export function unavailableClaudeAgentDefinition(
     capabilities: withSlashCommands("claude-code", []),
     source: "discovered",
     claudeCode,
-    nativeTuiAccounting: unavailableNativeTuiAccounting("claude-code", undefined, false),
   };
 }
 
@@ -895,11 +886,6 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
         installation,
         ...(codexAppServer ? { codexAppServer } : {}),
         ...(claudeCode ? { claudeCode } : {}),
-        ...(k.bin !== "pi" ? { nativeTuiAccounting: unavailableNativeTuiAccounting(
-          k.bin === "claude" ? "claude-code" : "codex",
-          version,
-          k.bin === "claude" ? claudeCode?.streamJsonInput === true : codexAppServer?.appServerAvailable === true,
-        ) } : {}),
       };
       base.providerReadiness = providerReadinessObservation(base, base.authStatus ?? "unknown", launchHomeError);
       base.providerReadiness.installationAdmission = "permitted";
@@ -996,11 +982,6 @@ export async function discoverAgents(options: Pick<ConfiguredAcpProbeOptions, "a
             : {}),
           ...(codexAppServer ? { codexAppServer } : {}),
           ...(claudeCode ? { claudeCode } : {}),
-          ...(k.bin !== "pi" ? { nativeTuiAccounting: unavailableNativeTuiAccounting(
-            k.bin === "claude" ? "claude-code" : "codex",
-            version,
-            k.bin === "claude" ? claudeCode?.streamJsonInput === true : codexAppServer?.appServerAvailable === true,
-          ) } : {}),
         };
         wslSlots[distroIndex]![knownIndex]![index] = codexAppServer ? codexAgentDefinitions(base, codexAppServer, slash) : [base];
         }));
@@ -1078,7 +1059,7 @@ export function mergeAgents(
   policyOverrideAgentIds: ReadonlySet<string> = new Set(),
 ): AgentDefinition[] {
   // Config selects a driver but cannot attest to live provider contracts. Strip stale steering
-  // and Native TUI accounting claims first; only matching discovery may restore them.
+  // claims first; only matching discovery may restore them.
   const safeConfigAgents = configAgents.map(withoutConfiguredProviderAttestations);
   // Index every discovered agent under ALL of its identities (bin key + launch shape), so both
   // a bare config name and a config entry pinning the exact resolved launch find their match.
@@ -1156,7 +1137,6 @@ export function mergeAgents(
       codexBillingSource: c.codexBillingSource ?? d.codexBillingSource,
       claudeCode: d.claudeCode ?? c.claudeCode,
       // Fresh discovery is the only authority. Config and old-runner values never attest support.
-      nativeTuiAccounting: d.nativeTuiAccounting,
       registry: d.registry ?? c.registry,
       // A basename match can enrich diagnostics for a custom wrapper, but cannot attest that
       // the wrapper launches the discovered installation chosen by the Machine owner.

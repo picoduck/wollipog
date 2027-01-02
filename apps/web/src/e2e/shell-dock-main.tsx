@@ -7,7 +7,7 @@ import {
   type SessionView,
   type ShellView,
 } from "@wollipog/protocol";
-import { api, ApiError, type ApiClient } from "../api.js";
+import { api, type ApiClient } from "../api.js";
 import { ApiProvider } from "../api-context.js";
 import { FeedbackProvider } from "../components/FeedbackProvider.js";
 import { ShellDock } from "../components/ShellDock.js";
@@ -20,23 +20,18 @@ import "../styles.css";
 /**
  * The bottom terminal dock (#2864) under a stand-in session column, on a fixed shell registry: Shell 1
  * with output that holds "test" five times, Shell 2, and an exited Shell 3. Query parameters:
- * `?theme=light`; `?tui=` `available` (the default), `open` (an Agent TUI tab is open), `guardrail`
- * (a cost budget blocks it), `unsupported` (the agent has no TUI) or `offline` (the machine is
- * offline); `?shells=0` starts with no shell and `?shells=many` with twelve; `?listDelay=` holds the
+ * `?theme=light`; `?machine=offline`; `?savedTui=1` adds an exited Agent TUI row, as a database from
+ * before #5594 can still hold; `?shells=0` starts with no shell and `?shells=many` with twelve; `?listDelay=` holds the
  * registry reads that many milliseconds after load. New Shell takes a moment, so its busy state can be seen.
  * For #2865: `?pipe=1` makes every shell a Windows-native pipe shell; `?reconnecting=1` has Shell 1
  * reconnecting; `?long=1` gives Shell 1 two hundred lines to scroll; `?expired=1` says retention removed
  * Shell 1's oldest output; `?status=completed` ends the session, so an empty dock opens no shell itself.
  * For #2867: `?toggle=1` makes Hide Terminal hide the dock, as the app does, with a Show Terminal button
  * to reopen it under the same session terminals.
- * For #3338: `?tui=refused` makes New Agent TUI fail as the account's provider-HOME lease refuses it,
- * with `?lease=` naming the refusal code (`busy` by default) and `?lease-account=none` refusing the
- * Machine's own sign-in rather than the session's Work Account.
  */
 const params = new URLSearchParams(window.location.search);
 const theme = params.get("theme") === "light" ? "light" : "dark";
 document.documentElement.setAttribute("data-theme", theme);
-const tui = params.get("tui") ?? "available";
 const pipe = params.get("pipe") === "1";
 
 const runner: RunnerView = {
@@ -45,14 +40,14 @@ const runner: RunnerView = {
   displayName: "Build Box",
   os: pipe ? "windows" : "linux",
   version: "1",
-  status: tui === "offline" ? "offline" : "online",
+  status: params.get("machine") === "offline" ? "offline" : "online",
   agents: [{
     id: "claude",
     name: "Claude Code",
     command: "claude",
     args: [],
     env: {},
-    driver: tui === "unsupported" ? "acp" : "claude-code",
+    driver: "claude-code",
     context: { kind: "native" },
     available: true,
   }],
@@ -68,9 +63,8 @@ const session: SessionView = {
   status: params.get("status") === "completed" ? "completed" : "idle",
   column: "review", useWorktree: true, worktreePath: "/home/dev/worktrees/acme-storefront",
   archived: false, createdAt: 1, updatedAt: 1, lastEventAt: 1, messageCount: 1, eventEpoch: 0,
-  preview: null, pendingApproval: null, driver: tui === "unsupported" ? "acp" : "claude-code", model: null,
+  preview: null, pendingApproval: null, driver: "claude-code", model: null,
   effort: null, permissionMode: null, tokensIn: 0, tokensOut: 0, costUsd: 0, adopted: false,
-  ...(tui === "guardrail" ? { costBudgetUsd: 5 } : {}),
 };
 
 const shell = (index: number, overrides: Partial<ShellView> = {}): ShellView => ({
@@ -84,7 +78,9 @@ const shells: ShellView[] = params.get("shells") === "0" ? [] : params.get("shel
   shell(1, params.get("reconnecting") === "1" ? { status: "reconnecting" } : {}),
   shell(2),
   shell(3, { status: "exited", exitCode: 0 }),
-  ...(tui === "open" ? [shell(4, { shellId: "agent-tui", name: "Agent TUI", kind: "agent_tui" })] : []),
+  ...(params.get("savedTui") === "1"
+    ? [shell(4, { shellId: "agent-tui", name: "Agent TUI", kind: "agent_tui", status: "exited", exitCode: 0 })]
+    : []),
 ];
 
 const output: Record<string, string> = {
@@ -126,24 +122,11 @@ const client: ApiClient = {
       truncatedBefore: shellId === "shell-1" && params.get("expired") === "1",
     };
   },
-  openShell: async (_sessionId, request) => {
+  openShell: async () => {
     openRequests += 1;
     await new Promise((resolve) => window.setTimeout(resolve, 600));
-    if (tui === "refused" && request?.kind === "agent_tui") {
-      const machineHome = params.get("lease-account") === "none";
-      throw new ApiError("provider-HOME lease refused", 502, undefined, {
-        providerHomeRefusal: {
-          code: params.get("lease") ?? "busy",
-          provider: "claude",
-          ...(machineHome ? {} : { providerAccountId: "work", providerAccountLabel: "Work Account" }),
-          detectedAt: Date.now(),
-        },
-      });
-    }
     opened += 1;
-    const created = shell(opened, request?.kind === "agent_tui"
-      ? { shellId: `agent-tui-${opened}`, name: "Agent TUI", kind: "agent_tui", outputEndSeq: 0 }
-      : { outputEndSeq: 0 });
+    const created = shell(opened, { outputEndSeq: 0 });
     shells.push(created);
     return { shell: structuredClone(created) };
   },

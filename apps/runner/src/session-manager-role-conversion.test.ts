@@ -256,17 +256,12 @@ test("a reused runner PID cannot attest retirement owned by a previous runner in
   } finally { await h.cleanup(); }
 });
 
-test("a live Native TUI blocks retirement and a prepared conversion blocks new TUI opens", async () => {
+test("a prepared conversion keeps the session from opening until it commits", async () => {
   const h = fixture();
   try {
     assert.equal(await h.manager.start(h.spec), true);
     h.store.patchMeta("s", { agentSessionId: "same-provider-conversation" });
     let revoked = 0;
-    const refused = await h.manager.prepareSessionRole(h.command(), () => revoked++, () => true);
-    assert.equal(refused.ok, false);
-    assert.match(refused.error!, /Close the Native TUI/);
-    assert.equal(h.disposed(), 0);
-    assert.equal(revoked, 0);
     assert.equal(h.manager.sessionCanOpen("s"), true);
     assert.equal((await h.manager.prepareSessionRole(h.command(), () => revoked++)).ok, true);
     assert.equal(h.manager.sessionCanOpen("s"), false);

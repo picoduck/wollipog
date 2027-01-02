@@ -177,7 +177,7 @@ durable-command and session-command receipts, checkpoint ownership, cleanup jour
 approvals, Claude hook launch files, and native isolated provider-state
 partitions because their production constructors all receive the claimed data root. Provider CLI
 installation, discovery, and login bytes remain operator-owned files. Mutable native provider,
-Seatbelt, Windows Job, ACP, and Agent TUI launches are serialized across control-plane owners by a
+Seatbelt, Windows Job, and ACP launches are serialized across control-plane owners by a
 process-lifetime lease beneath the canonical effective `HOME`. Direct WSL provider mode fails closed
 because its external lock cannot safely prove Windows process liveness. WSL bwrap mode also fails
 closed because the Windows relay cannot hold target-local no-follow directory handles through bwrap

@@ -5,8 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { inheritProviderPlugins, pluginProviderForDriver } from "./provider-plugins.js";
-import { prepareAgentTuiLaunch } from "./agent-tui.js";
-import type { SessionMeta } from "./session-store.js";
 
 function json(path: string, value: unknown): void {
   mkdirSync(join(path, ".."), { recursive: true });
@@ -147,23 +145,6 @@ test("Claude malformed plugin settings fail without quoting secrets", (t) => {
     assert.equal(error.message.includes("source-secret"), false);
     return true;
   });
-});
-
-test("Claude Native TUI reconciles plugins under a lease before guard preparation", async (t) => {
-  const f = fixture(t);
-  const meta = { ...f.launch, sessionId: "claude-plugin", config: {}, repoPath: f.root } as unknown as SessionMeta;
-  const steps: string[] = [];
-  await prepareAgentTuiLaunch(meta, {
-    controlPlaneProtocolVersion: null, provision: () => {}, acquireProviderHome: () => { steps.push("lease"); },
-    assertSessionNotDeleted: () => {}, prepareScratch: async () => f.root,
-    provisionManagedWorktreeGuard: async (prepared) => {
-      steps.push("guard");
-      assert.ok(read(join(prepared.env.CLAUDE_CONFIG_DIR!, "plugins/installed_plugins.json")).plugins["review@local"]);
-      return { args: prepared.args, env: prepared.env, protections: [] } as never;
-    },
-  });
-  assert.deepEqual(steps, ["lease", "guard"]);
-  assert.deepEqual(meta.args, []);
 });
 
 test("installed Claude CLI lists and disables inherited plugins independently", {

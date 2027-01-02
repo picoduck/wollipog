@@ -300,7 +300,7 @@ the person's limit (an explicit 0, or No Limit left omitted) rather than derivin
 ## Unsupported Accounting and Overshoot
 
 Only managed Claude Code and Codex App Server workers can enter a protected campaign. Session cost
-protection requires an available rate for the exact selected model. Native TUI, adopted/unmetered
+protection requires an available rate for the exact selected model. Adopted/unmetered
 launches, Codex Exec and unadmitted external reviewer subprocesses are unsupported. Under a cost
 ceiling, mixed priced and unpriced records stop further protected admission, rather than displaying
 unknown cost as zero. Without a cost ceiling (#2940) unpriced usage, live or settled, stops nothing:

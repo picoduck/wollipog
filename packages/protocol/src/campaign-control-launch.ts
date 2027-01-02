@@ -37,8 +37,8 @@ export interface CampaignLaunchProposal {
  * authority field, provenance, readiness claim or evidence envelope. */
 export interface FullControlLaunchOverrides {
   /** Root Orchestrator selection. Omitted fields use the account's saved defaults. New Session's
-   * Run On (`executionTargetId`) and Harness (`launchSurface`) are forwarded so the ordinary
-   * creation validator honors or refuses them; neither is ever replaced by a default. ACP session
+   * Run On (`executionTargetId`) is forwarded so the ordinary creation validator honors or refuses
+   * it; it is never replaced by a default. `launchSurface` comes only from older clients. ACP session
    * context is excluded: it applies only to ACP agents, which cannot hold Full Control (#2940). */
   session?: Partial<Pick<CreateSessionRequest, "agentId" | "providerAccountId" | "title" | "useWorktree" | "executionTargetId" |
     "launchSurface" | "config" | "orchestrator">>;

@@ -175,7 +175,6 @@ export function orchestratorPresetPermissionsReason(input: {
   driver: AgentDriverKind | undefined;
   contextKind: string;
   hostExecutionTarget: boolean;
-  nativeTui: boolean;
   strictProjectIsolation: boolean;
   savedOrchestratorDefault: boolean;
 }): string | undefined {
@@ -190,9 +189,6 @@ export function orchestratorPresetPermissionsReason(input: {
   }
   if (input.contextKind !== "native" || !input.hostExecutionTarget) {
     return "Only Claude Code, Codex and Pi on this machine's host keep normal permissions as an Orchestrator, so the preset sets them.";
-  }
-  if (input.nativeTui) {
-    return "A Native TUI Orchestrator can't keep normal permissions, so the preset sets them.";
   }
   if (input.savedOrchestratorDefault) {
     return "Your saved default is the Orchestrator preset, so the preset sets them. Change it in Settings to keep normal permissions.";

@@ -465,24 +465,6 @@ test("the daily budget is readable by members, writable by admins, and per-user 
   assert.deepEqual(everyone.map((row: { userId: string }) => row.userId).sort(), ["admin-user", "viewer-user"]);
 });
 
-test("daily budgets cannot be armed over an active user-owned Agent TUI", async () => {
-  let persisted = false;
-  const db = {
-    hasUserOwnedActiveAgentTui: () => true,
-    setUsageDailyBudget: () => { persisted = true; },
-  } as unknown as ControlPlaneDb;
-  const app = Fastify();
-  registerUsageRoutes(app, db, () => human("admin"));
-  const response = await app.inject({
-    method: "PUT",
-    url: "/api/usage/daily-budget",
-    payload: { perUserUsd: 20 },
-  });
-  assert.equal(response.statusCode, 409);
-  assert.match(response.json().error, /Close every Agent TUI/);
-  assert.equal(persisted, false);
-});
-
 test("subscription refresh supports Google Antigravity in Refresh All and sourceId-targeted refreshes with v413 gating", async () => {
   const db = ControlPlaneDb.open(":memory:");
   const now = Date.now();

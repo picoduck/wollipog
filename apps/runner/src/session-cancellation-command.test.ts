@@ -26,15 +26,11 @@ test("interrupt_turn preserves an unsettled session-start fence", async () => {
   });
   assert.equal(result, "applied");
 
-  let settled = false;
-  const waiting = fence.wait("starting-session").then((result) => {
-    settled = true;
-    return result;
-  });
   await Promise.resolve();
-  assert.equal(settled, false, "turn interruption must leave the start fence unsettled");
+  assert.equal(fence.busy, true, "turn interruption must leave the start fence unsettled");
 
   resolveStart(true);
-  assert.equal(await waiting, true, "the fence must preserve the actual start result");
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(fence.busy, false, "the start itself settles the fence");
   assert.deepEqual(interrupted, ["starting-session:active-turn"]);
 });

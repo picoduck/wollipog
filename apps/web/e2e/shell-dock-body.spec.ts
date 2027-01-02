@@ -115,7 +115,7 @@ test.describe("at 1440px with a fine pointer", () => {
   });
 
   test("with the machine offline and a shell reconnecting, one notice shows and +1 More lists the other", async ({ page }) => {
-    const dock = await openDockWithTabs(page, "?tui=offline&reconnecting=1");
+    const dock = await openDockWithTabs(page, "?machine=offline&reconnecting=1");
     const slot = dock.locator(".terminal-notice-slot");
     await expect(slot.locator(".notice")).toHaveCount(1);
     await expect(slot).toContainText("Build Box is offline. Shells reconnect when it's back.");
@@ -155,9 +155,8 @@ test.describe("at 1440px with a fine pointer", () => {
     const states: Array<{ query: string; tab?: RegExp }> = [
       { query: "" },
       { query: "", tab: /Shell 3/ },
-      { query: "?tui=offline&reconnecting=1" },
-      { query: "?tui=guardrail" },
-      { query: "?tui=open", tab: /Agent TUI/ },
+      { query: "?machine=offline&reconnecting=1" },
+      { query: "?savedTui=1", tab: /Agent TUI/ },
       { query: "?pipe=1" },
       { query: "?expired=1" },
       { query: "?shells=0&status=completed" },

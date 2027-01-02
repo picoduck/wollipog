@@ -56,7 +56,6 @@ test("artifact preference defaults to Manual and confirms both saved modes only 
     assert.ok(about, "the rest of the text is a disclosure under the surface");
     assert.equal(about.querySelector("summary")?.textContent, "About Artifact Uploads");
     assert.equal(about.open, false, "closed until asked for");
-    assert.match(about.textContent ?? "", /Native TUI sessions do not receive this guidance automatically/, "Settings must explain the native TUI delivery limit");
     assert.match(about.textContent ?? "", /Explicit task and project hosting requirements take priority/);
     assert.equal(trigger(container).getAttribute("aria-label"), "Artifact Uploads: Manual");
     for (const [label, value, sentence] of [

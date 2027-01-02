@@ -7,16 +7,7 @@
  * stripAnsi/splitCarry pipeline could be deleted). */
 
 /** Per-shell scrollback cap — plenty for a console; keeps reducer churn bounded. */
-import {
-  runnerSupportsProtocol,
-  sessionRole,
-  type AgentDriverKind,
-  type OS,
-  type SessionCapabilities,
-  type SessionRole,
-  type ShellOutputChunk,
-  type ShellView,
-} from "@wollipog/protocol";
+import type { ShellOutputChunk, ShellView } from "@wollipog/protocol";
 
 export const SHELL_SCROLLBACK_CAP = 200_000;
 export const SHELL_SCROLLBACK_CHUNK_CAP = 2048;
@@ -25,44 +16,6 @@ export const SHELL_SCROLLBACK_CHUNK_CAP = 2048;
  * string; a unit encodes to at most 3 UTF-8 bytes (surrogate-pair halves average 2), so
  * 20 000 units ≤ 60 KB — safely under the limit for any content. */
 export const SHELL_INPUT_CHUNK_UNITS = 20_000;
-
-export function supportsAgentTui(
-  driver: AgentDriverKind | undefined,
-  protocolVersion: number | null | undefined,
-  os: OS | undefined,
-): boolean {
-  return Boolean(
-    driver &&
-    (os === "windows" || os === "linux") &&
-    (["claude-code", "codex", "codex-app-server"] as string[]).includes(driver) &&
-    runnerSupportsProtocol(protocolVersion, "agentTuiMirror"),
-  );
-}
-
-/** Current catalog context is the narrowest available truth for an existing session. Ordinary WSL
- * TUI remains supported, but Orchestrator TUI must be hidden unless its agent is provably native;
- * the runner remains authoritative if catalog state changes between render and open. */
-export function supportsSessionAgentTui(
-  driver: AgentDriverKind | undefined,
-  protocolVersion: number | null | undefined,
-  os: OS | undefined,
-  permissionMode: string | null | undefined,
-  agentContextKind: "native" | "wsl" | undefined,
-  role?: SessionRole,
-): boolean {
-  if (!supportsAgentTui(driver, protocolVersion, os)) return false;
-  if (sessionRole({ role, permissionMode }) !== "orchestrator") return true;
-  // A TUI has no runner control channel, so only the coupled preset's static rules can shape it;
-  // an Orchestrator with independent provider permissions has no TUI form.
-  return permissionMode === "orchestrator" && agentContextKind === "native";
-}
-
-/** Session-scoped post-create truth; never infer policy interception from the catalog agent. */
-export function sessionHasHookGovernance(capabilities: SessionCapabilities | undefined): boolean {
-  return Object.values(capabilities?.elicitation ?? {}).some(
-    (transports) => transports?.includes("hook") === true,
-  );
-}
 
 /** Split raw terminal input (a big paste) into ordered frames the input route accepts. Never
  * splits a surrogate pair — the runner decodes each frame independently. */
@@ -193,11 +146,11 @@ export function exitedShellsWithoutTabs(
     .map(([shellId]) => shellId);
 }
 
-/** What one terminal tab shows (#2864): "Shell 1" and the working folder's name, or "Agent TUI". */
+/** What one terminal tab shows (#2864): "Shell 1" and the working folder's name. */
 export interface ShellTabView {
   id: string;
   label: string;
-  /** The last segment of the folder the shell runs in; null for an Agent TUI or an unknown folder. */
+  /** The last segment of the folder the shell runs in; null for an unknown folder. */
   folder: string | null;
   /** The full directory, for the tab's tooltip. */
   folderPath: string | null;
@@ -206,32 +159,17 @@ export interface ShellTabView {
 }
 
 export function shellTabView(
-  shell: Pick<ShellView, "shellId" | "name" | "kind" | "status">,
+  shell: Pick<ShellView, "shellId" | "name" | "status">,
   { exited, folderPath }: { exited: boolean; folderPath: string | null },
 ): ShellTabView {
-  const tui = shell.kind === "agent_tui";
-  const folder = tui ? null : (folderPath ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? null;
+  const folder = (folderPath ?? "").split(/[\\/]+/).filter(Boolean).pop() ?? null;
   return {
     id: shell.shellId,
-    label: tui ? "Agent TUI" : shell.name,
+    label: shell.name,
     folder,
     folderPath: folder ? folderPath : null,
     status: exited || shell.status === "exited" ? "exited" : shell.status === "reconnecting" ? "reconnecting" : null,
   };
-}
-
-/** Why New Agent TUI cannot open, as its menu item's second line (§9.1); null when it can. */
-export function agentTuiUnavailableReason({ machineOnline, machineName, tuiOpen, guardrailBlocked }: {
-  machineOnline: boolean;
-  machineName: string;
-  tuiOpen: boolean;
-  guardrailBlocked: boolean;
-}): string | null {
-  if (!machineOnline) return `${machineName} is offline.`;
-  // A guardrail outranks the open TUI: closing that one would not make another available.
-  if (guardrailBlocked) return "Unavailable while this session has a cost budget, cost checkpoint or tool-call limit.";
-  if (tuiOpen) return "An Agent TUI is already open for this session.";
-  return null;
 }
 
 /** The search addon's result counts; `index` is -1 when no match is selected. */
@@ -261,10 +199,8 @@ export function terminalSearchCountLabel(results: TerminalSearchResults): string
 export const TERMINAL_NOTICE_RANKS = {
   machineOffline: 1,
   reconnecting: 2,
-  agentTuiBlocked: 3,
-  agentTuiUntracked: 4,
-  outputIncomplete: 5,
-  actionFailed: 6,
+  outputIncomplete: 3,
+  actionFailed: 4,
 } as const;
 
 /** One condition for the terminal's notice slot: what it shows, without the rendering, so every host
@@ -285,26 +221,16 @@ export function terminalNoticeConditions({
   machineName,
   activeShell,
   outputIncomplete,
-  agentTuiBlocked,
-  hookGovernance,
   error,
-  agentTuiRefusal = null,
 }: {
   machineOnline: boolean;
   machineName: string;
   /** The selected tab's shell, or null with no tab. */
-  activeShell: Pick<ShellView, "shellId" | "kind" | "status"> | null;
+  activeShell: Pick<ShellView, "shellId" | "status"> | null;
   /** The selected shell's stream may have dropped output while the dashboard reconnected. */
   outputIncomplete: boolean;
-  /** This session could open an Agent TUI, but a guardrail stops it. */
-  agentTuiBlocked: boolean;
-  /** Policy hooks still govern an Agent TUI in this session. */
-  hookGovernance: boolean;
   /** The last terminal action that failed, in the server's words. */
   error: string | null;
-  /** That failure was an Agent TUI open its provider account's lease refused (#3338): the session's
-   * state and recovery for the refusal, shown in place of the server's words. */
-  agentTuiRefusal?: { title: string; message: string } | null;
 }): TerminalNoticeCondition[] {
   const rank = TERMINAL_NOTICE_RANKS;
   const conditions: TerminalNoticeCondition[] = [];
@@ -327,26 +253,6 @@ export function terminalNoticeConditions({
       message: "Reconnecting to this shell…",
     });
   }
-  if (agentTuiBlocked) {
-    conditions.push({
-      key: "agent-tui-blocked",
-      severity: "warning",
-      rank: rank.agentTuiBlocked,
-      title: "Agent TUI Unavailable",
-      message: "Agent TUI is unavailable while this session has a cost budget, cost checkpoint or tool-call limit. " +
-        "Clear those guardrails or use Direct.",
-    });
-  }
-  if (activeShell?.kind === "agent_tui") {
-    conditions.push({
-      key: "agent-tui-untracked",
-      severity: "info",
-      rank: rank.agentTuiUntracked,
-      title: "Agent TUI Not Tracked",
-      message: "Agent TUI runs outside Wollipog's tracking: no usage, approval cards or transcript entries." +
-        (hookGovernance ? " Policy hooks stay on." : ""),
-    });
-  }
   if (outputIncomplete) {
     conditions.push({
       key: "output-incomplete",
@@ -356,19 +262,15 @@ export function terminalNoticeConditions({
       message: "Some of this shell's output may be missing after the connection recovered.",
     });
   }
-  if (error && agentTuiRefusal) {
-    // A warning, as the session's own refusal notice is: the account needs the person, not a fix.
-    conditions.push({ key: "action-failed", severity: "warning", rank: rank.actionFailed, ...agentTuiRefusal });
-  } else if (error) {
+  if (error) {
     conditions.push({ key: "action-failed", severity: "danger", rank: rank.actionFailed, title: "Terminal Error", message: error });
   }
   return conditions;
 }
 
 /** The status row under an exited shell: "Shell exited with code 0." */
-export function shellExitedMessage(kind: ShellView["kind"], exitCode: number | null | undefined): string {
-  const subject = kind === "agent_tui" ? "Agent TUI" : "Shell";
-  return exitCode == null ? `${subject} exited.` : `${subject} exited with code ${exitCode}.`;
+export function shellExitedMessage(exitCode: number | null | undefined): string {
+  return exitCode == null ? "Shell exited." : `Shell exited with code ${exitCode}.`;
 }
 
 /** Under a running shell that takes no input here. */

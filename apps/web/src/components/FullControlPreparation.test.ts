@@ -6,7 +6,7 @@ import { FullControlBlockedError, FullControlLocationsToReview, fullControlLocat
 
 const ready = { ready: true, digest: "b".repeat(64), capabilities: [], summary: { blockers: [] } } as unknown as CampaignLaunchPreflight;
 const request: CreateSessionRequest = { runnerId: "r", workspaceId: "w", projectId: "p", projectLocationId: "l", agentId: "claude",
-  role: "orchestrator", useWorktree: true, executionTargetId: "host-worktree", launchSurface: "native_tui",
+  role: "orchestrator", useWorktree: true, executionTargetId: "host-worktree",
   acpSessionContext: { additionalDirectories: ["/elsewhere"] } };
 
 function api(preflight: (input: FullControlLaunchRequest) => Promise<{ preflight: CampaignLaunchPreflight }>) {
@@ -18,21 +18,19 @@ function api(preflight: (input: FullControlLaunchRequest) => Promise<{ preflight
   return { client, sent };
 }
 
-test("a Full Control launch forwards Run On and Harness to the server and never sends ACP session context (#2940)", async () => {
+test("a Full Control launch forwards Run On to the server and never sends ACP session context (#2940)", async () => {
   const { client, sent } = api(async () => ({ preflight: ready }));
   await launchFullControlCampaign(client, request);
   for (const launch of [sent.preflights[0]!, sent.admissions[0]!]) {
     const session = launch.overrides!.session!;
     assert.equal(session.executionTargetId, "host-worktree");
     assert.equal(session.useWorktree, true);
-    assert.equal(session.launchSurface, "native_tui", "the server refuses Native TUI in words; it is never silently Direct");
     assert.equal(Object.hasOwn(session, "acpSessionContext"), false);
   }
   const { client: plain, sent: plainSent } = api(async () => ({ preflight: ready }));
   await launchFullControlCampaign(plain, { runnerId: "r", workspaceId: "w", agentId: "claude" });
   const session = plainSent.preflights[0]!.overrides!.session!;
   assert.equal(Object.hasOwn(session, "executionTargetId"), false, "no choice sends no target, so the host default stays");
-  assert.equal(Object.hasOwn(session, "launchSurface"), false);
 });
 
 const OLD = "The Location's runner can't perform this campaign's gates. Update and restart it to protocol version 327 or newer.";
@@ -91,7 +89,7 @@ test("a campaign whose runners are all current starts in one action, even with o
 });
 
 test("the server's placement refusal is the inline sentence, and nothing is admitted (#2940)", async () => {
-  const reason = "Full Control needs the Direct harness, because Native TUI doesn't track usage or show approval cards. Choose Direct under Harness.";
+  const reason = "An Orchestrator runs only on its machine's host, so Full Control can't start on a container target. Choose a host target under Run On.";
   const { client, sent } = api(async () => { throw new ApiError(`Full Control launch is blocked: ${reason}`, 409); });
   await assert.rejects(launchFullControlCampaign(client, request),
     (error: unknown) => error instanceof FullControlBlockedError && error.message === reason);

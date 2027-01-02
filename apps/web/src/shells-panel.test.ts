@@ -5,7 +5,6 @@ import {
   READ_ONLY_SHELL_MESSAGE,
   SHELL_INPUT_CHUNK_UNITS,
   TERMINAL_NOTICE_RANKS,
-  agentTuiUnavailableReason,
   appendOrderedShellChunk,
   exitedShellsWithoutTabs,
   markShellScrollbacksIncomplete,
@@ -15,10 +14,7 @@ import {
   shellsVisibleAfterClose,
   shellTabView,
   splitShellInput,
-  supportsAgentTui,
   terminalSearchCountLabel,
-  supportsSessionAgentTui,
-  sessionHasHookGovernance,
   shellExitedMessage,
   terminalNoticeConditions,
   type ShellScrollback,
@@ -32,30 +28,6 @@ test("splitShellInput: small inputs pass through; big pastes chunk in order unde
   assert.equal(chunks.length, 3);
   assert.ok(chunks.every((c) => c.length <= SHELL_INPUT_CHUNK_UNITS));
   assert.equal(chunks.join(""), big, "reassembles exactly, in order");
-});
-
-test("existing Orchestrator Agent TUI requires a provably native catalog context", () => {
-  assert.equal(supportsSessionAgentTui("codex", 118, "windows", "orchestrator", "native"), true);
-  assert.equal(supportsSessionAgentTui("codex", 118, "windows", "orchestrator", "wsl"), false);
-  assert.equal(supportsSessionAgentTui("codex", 118, "windows", "orchestrator", undefined), false);
-  assert.equal(supportsSessionAgentTui("codex", 118, "windows", "default", "wsl"), true,
-    "ordinary WSL TUI remains supported");
-});
-
-test("agent TUI affordance requires a supported provider and v58 runner", () => {
-  assert.equal(supportsAgentTui("claude-code", 58, "windows"), true);
-  assert.equal(supportsAgentTui("codex-app-server", 58, "linux"), true);
-  assert.equal(supportsAgentTui("codex", 58, "windows"), true);
-  assert.equal(supportsAgentTui("acp", 58, "linux"), false);
-  assert.equal(supportsAgentTui("claude-code", 57, "linux"), false);
-  assert.equal(supportsAgentTui("claude-code", 58, "macos"), false);
-  assert.equal(supportsAgentTui(undefined, 58, "windows"), false);
-});
-
-test("Native TUI governance copy uses session-scoped post-create hook truth", () => {
-  assert.equal(sessionHasHookGovernance(undefined), false);
-  assert.equal(sessionHasHookGovernance({ elicitation: { acceptEdits: ["hook"] } }), true);
-  assert.equal(sessionHasHookGovernance({ elicitation: { acceptEdits: ["stdio-control"] } }), false);
 });
 
 test("splitShellInput never splits a surrogate pair", () => {
@@ -176,16 +148,7 @@ test("ordered live chunks append without sorting and retain bounded chars/chunks
   }
 });
 
-test("an Orchestrator with independent provider permissions has no Agent TUI affordance", () => {
-  assert.equal(supportsSessionAgentTui("claude-code", 200, "linux", "acceptEdits", "native", "orchestrator"), false);
-  assert.equal(supportsSessionAgentTui("claude-code", 200, "linux", "orchestrator", "native", "orchestrator"), true,
-    "the coupled preset keeps its native TUI");
-  assert.equal(supportsSessionAgentTui("claude-code", 200, "linux", "acceptEdits", "native", "normal"), true);
-  assert.equal(supportsSessionAgentTui("claude-code", 200, "linux", "acceptEdits", "native"), true,
-    "older control planes omit the role and keep the legacy rule");
-});
-
-test("shellTabView: a shell tab is its name and folder, an Agent TUI only its name (#2864)", () => {
+test("shellTabView: a shell tab is its name and folder, whatever kind was saved (#2864, #5594)", () => {
   const shell = { shellId: "s1", name: "Shell 1", kind: "shell" as const, status: "running" as const };
   assert.deepEqual(shellTabView(shell, { exited: false, folderPath: "/home/dev/acme-storefront" }), {
     id: "s1",
@@ -199,10 +162,10 @@ test("shellTabView: a shell tab is its name and folder, an Agent TUI only its na
   assert.deepEqual(shellTabView(shell, { exited: false, folderPath: null }), {
     id: "s1", label: "Shell 1", folder: null, folderPath: null, status: null,
   });
-  const tui = shellTabView({ ...shell, kind: "agent_tui", name: "Shell 2" }, { exited: false, folderPath: "/w/acme" });
-  assert.equal(tui.label, "Agent TUI");
-  assert.equal(tui.folder, null);
-  assert.equal(tui.folderPath, null);
+  const saved = { ...shell, kind: "agent_tui" as const, name: "Agent TUI", status: "exited" as const };
+  assert.deepEqual(shellTabView(saved, { exited: false, folderPath: "/w/acme" }), {
+    id: "s1", label: "Agent TUI", folder: "acme", folderPath: "/w/acme", status: "exited",
+  });
 });
 
 test("shellTabView: Exited comes from the registry or the exit echo; Reconnecting from the registry", () => {
@@ -211,15 +174,6 @@ test("shellTabView: Exited comes from the registry or the exit echo; Reconnectin
   assert.equal(shellTabView({ ...shell, status: "running" }, { exited: true, folderPath: null }).status, "exited");
   assert.equal(shellTabView({ ...shell, status: "reconnecting" }, { exited: false, folderPath: null }).status, "reconnecting");
   assert.equal(shellTabView(shell, { exited: false, folderPath: null }).status, null);
-});
-
-test("agentTuiUnavailableReason: offline, then guardrails, then an open TUI", () => {
-  const base = { machineOnline: true, machineName: "Build Box", tuiOpen: false, guardrailBlocked: false };
-  assert.equal(agentTuiUnavailableReason(base), null);
-  assert.equal(agentTuiUnavailableReason({ ...base, tuiOpen: true }), "An Agent TUI is already open for this session.");
-  assert.equal(agentTuiUnavailableReason({ ...base, tuiOpen: true, guardrailBlocked: true }),
-    "Unavailable while this session has a cost budget, cost checkpoint or tool-call limit.");
-  assert.equal(agentTuiUnavailableReason({ ...base, machineOnline: false, guardrailBlocked: true }), "Build Box is offline.");
 });
 
 test("terminalSearchCountLabel: the match count beside the search field", () => {
@@ -234,10 +188,8 @@ test("terminalSearchCountLabel: the match count beside the search field", () => 
 const QUIET = {
   machineOnline: true,
   machineName: "Build Box",
-  activeShell: { shellId: "shell-1", kind: "shell" as const, status: "running" as const },
+  activeShell: { shellId: "shell-1", status: "running" as const },
   outputIncomplete: false,
-  agentTuiBlocked: false,
-  hookGovernance: false,
   error: null,
 };
 
@@ -250,17 +202,13 @@ test("terminalNoticeConditions: every condition, in the issue's rank order, with
   const all = terminalNoticeConditions({
     ...QUIET,
     machineOnline: false,
-    activeShell: { shellId: "tui-1", kind: "agent_tui", status: "reconnecting" },
+    activeShell: { shellId: "shell-1", status: "reconnecting" },
     outputIncomplete: true,
-    agentTuiBlocked: true,
-    hookGovernance: true,
     error: "Couldn't reach Build Box.",
   });
   assert.deepEqual(all.map((condition) => [condition.key, condition.severity, condition.rank]), [
     ["machine-offline", "warning", TERMINAL_NOTICE_RANKS.machineOffline],
-    ["reconnecting:tui-1", "info", TERMINAL_NOTICE_RANKS.reconnecting],
-    ["agent-tui-blocked", "warning", TERMINAL_NOTICE_RANKS.agentTuiBlocked],
-    ["agent-tui-untracked", "info", TERMINAL_NOTICE_RANKS.agentTuiUntracked],
+    ["reconnecting:shell-1", "info", TERMINAL_NOTICE_RANKS.reconnecting],
     ["output-incomplete", "warning", TERMINAL_NOTICE_RANKS.outputIncomplete],
     ["action-failed", "danger", TERMINAL_NOTICE_RANKS.actionFailed],
   ]);
@@ -268,36 +216,17 @@ test("terminalNoticeConditions: every condition, in the issue's rank order, with
   assert.deepEqual(ranks, [...ranks].sort((a, b) => a - b), "the table is in rank order");
   const message = (key: string) => all.find((condition) => condition.key === key)?.message;
   assert.equal(message("machine-offline"), "Build Box is offline. Shells reconnect when it's back.");
-  assert.equal(message("reconnecting:tui-1"), "Reconnecting to this shell…");
-  assert.equal(
-    message("agent-tui-untracked"),
-    "Agent TUI runs outside Wollipog's tracking: no usage, approval cards or transcript entries. Policy hooks stay on.",
-  );
-  assert.equal(
-    terminalNoticeConditions({ ...QUIET, activeShell: { shellId: "tui-1", kind: "agent_tui", status: "running" } })[0]?.message,
-    "Agent TUI runs outside Wollipog's tracking: no usage, approval cards or transcript entries.",
-    "without hook governance the last sentence goes",
-  );
+  assert.equal(message("reconnecting:shell-1"), "Reconnecting to this shell…");
   for (const condition of all) {
     assert.doesNotMatch(condition.message, /—|\.\.\./, `${condition.key} has no em dash or "..."`);
-    assert.match(condition.title, /^([A-Z][A-Za-z]*|TUI)( ([A-Z][A-Za-z]*|TUI|Be))*$/, `${condition.key} is Title Case`);
+    assert.match(condition.title, /^[A-Z][A-Za-z]*( [A-Z][A-Za-z]*)*$/, `${condition.key} is Title Case`);
   }
 });
 
-test("terminalNoticeConditions: an Agent TUI its account refused shows the session's state, not a Terminal Error (#3338)", () => {
-  const refusal = { title: "Account in Use", message: "Another runner is using Work, so the Agent TUI didn't open." };
-  assert.deepEqual(terminalNoticeConditions({ ...QUIET, error: "provider home is busy", agentTuiRefusal: refusal }), [
-    { key: "action-failed", severity: "warning", rank: TERMINAL_NOTICE_RANKS.actionFailed, ...refusal },
-  ]);
-  // A refusal is only ever the account's reason for the error it explains.
-  assert.deepEqual(terminalNoticeConditions({ ...QUIET, agentTuiRefusal: refusal }), []);
-});
-
 test("shellExitedMessage and the dock's fixed copy read as sentences (#2865)", () => {
-  assert.equal(shellExitedMessage("shell", 0), "Shell exited with code 0.");
-  assert.equal(shellExitedMessage(undefined, 130), "Shell exited with code 130.");
-  assert.equal(shellExitedMessage("shell", null), "Shell exited.");
-  assert.equal(shellExitedMessage("agent_tui", 1), "Agent TUI exited with code 1.");
+  assert.equal(shellExitedMessage(0), "Shell exited with code 0.");
+  assert.equal(shellExitedMessage(130), "Shell exited with code 130.");
+  assert.equal(shellExitedMessage(null), "Shell exited.");
   assert.equal(READ_ONLY_SHELL_MESSAGE, "Read-only: this shell's output is shown, but it doesn't take input.");
   for (const copy of [READ_ONLY_SHELL_MESSAGE, PIPE_MODE_REASON]) assert.doesNotMatch(copy, /—|\.\.\./);
 });

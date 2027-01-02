@@ -353,8 +353,8 @@ export function claudePermissionArgs(
   return { interactive: false, streamInput: false, args: ["--permission-mode", mode] };
 }
 
-/** Structured Orchestrators route every Bash ask through the runner's semantic contract. Native
- * TUI launches keep the preset's static rules because no runner control channel exists there. */
+/** Structured Orchestrators route every Bash ask through the runner's semantic contract instead of
+ * the preset's static rules. */
 export function claudeStructuredOrchestratorArgs(args: readonly string[], strictProjectIsolation: boolean): string[] {
   const result: string[] = [];
   for (let index = 0; index < args.length; index++) {

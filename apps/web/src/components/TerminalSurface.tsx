@@ -1,22 +1,19 @@
 import { useEffect, useRef, type RefObject } from "react";
 import { Notice } from "./Notice.js";
-import { nativeTuiHasTrackedGuardrails, type ShellKind, type ShellView } from "@wollipog/protocol";
+import type { ShellView } from "@wollipog/protocol";
 import { useStoreSelector } from "../store.js";
 import { useSessionTerminals, type SessionTerminals, type SessionTerminalsState } from "../session-terminals.js";
 import {
   PIPE_MODE_REASON,
   READ_ONLY_SHELL_MESSAGE,
-  agentTuiUnavailableReason,
   shellExitedMessage,
   shellTabView,
-  supportsSessionAgentTui,
-  sessionHasHookGovernance,
   terminalNoticeConditions,
   type ShellTabView,
 } from "../shells-panel.js";
 import { runnerDisplay } from "../runners.js";
 import { ShellTerminal, type ShellTerminalHandle } from "./ShellTerminal.js";
-import { terminalTabId, useSearchFocus, type TerminalTabKind } from "./TerminalHead.js";
+import { terminalTabId, useSearchFocus } from "./TerminalHead.js";
 import { TerminalNoticeSlot } from "./TerminalNoticeSlot.js";
 import type { SessionNoticeEntry } from "./SessionNoticeSlot.js";
 import { State } from "./State.js";
@@ -25,9 +22,6 @@ import { TerminalIcon } from "./Icons.js";
 import type { ResolvedTheme } from "../theme.js";
 import { takeTerminalFocusRequest } from "../terminal-focus.js";
 import type { TerminalPlacement } from "../terminal-placement.js";
-import { useAccountEmailPrivacy } from "../account-email-privacy.js";
-import { isPersonalIdentifier } from "../personal-identifiers.js";
-import { providerHomeRefusalCopy } from "../provider-home-refusal.js";
 
 /** Focus the first of these controls that is there and enabled. */
 function focusFirst(ids: readonly string[]): void {
@@ -50,7 +44,6 @@ export interface TerminalHostModel extends SessionTerminalsState {
   /** The tab ids, which the tabs, their panel and the focus after a close share. */
   readonly tabsetId: string;
   readonly tabs: readonly ShellTabView[];
-  readonly newTabKinds: readonly TerminalTabKind[];
   readonly runnerOnline: boolean;
   /** Why nothing can open while the machine is offline; null while it is online. */
   readonly offlineReason: string | null;
@@ -58,11 +51,6 @@ export interface TerminalHostModel extends SessionTerminalsState {
   /** Whether the session works in a worktree, for the empty state's sentence. */
   readonly worktree: boolean;
   readonly activeShell: ShellView | null;
-  /** The Agent TUI is offered, and a tracked guardrail blocks it. */
-  readonly agentTuiBlocked: boolean;
-  /** The last Agent TUI open its provider account's lease refused, in the session's words (#3338). */
-  readonly agentTuiRefusal: { title: string; message: string } | null;
-  readonly hookGovernance: boolean;
   readonly terminalRef: RefObject<ShellTerminalHandle | null>;
   readonly pipeInputRef: RefObject<HTMLInputElement | null>;
   /** The search controls' props, ready to spread (`TerminalSearchControls`). */
@@ -76,7 +64,7 @@ export interface TerminalHostModel extends SessionTerminalsState {
     onPrevious: () => void;
     onClose: () => void;
   };
-  readonly newShell: (kind?: ShellKind) => void;
+  readonly newShell: () => void;
   /** Close a tab and kill its shell, keeping focus with the tabs when it was there. */
   readonly closeShell: (shellId: string) => void;
   /** Escape or Close Search: the term goes, and focus returns to what types into the shell. */
@@ -113,22 +101,7 @@ export function useTerminalHost(sessionId: string, tabsetId: string, {
     ? [...s.boxes.values()].find((candidate) => candidate.runnerId === session.runnerId)
     : undefined);
   const runnerOnline = runner?.status === "online";
-  const sessionAgent = runner?.agents.find((agent) => agent.id === session?.agentId);
-  const sessionAgentContextKind = sessionAgent
-    ? (sessionAgent.context?.kind ?? "native")
-    : undefined;
-  const tuiSupported = supportsSessionAgentTui(
-    session?.driver,
-    runner?.protocolVersion,
-    runner?.os,
-    session?.permissionMode,
-    sessionAgentContextKind,
-    session?.role,
-  );
-  const tuiGuardrailBlocked = nativeTuiHasTrackedGuardrails(session ?? {});
-
   const state = sessionTerminals?.state ?? null;
-  const privacy = useAccountEmailPrivacy();
   const terminalRef = useRef<ShellTerminalHandle | null>(null);
   const pipeInputRef = useRef<HTMLInputElement | null>(null);
 
@@ -158,11 +131,8 @@ export function useTerminalHost(sessionId: string, tabsetId: string, {
 
   const { shells, active, searchTerm } = state;
   const activeShell = shells?.find((s) => s.shellId === active) ?? null;
-  const tuiRunning = shells?.some((shell) => shell.kind === "agent_tui" && shell.status !== "exited") ?? false;
 
-  const newShell = (kind: ShellKind = "shell") => {
-    void terminals.newShell(kind);
-  };
+  const newShell = () => void terminals.newShell();
 
   const closeShell = (shellId: string) => {
     // A tab's Close and the exited shell's Close Tab both leave with the shell they close.
@@ -193,21 +163,6 @@ export function useTerminalHost(sessionId: string, tabsetId: string, {
   }));
   const machineName = runnerDisplay(runner, box, session.runnerId).name || "This machine";
   const offlineReason = runnerOnline ? null : `${machineName} is offline.`;
-  const agentName = sessionAgent?.name || session.agentName || "The agent";
-  const newTabKinds: TerminalTabKind[] = [
-    { label: "New Shell", unavailableReason: offlineReason, open: () => void newShell() },
-    ...(tuiSupported ? [{
-      label: "New Agent TUI",
-      description: `${agentName}'s own terminal interface, outside Wollipog's tracking.`,
-      unavailableReason: agentTuiUnavailableReason({
-        machineOnline: runnerOnline,
-        machineName,
-        tuiOpen: tuiRunning,
-        guardrailBlocked: tuiGuardrailBlocked,
-      }),
-      open: () => void newShell("agent_tui"),
-    }] : []),
-  ];
 
   return {
     ...state,
@@ -215,23 +170,11 @@ export function useTerminalHost(sessionId: string, tabsetId: string, {
     terminals,
     tabsetId,
     tabs,
-    newTabKinds,
     runnerOnline,
     offlineReason,
     machineName,
     worktree: Boolean(session.worktreePath),
     activeShell,
-    agentTuiBlocked: tuiSupported && tuiGuardrailBlocked,
-    agentTuiRefusal: state.errorRefusal ? (() => {
-      // Named as the session's own refusal notice names it: an email-shaped label is named by role
-      // while identifiers are hidden.
-      const label = state.errorRefusal.providerAccountLabel;
-      const account = label === undefined ? undefined
-        : privacy.hide && isPersonalIdentifier(label) ? "the selected account" : label;
-      const copy = providerHomeRefusalCopy(state.errorRefusal, account, { launch: "agent_tui" });
-      return { title: copy.title, message: copy.body };
-    })() : null,
-    hookGovernance: sessionHasHookGovernance(session.agentCapabilities),
     terminalRef,
     pipeInputRef,
     searchControls: {
@@ -289,9 +232,6 @@ export function TerminalSurface({ host, theme, scheme }: {
     machineName: host.machineName,
     activeShell,
     outputIncomplete: Boolean(scrollback?.incomplete),
-    agentTuiBlocked: host.agentTuiBlocked,
-    agentTuiRefusal: host.agentTuiRefusal,
-    hookGovernance: host.hookGovernance,
     error,
   }).map((condition) => ({
     key: condition.key,
@@ -348,13 +288,13 @@ export function TerminalSurface({ host, theme, scheme }: {
       )}
       {activeShell && exited && (
         <div className="term-status">
-          <span className="term-status-text" role="status">{shellExitedMessage(activeShell.kind, scrollback?.exitCode ?? activeShell.exitCode)}</span>
+          <span className="term-status-text" role="status">{shellExitedMessage(scrollback?.exitCode ?? activeShell.exitCode)}</span>
           <BusyButton
             className="btn sm"
             busy={busy}
             progress="Starting a new shell…"
             disabled={!runnerOnline}
-            onClick={() => host.newShell()}
+            onClick={host.newShell}
           >
             Start New Shell
           </BusyButton>
@@ -403,7 +343,7 @@ export function TerminalSurface({ host, theme, scheme }: {
               busy={busy}
               progress="Starting a new shell…"
               disabled={!runnerOnline}
-              onClick={() => host.newShell()}
+              onClick={host.newShell}
             >
               New Shell
             </BusyButton>

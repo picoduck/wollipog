@@ -1206,49 +1206,21 @@ test("Project launch actions submit stable Project and Location identity", async
     });
 });
 
-test("Native TUI launch sends the harness intent and opens Terminal only after creation", async ({ page }, testInfo) => {
+test("New Session offers no Harness choice and names no launch surface", async ({ page }) => {
   await page.getByRole("tab", { name: /Alpha/ }).click();
   await page.getByRole("button", { name: "Alpha Actions" }).click();
   await page.getByRole("menuitem", { name: "New Session Here" }).click();
 
   const dialog = page.getByRole("dialog", { name: "New Session" });
-  // Harness is one of New Session's Options (#2954).
   await dialog.getByRole("button", { name: "Options", exact: true }).click();
-  const harness = dialog.getByRole("radiogroup", { name: "Harness" });
-  await expect(harness.getByRole("radio", { name: /Direct/ })).toBeChecked();
-  await harness.getByRole("radio", { name: /Native TUI/ }).click();
+  await expect(dialog.getByRole("radiogroup", { name: "Working Copy" })).toBeVisible();
+  await expect(dialog.getByRole("radiogroup", { name: "Harness" })).toHaveCount(0);
+  await expect(dialog.getByText(/TUI/)).toHaveCount(0);
   await dialog.getByRole("button", { name: "Create Session" }).click();
   await expect(dialog).toBeHidden();
-
-  await expect.poll(() => page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.lastCreateSessionRequest()?.launchSurface))
-    .toBe("native_tui");
-  await expect.poll(() => page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.terminalOpenCount()))
-    .toBe(1);
-  await expect(page.getByRole("tab", { name: "Agent TUI" })).toBeVisible();
-  // The terminal's one notice (#2865) says what the Agent TUI leaves out, and that policy hooks still apply.
-  await expect(page.getByRole("status").filter({ hasText: "Policy hooks stay on" })).toHaveText(
-    "Agent TUI runs outside Wollipog's tracking: no usage, approval cards or transcript entries. Policy hooks stay on.",
-  );
-
-  await page.evaluate(() => {
-    const created = window.__WOLLIPOG_PROJECT_INBOX_E2E__.model().sessions.at(-1);
-    if (!created) throw new Error("created session missing");
-    window.__WOLLIPOG_PROJECT_INBOX_E2E__.replaceSessionSnapshot(created.id, { costBudgetUsd: 5 });
-  });
-  // The reason is New Agent TUI's second line in the New Tab menu, not only a tooltip (#2864).
-  await page.getByRole("region", { name: "Terminal" }).getByRole("button", { name: "New Tab" }).click();
-  const newAgentTui = page.getByRole("menu", { name: "New Tab" }).getByRole("menuitem", { name: "New Agent TUI" });
-  await expect(newAgentTui).toHaveAttribute("aria-disabled", "true");
-  await expect(newAgentTui).toHaveAccessibleDescription(
-    "Unavailable while this session has a cost budget, cost checkpoint or tool-call limit.",
-  );
-  await page.keyboard.press("Escape");
-  await expect(page.getByRole("status").filter({ hasText: "Agent TUI is unavailable" })).toContainText(
-    "Clear those guardrails or use Direct",
-  );
-  await page.locator(".shell-dock").screenshot({
-    path: testInfo.outputPath("native-tui-guardrail-blocked.png"),
-  });
+  const request = await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.lastCreateSessionRequest());
+  expect(request).toMatchObject({ projectId: "alpha" });
+  expect(request).not.toHaveProperty("launchSurface");
 });
 
 test("the Sessions header opens both existing workflows with the active Project context", async ({ page }) => {

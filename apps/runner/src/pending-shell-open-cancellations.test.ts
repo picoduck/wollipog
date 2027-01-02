@@ -21,14 +21,3 @@ test("pending-open tombstones are bounded and expire", async () => {
   assert.equal(cancellations.has("middle"), false);
   assert.equal(cancellations.has("newest"), false);
 });
-
-test("cancellation cannot expire while its exact open handler is active", async () => {
-  const cancellations = new PendingShellOpenCancellations(5, 1);
-  cancellations.register("slow-open");
-  cancellations.cancel("slow-open");
-  cancellations.cancel("unknown-close");
-  await new Promise((resolve) => setTimeout(resolve, 15));
-  assert.equal(cancellations.consume("slow-open"), true);
-  cancellations.unregister("slow-open");
-  assert.equal(cancellations.has("slow-open"), false);
-});

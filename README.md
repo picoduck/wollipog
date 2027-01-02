@@ -26,7 +26,6 @@ See [Concepts and Glossary](docs/concepts-and-glossary.md) for the relationship 
 - Connect native, WSL, SSH, container, and operator-configured cloud execution targets.
 - Discover supported coding-agent installations and their authentication state.
 - Run Claude Code, Codex, and Pi through native drivers, plus compatible agents through ACP.
-- Use supported agents in Native TUI sessions alongside structured conversations.
 - Create isolated Git worktrees and inspect status, diffs, commits, branches, and pull requests.
 - Stream agent messages, reasoning summaries, plans, tool calls, file changes, terminal output, and errors.
 - Handle approvals, structured questions, authentication prompts, and policy decisions.
@@ -207,7 +206,7 @@ label, provider, and login state. Omitting `providerAccounts` preserves the prov
 default home exactly.
 
 Native Claude and Codex accounts inherit user-installed marketplace plugins from the provider's
-default home (`~/.claude` or `~/.codex`) when signing in or launching a session or Native TUI.
+default home (`~/.claude` or `~/.codex`) when signing in or launching a session.
 New installs, updates, disables, and removals take effect on the next launch. Account-specific
 installations, settings, and explicit CLI overrides take precedence. Claude gets its own cached
 plugin copies and user-scope install records; project/local installs are not promoted to user scope.

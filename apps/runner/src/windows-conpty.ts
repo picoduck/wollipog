@@ -169,11 +169,6 @@ export interface WindowsConptyOptions {
   cwd: string;
   cols: number;
   rows: number;
-  env?: Record<string, string>;
-  scrubInheritedEnv?: string[];
-  /** Exact CreateProcess command line for cmd.exe wrappers. Its command tail follows cmd quoting,
-   * not CommandLineToArgvW quoting, so it must bypass windowsCommandLine's second escaping pass. */
-  verbatimCommandLine?: string;
 }
 
 interface WindowsConptyEventMap {
@@ -219,9 +214,9 @@ export class WindowsConptyProcess extends EventEmitter<WindowsConptyEventMap> {
       stdin = new Socket({ fd: inputFd, readable: false, writable: true });
       connected = this.native.connect(
         this.pty,
-        opts.verbatimCommandLine ?? windowsCommandLine(opts.command, opts.args),
+        windowsCommandLine(opts.command, opts.args),
         opts.cwd,
-        windowsEnvironmentForLaunch(opts.env, opts.scrubInheritedEnv),
+        windowsEnvironmentForLaunch(),
         false,
         (code) => {
           this.exitCode = code;

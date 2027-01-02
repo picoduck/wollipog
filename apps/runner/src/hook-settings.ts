@@ -44,7 +44,6 @@ import {
   codexGuardArgsActive,
   codexGuardCommandString,
   codexGuardConfigOverride,
-  codexGuardHashTrustVersionSupported,
   codexGuardLaunchArgs,
   codexGuardTrustOverride,
   codexHookTrustVerdict,
@@ -728,14 +727,6 @@ export function provisionClaudeHooks(
      * would reject every ordinary launch as a command mismatch.
      */
     managedWorktreeProtections?: readonly ManagedWorktreeProtection[];
-    /**
-     * This launch runs ALONGSIDE the session's existing provider instead of being the spawn that
-     * provider's state is prepared for — a native TUI (#1337). It may write and refresh the
-     * guard, never retire it: the running provider's already-loaded hook reads the protection
-     * list on every matched tool call, so removing that list, or stripping the guard from the
-     * document its next spawn heals from, is a live regression it cannot recover from on its own.
-     */
-    concurrentLaunch?: boolean;
     /** Seam for tests: prove the guard sidecar actually refuses before relying on it. */
     verifyGuardLaunch?: typeof verifyManagedWorktreeGuardLaunch;
     /**
@@ -744,8 +735,8 @@ export function provisionClaudeHooks(
      * directory, so the sidecar asks this session's verdict socket instead. `null`: the launch is
      * sandboxed but no socket could be established, so no guard is provisioned at all — a
      * file-mode guard there would refuse every matched tool call, and the driver mediates instead.
-     * A launch that does not say (a native TUI, which the runner does not sandbox) keeps whatever
-     * the session was last provisioned with, so it never downgrades the shared document.
+     * A launch that does not say keeps whatever the session was last provisioned with, so it never
+     * downgrades the shared document.
      */
     managedWorktreeGuardSocket?: string | null;
   },
@@ -775,7 +766,6 @@ export function provisionClaudeHooks(
   const native = (spec.context?.kind ?? "native") === "native";
   const file = persistedFile ?? expectedFile;
   const guardRequested = config.managedWorktreeProtections !== undefined;
-  const concurrentLaunch = config.concurrentLaunch === true;
   if (typeof config.managedWorktreeGuardSocket === "string") {
     guardSockets.set(spec.sessionId, config.managedWorktreeGuardSocket);
   } else if (config.managedWorktreeGuardSocket === null) {
@@ -879,8 +869,8 @@ export function provisionClaudeHooks(
     // This launch carries no manager hook, so once it replaces the provider nothing waits for the
     // credential any more. Only the pre-spawn provisioning decides that, as it does the guard's
     // fate below: the pre-authorization `start_session` provisioning may still be rejected, leaving
-    // the running provider's hook waiting, and a concurrent launch (#1337) replaces nothing.
-    if (guardRequested && !concurrentLaunch) unacknowledgedPolicyHookRegistrations.delete(spec.sessionId);
+    // the running provider's hook waiting.
+    if (guardRequested) unacknowledgedPolicyHookRegistrations.delete(spec.sessionId);
     if (!guard) {
       if (removeManagedSettingsArgs(spec.args, host.configDir) > 0) {
         log(`Claude hooks ${spec.sessionId}: disabled for this launch`);
@@ -888,9 +878,8 @@ export function provisionClaudeHooks(
       // A call that does not know the live worktree set (the pre-authorization start_session
       // provisioning) must not retire a guard a running provider still consults: if that restart
       // is rejected, the provider would fail closed on every matched tool. The post-authorization
-      // pre-spawn provisioning decides the guard's fate. Neither may a concurrent launch (#1337),
-      // which does not replace the running provider at all.
-      if (guardRequested && !concurrentLaunch) {
+      // pre-spawn provisioning decides the guard's fate.
+      if (guardRequested) {
         discardGuardArtifacts(file);
         guardStateDigests.delete(spec.sessionId);
         guardMemoryLists.delete(spec.sessionId);
@@ -938,10 +927,7 @@ export function provisionClaudeHooks(
   // carry an already-declared, still-trusted guard into them (CR-4.1). Otherwise a restart that
   // authorization then rejects leaves the RUNNING driver's next spawn reading a guard-less
   // template, and a worktree created in that turn would go unprotected. Its list is not rewritten.
-  // A concurrent launch that could not provision a guard of its own carries the declared one the
-  // same way (#1337): it is not the spawn the running provider's state belongs to, so it may not
-  // take that provider's guard away from it.
-  const preserveGuardState = !guardRequested || (concurrentLaunch && !guard);
+  const preserveGuardState = !guardRequested;
   const carriedGuard: ClaudeGuardHookOptions | null = preserveGuardState &&
       !compromisedGuardSessions.has(spec.sessionId) &&
       (guardAnswersFromMemory(socketPath)
@@ -1429,7 +1415,7 @@ export function refreshClaudeGuardProtections(
 ): ClaudeGuardRefreshOutcome {
   if (!isSafeSessionFileId(sessionId)) return { state: "absent" };
   // Runner memory: nothing outside the runner can have changed it, and a Map write cannot fail. A
-  // session can hold both forms for a while (a TUI opened under one, a later launch under the
+  // session can hold both forms for a while (a provider launched under one, a later launch under the
   // other), and each running provider reads its own, so both are kept in step.
   const inMemory = guardMemoryLists.has(sessionId);
   if (inMemory) guardMemoryLists.set(sessionId, protections.map((entry) => ({ ...entry })));
@@ -1484,40 +1470,36 @@ export interface CodexDriverGuardVerification {
 }
 
 export interface CodexGuardProvisioning {
-  /** The argv proven for this spawn, using hash trust or the TUI-only legacy bypass. */
+  /** The argv proven for this spawn by hash trust. */
   args: string[];
   /** Whether the guard really is in `args`, read back from the argv itself (false when
    * `guardVerification` defers read-back verification to `CodexAppServerDriver` before `thread/start`). */
   guardActive: boolean;
   /** Present when `codex-app-server` verifies `hooks/list` inline before `thread/start` (ADR 0012). */
   guardVerification?: CodexDriverGuardVerification;
-  /** Why the guard is not active, worded for the person opening the TUI. */
+  /** Why the guard is not active. */
   reason?: string;
 }
 
 /**
- * Provision the managed-worktree guard for a Codex native TUI launch (#1377).
+ * Provision the managed-worktree guard for a Codex launch (#1377, #1499).
  *
- * Codex's structured protection lives in the driver (`buildCodexTurnParams` and its approval
- * decisions), which a TUI does not run, so this installs the SAME sidecar Claude uses as a Codex
- * `PreToolUse` hook through `-c`, over the SAME per-session protections file — which is why the
- * session store's live refresh (`refreshClaudeGuardProtections`) keeps it in step too, and why the
- * tripwire, the compromise marker, and the launch self-test are shared with Claude's.
+ * This installs the SAME sidecar Claude uses as a Codex `PreToolUse` hook through `-c`, over the
+ * SAME per-session protections file — which is why the session store's live refresh
+ * (`refreshClaudeGuardProtections`) keeps it in step too, and why the tripwire, the compromise
+ * marker, and the launch self-test are shared with Claude's.
  *
- * Called for every Codex TUI launch since #1438, including one whose session owns no runner-created
- * worktree yet: `config.protections` is then empty, the guard holds no opinion beyond its own
- * state, and the live refresh fills the list in when the first worktree appears. Every failure
- * returns an inactive guard with a reason. The caller refuses the TUI when there is a worktree to
- * protect, and otherwise opens it unguarded and remembers that; nothing here decides either.
+ * Provisioned even for a session that owns no runner-created worktree yet: `config.protections` is
+ * then empty, the guard holds no opinion beyond its own state, and the live refresh fills the list
+ * in when the first worktree appears. Every failure returns an inactive guard with a reason, and
+ * the driver then leaves escalations with the user.
  */
 export async function provisionCodexGuard(
   spec: Pick<SessionLaunchSpec, "sessionId" | "command" | "args" | "env" | "context" | "executionTarget">,
   config: {
     protections: readonly ManagedWorktreeProtection[];
-    /** The TUI's working directory, where Codex resolves project-scoped hooks. */
+    /** The launch's working directory, where Codex resolves project-scoped hooks. */
     cwd: string;
-    /** Only a TUI can fall back to the legacy bypass: it is inert on app-server. */
-    entryPoint?: "structured" | "tui";
     platform?: NodeJS.Platform;
     /** Seam for tests: prove the guard sidecar actually refuses before relying on it. */
     verifyGuardLaunch?: typeof verifyManagedWorktreeGuardLaunch;
@@ -1568,9 +1550,8 @@ export async function provisionCodexGuard(
   // A runner-owned override left in the argv would claim a guard this spawn has not proved.
   const arrived = withoutCodexGuardArgs(spec.args);
   const isolate = config.isolateForeignHooks === true;
-  const isTui = config.entryPoint === "tui";
-  // Caller-supplied bypasses survive inactive provisioning. A successful hash-trust launch
-  // replaces one explicitly and logs its mechanism; a legacy fallback carries exactly one.
+  // Caller-supplied bypasses survive inactive provisioning. A guarded launch replaces one
+  // explicitly and logs it.
   const clean = withoutCodexGuardArgs(arrived, true);
   const args = isolate ? withoutCodexHooksFeatureDisable(clean) : clean;
   const inactive = (reason: string): CodexGuardProvisioning => {
@@ -1592,7 +1573,7 @@ export async function provisionCodexGuard(
     return inactive("Codex hook injection is not supported on Windows");
   }
   const protectionsFile = claudeHookSessionProtectionsPath(host.configDir, spec.sessionId);
-  const deferToDriver = config.deferTrustVerificationToDriver === true && !isTui;
+  const deferToDriver = config.deferTrustVerificationToDriver === true;
   const fromMemory = guardAnswersFromMemory(config.guardSocket);
   const eligiblePrewarmedSlot = deferToDriver && fromMemory && config.prewarmedSlot &&
     config.guardSocket === config.prewarmedSlot.socketAddress &&
@@ -1621,7 +1602,6 @@ export async function provisionCodexGuard(
       // the hook state directory decides this launch's verdicts.
       guardMemoryLists.set(spec.sessionId, config.protections.map((entry) => ({ ...entry })));
     } else {
-      // A TUI still open from a memory-mode launch keeps asking the socket, so its list stays.
       // Tripwire BEFORE overwriting, exactly as for Claude: tampering is made evident, not repaired.
       const baseline = guardStateDigests.get(spec.sessionId);
       if (baseline && existsSync(protectionsFile) &&
@@ -1629,8 +1609,8 @@ export async function provisionCodexGuard(
         poisonClaudeGuardState(spec.sessionId, protectionsFile);
         return inactive("the protected worktree list was modified outside the runner");
       }
-      // Written even if this launch then refuses: a Codex TUI already open for this session loads
-      // the same file on every matched tool call, so it is refreshed and never retired here.
+      // Written even if this launch then goes unguarded: a provider already running for this
+      // session loads the same file on every matched tool call, so it is never retired here.
       guardStateDigests.set(
         spec.sessionId,
         writeManagedWorktreeGuardProtections(protectionsFile, config.protections),
@@ -1717,113 +1697,72 @@ export async function provisionCodexGuard(
     return inactive("Codex did not install the runner's PreToolUse hook");
   }
 
-  const disabledForeignKeys = new Set<string>();
-  const isolatedArgs = (): string[] => {
-    for (const entry of entries) {
-      if (entry.enabled && entry.command !== guardCommand) disabledForeignKeys.add(entry.key);
-    }
-    // Keep prior disables when switching mechanisms: the latest inventory may already show
-    // those hooks off only because the previous probe carried this override.
+  const isolatedArgs = (inventory: readonly CodexHookEntry[]): string[] => {
+    const foreign = inventory.filter((entry) => entry.enabled && entry.command !== guardCommand).map((entry) => entry.key);
     try {
-      return disabledForeignKeys.size > 0
-        ? [...args, "-c", codexHookStateDisableOverride([...disabledForeignKeys])]
-        : args;
+      return foreign.length > 0 ? [...args, "-c", codexHookStateDisableOverride(foreign)] : args;
     } catch (error) {
       throw new Error(`its foreign Codex hooks could not be disabled for this launch (${(error as Error).message})`);
     }
   };
-  const provisioned = (
-    guarded: string[], mechanism: "trusted-hash" | "legacy-bypass",
-    fallbackReason?: "unmeasured_version" | "hash_verification_failed",
-  ): CodexGuardProvisioning => {
-    log(JSON.stringify({
-      event: "codex_managed_worktree_guard_provisioned",
-      sessionId: spec.sessionId,
-      entryPoint: config.entryPoint ?? "structured",
-      mechanism,
-      codexVersion: codexVersion ?? null,
-      replacedExplicitBypass: arrived.includes("--dangerously-bypass-hook-trust") && mechanism === "trusted-hash",
-      ...(fallbackReason ? { fallbackReason } : {}),
-    }));
-    return { args: guarded, guardActive: true };
-  };
 
-  // The version pin selects the TUI mechanism only. Structured hash-trust admission retains
-  // main's inventory read-back contract on every version; it can never use the inert bypass.
-  let hashFailure = `codex-cli ${codexVersion ?? "unknown"} is outside the measured TUI hash-trust range`;
-  let hashAttempted = false;
-  if (!isTui || codexGuardHashTrustVersionSupported(codexVersion)) {
-    hashAttempted = true;
-    try {
-      const trustOverride = codexGuardTrustOverride(entries, guardCommand);
-      if (!trustOverride) throw new Error("Codex reported no content hash for the runner's PreToolUse hook, so it cannot be trusted");
-      const launchArgs = isolate ? isolatedArgs() : args;
-      if (deferToDriver) {
-        // Defer read-back trust & foreign-hook isolation proof to the session's own
-        // `codex app-server` inline `hooks/list` call strictly before `thread/start`.
-        const guarded = codexGuardLaunchArgs(launchArgs, override, trustOverride);
-        if (!codexGuardArgsActive(guarded, override, trustOverride)) {
-          throw new Error("a later hooks.PreToolUse override in the launch arguments would replace the guard");
-        }
-        return {
-          args: guarded,
-          guardActive: false,
-          guardVerification: {
-            guardCommand,
-            guardOverride: override,
-            trustOverride,
-            isolateForeignHooks: isolate,
-            fallbackArgs: arrived,
-            source: "live-probe",
-            replacedExplicitBypass: arrived.includes(CODEX_HOOK_TRUST_BYPASS_FLAG),
-            sessionId: spec.sessionId,
-            log,
-          },
-        };
-      }
-      try {
-        entries = await readInventory(codexHookInventoryProbe(
-          { ...spec, args: launchArgs }, config.cwd, override, undefined, trustOverride,
-        ));
-      } catch (error) {
-        throw new Error(`its Codex hook inventory could not be re-enumerated (${(error as Error).message})`);
-      }
-      if (isTui && !codexGuardHashTrustVersionSupported(codexVersion)) {
-        throw new Error("the Codex version changed or became unknown during hash-trust verification");
-      }
-      const inventory = isolate
-        ? codexHookIsolationVerdict(entries, guardCommand)
-        : codexHookInventoryVerdict(entries, guardCommand);
-      if (!inventory.ok) throw new Error(inventory.reason);
-      const trusted = codexHookTrustVerdict(entries, guardCommand, !isTui);
-      if (!trusted.ok) throw new Error(trusted.reason);
-      const guarded = codexGuardLaunchArgs(launchArgs, override, trustOverride);
+  // Trust rests on reading the hash back from Codex's own inventory, never on a version number or on
+  // Codex's hook-trust bypass flag, which app-server ignores.
+  try {
+    const trustOverride = codexGuardTrustOverride(entries, guardCommand);
+    if (!trustOverride) throw new Error("Codex reported no content hash for the runner's PreToolUse hook, so it cannot be trusted");
+    const launchArgs = isolate ? isolatedArgs(entries) : args;
+    const guarded = codexGuardLaunchArgs(launchArgs, override, trustOverride);
+    const assertGuardInArgs = () => {
       if (!codexGuardArgsActive(guarded, override, trustOverride)) {
         throw new Error("a later hooks.PreToolUse override in the launch arguments would replace the guard");
       }
-      return provisioned(guarded, "trusted-hash");
+    };
+    if (deferToDriver) {
+      assertGuardInArgs();
+      // Defer read-back trust & foreign-hook isolation proof to the session's own
+      // `codex app-server` inline `hooks/list` call strictly before `thread/start`.
+      return {
+        args: guarded,
+        guardActive: false,
+        guardVerification: {
+          guardCommand,
+          guardOverride: override,
+          trustOverride,
+          isolateForeignHooks: isolate,
+          fallbackArgs: arrived,
+          source: "live-probe",
+          replacedExplicitBypass: arrived.includes(CODEX_HOOK_TRUST_BYPASS_FLAG),
+          sessionId: spec.sessionId,
+          log,
+        },
+      };
+    }
+    try {
+      entries = await readInventory(codexHookInventoryProbe(
+        { ...spec, args: launchArgs }, config.cwd, override, undefined, trustOverride,
+      ));
     } catch (error) {
-      hashFailure = (error as Error).message;
+      throw new Error(`its Codex hook inventory could not be re-enumerated (${(error as Error).message})`);
     }
-  }
-  if (!isTui) return inactive(hashFailure);
-
-  // Availability fallback for TUIs only. The invocation-wide bypass must not un-gate ANY foreign
-  // hook: disable them by exact key and verify the complete inventory before carrying the flag.
-  try {
-    const launchArgs = isolatedArgs();
-    entries = await readInventory(codexHookInventoryProbe(
-      { ...spec, args: launchArgs }, config.cwd, override,
-    ));
-    const inventory = codexHookIsolationVerdict(entries, guardCommand);
+    const inventory = isolate
+      ? codexHookIsolationVerdict(entries, guardCommand)
+      : codexHookInventoryVerdict(entries, guardCommand);
     if (!inventory.ok) throw new Error(inventory.reason);
-    const guarded = codexGuardLaunchArgs(launchArgs, override, undefined, "legacy-bypass");
-    if (!codexGuardArgsActive(guarded, override, undefined, "legacy-bypass")) {
-      throw new Error("the launch arguments do not retain the legacy guard and hook-trust bypass");
-    }
-    return provisioned(guarded, "legacy-bypass", hashAttempted ? "hash_verification_failed" : "unmeasured_version");
+    const trusted = codexHookTrustVerdict(entries, guardCommand);
+    if (!trusted.ok) throw new Error(trusted.reason);
+    assertGuardInArgs();
+    log(JSON.stringify({
+      event: "codex_managed_worktree_guard_provisioned",
+      sessionId: spec.sessionId,
+      entryPoint: "structured",
+      mechanism: "trusted-hash",
+      codexVersion: codexVersion ?? null,
+      replacedExplicitBypass: arrived.includes(CODEX_HOOK_TRUST_BYPASS_FLAG),
+    }));
+    return { args: guarded, guardActive: true };
   } catch (error) {
-    return inactive(`hash trust failed (${hashFailure}); legacy TUI bypass failed (${(error as Error).message})`);
+    return inactive((error as Error).message);
   }
 }
 

@@ -14,7 +14,7 @@ import {
   type SessionView,
   type ShellView,
 } from "@wollipog/protocol";
-import { api, ApiError, type ApiClient } from "./api.js";
+import { api, type ApiClient } from "./api.js";
 import { ApiProvider } from "./api-context.js";
 import { StoreProvider } from "./store.js";
 import type { ViewNavigation } from "./navigation.js";
@@ -475,27 +475,14 @@ function gate(): { wait: () => Promise<void>; open: () => void } {
   return { wait: () => opened, open };
 }
 
-test("an Agent TUI open its account's lease refused keeps the typed refusal until the next action (#3338)", async () => {
-  const refusal = { code: "busy", provider: "claude", providerAccountId: "work", providerAccountLabel: "Work", detectedAt: 7 };
-  let failure: Error = new ApiError("provider home is busy", 502, undefined, { providerHomeRefusal: refusal });
-  const { terminals } = storeOver([], { openShell: () => Promise.reject(failure) });
+test("a shell that couldn't open shows the server's words until dismissed", async () => {
+  const { terminals } = storeOver([], { openShell: () => Promise.reject(new Error("machine went away")) });
   try {
-    await terminals.newShell("agent_tui");
-    assert.equal(terminals.getSnapshot().error, "provider home is busy");
-    assert.deepEqual(terminals.getSnapshot().errorRefusal, refusal);
-    terminals.dismissError();
-    assert.equal(terminals.getSnapshot().errorRefusal, null, "dismissing the notice drops the refusal with it");
-
-    // A plain shell, a malformed refusal and any other failure keep the server's words alone.
-    await terminals.newShell("shell");
-    assert.equal(terminals.getSnapshot().errorRefusal, null);
-    failure = new ApiError("provider home is busy", 502, undefined, { providerHomeRefusal: { ...refusal, homePath: "/x" } });
-    await terminals.newShell("agent_tui");
-    assert.equal(terminals.getSnapshot().errorRefusal, null);
-    failure = new Error("machine went away");
-    await terminals.newShell("agent_tui");
+    await terminals.newShell();
     assert.equal(terminals.getSnapshot().error, "machine went away");
-    assert.equal(terminals.getSnapshot().errorRefusal, null);
+    assert.equal(terminals.getSnapshot().busy, false);
+    terminals.dismissError();
+    assert.equal(terminals.getSnapshot().error, null);
   } finally {
     terminals.dispose();
   }
@@ -1180,6 +1167,24 @@ test("the Terminal tool's header has Search Output, New Tab and More Terminal Ac
     await view.unmount();
   }
 });
+
+for (const place of ["panel", "dock"] as const) {
+  test(`New Tab in the ${place} is one button that opens a shell on a press, with no menu (#5594)`, async () => {
+    const view = await mountTool(place);
+    try {
+      await until(() => tab(view.container, "Shell 2") !== undefined, "the tabs");
+      openShellAnswer = async () => shell(3);
+      const newTab = (place === "panel" ? view.button("New Tab") : view.dockButton("New Tab"))!;
+      assert.equal(newTab.getAttribute("aria-haspopup"), null);
+      await act(async () => fireDomEvent.click(newTab));
+      assertNoDomNode(domWindow.document.querySelector('[role="menu"]') as unknown as Element | null);
+      await until(() => tab(view.container, "Shell 3")?.getAttribute("aria-selected") === "true", "the new shell's tab");
+      assert.equal(requests.opens, 1);
+    } finally {
+      await view.unmount();
+    }
+  });
+}
 
 test("Move to Bottom Dock moves the panel's terminals into the dock: same tab, xterm, scrollback and search, nothing fetched again", async () => {
   const view = await mountTool();

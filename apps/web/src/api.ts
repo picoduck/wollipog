@@ -1803,7 +1803,7 @@ export function createApiClient(transport: ApiTransport) {
       new URLSearchParams({ after: String(after), limit: String(limit) }).toString(),
     ),
 
-  openShell: (sessionId: string, body?: { cols: number; rows: number; kind?: "shell" | "agent_tui" }) =>
+  openShell: (sessionId: string, body?: { cols: number; rows: number }) =>
     req<{ shell: ShellView }>(`/api/sessions/${encodeURIComponent(sessionId)}/shells`, {
       method: "POST",
       body: JSON.stringify(body ?? {}),

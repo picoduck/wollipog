@@ -40,6 +40,5 @@ export function invalidateStaleNativeInstallation(agent: AgentDefinition, checke
     authStatus: "unknown",
     codexAppServer: undefined,
     claudeCode: undefined,
-    nativeTuiAccounting: undefined,
   };
 }

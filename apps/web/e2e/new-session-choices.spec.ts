@@ -308,7 +308,7 @@ for (const viewport of VIEWPORTS) {
       // Every segmented control is full width (`.seg.block`): it spans its row's control column. On a
       // phone that is the whole row under its text (§8.2's narrow rule), at 44px on touch with
       // #1799's hit areas; in the desktop dialog it is the 240px column beside the text (#2955).
-      for (const name of ["Role", "Harness", "Working Copy"]) {
+      for (const name of ["Role", "Working Copy"]) {
         const seg = page.getByRole("radiogroup", { name });
         await expect(seg).toHaveClass(/\bblock\b/);
         const segBox = (await seg.boundingBox())!;
@@ -819,7 +819,7 @@ test.describe("Options at 1440px (#2954)", () => {
     await openDialog(page);
     const head = page.getByRole("button", { name: "Options", exact: true });
     await expect(head).toHaveAttribute("aria-expanded", "false");
-    await expect(head.locator(".session-options-meta-item")).toHaveText(["Direct", "In Place", "Harness Default"]);
+    await expect(head.locator(".session-options-meta-item")).toHaveText(["In Place", "Harness Default"]);
     // Role is always visible above Options (#3929), with both choices one click away.
     const role = permissionPresets(page);
     await expect(role).toBeVisible();

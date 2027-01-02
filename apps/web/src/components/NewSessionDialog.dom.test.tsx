@@ -127,10 +127,10 @@ function snapshot(overrides: Partial<UiSnapshotMessage> = {}): UiSnapshotMessage
   };
 }
 
-function DialogWhenReady({ preset, onOpenTerminal }: { preset?: NewSessionPreset; onOpenTerminal: () => void }) {
+function DialogWhenReady({ preset }: { preset?: NewSessionPreset }) {
   const ready = useStoreSelector((state) => state.snapshotLoaded);
   return ready
-    ? <NewSessionDialog onClose={() => { dialogCloses.count += 1; }} onOpenTerminal={onOpenTerminal} preset={preset} />
+    ? <NewSessionDialog onClose={() => { dialogCloses.count += 1; }} preset={preset} />
     : null;
 }
 
@@ -141,7 +141,6 @@ interface Fixture {
   root: Root;
   socket: FakeSocket;
   requests: CreateSessionRequest[];
-  terminalOpens: { count: number };
   sessions: () => Map<string, SessionView>;
 }
 
@@ -169,7 +168,6 @@ async function mountFixture(
   const root = createRoot(mountPoint);
   const socket = new FakeSocket();
   const requests: CreateSessionRequest[] = [];
-  const terminalOpens = { count: 0 };
   fixtureSequence += 1;
   const connection: UiConnectionRuntime = {
     instanceId: `new-session-${fixtureSequence}`,
@@ -206,13 +204,13 @@ async function mountFixture(
       <ApiProvider client={client}>
         <StoreProvider connection={connection} navigation={navigation}>
           <SessionsObserver />
-          <DialogWhenReady preset={preset} onOpenTerminal={() => { terminalOpens.count += 1; }} />
+          <DialogWhenReady preset={preset} />
         </StoreProvider>
       </ApiProvider>,
     );
   });
   await act(async () => { socket.push(snapshot(snapshotOverrides)); });
-  return { container, mountPoint, root, socket, requests, terminalOpens, sessions: () => latestSessions };
+  return { container, mountPoint, root, socket, requests, sessions: () => latestSessions };
 }
 
 async function strictOrchestratorDefaults(): Promise<OrchestratorSettingsView> {
@@ -1981,7 +1979,7 @@ test("Full Control forwards New Session's Run On and Harness to the server inste
     const session = preflights[0]!.overrides!.session!;
     assert.equal(session.executionTargetId, "host-worktree", "the chosen target, not the host default");
     assert.equal(session.useWorktree, true);
-    assert.equal(Object.hasOwn(session, "launchSurface"), false, "Direct is the server's default and is not sent");
+    assert.equal(Object.hasOwn(session, "launchSurface"), false, "New Session has one launch surface and never names it");
     assert.equal(Object.hasOwn(session, "acpSessionContext"), false, "ACP session context never travels");
     assert.equal((admissions[0]!.overrides as typeof preflights[0]["overrides"])!.session!.executionTargetId, "host-worktree",
       "admission carries the same choice the check saw");
@@ -2361,38 +2359,7 @@ test("Parent Control opt-ins stay disabled on an older runner", async () => {
   }
 });
 
-test("Native TUI orchestrator creation is gated by its own runner capability", async () => {
-  for (const protocolVersion of [111, 112]) {
-    const enabledRunner: RunnerView = {
-      ...runner, protocolVersion,
-      runtime: { dataDir: "/runner", worktreeRoot: "/runner/worktrees", maxConcurrentSessions: 4,
-        executionIsolation: { mode: "bwrap", network: "inherit" } },
-      agents: runner.agents.map((agent) => ({ ...agent, capabilities: {
-        models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true,
-        permissionModes: ["default", "dontAsk", "orchestrator"],
-      } })),
-    };
-    const fixture = await mountFixture({ runners: [enabledRunner], capabilities: {
-      sessionSubscriptionsV2: false, nativeTuiLaunch: true,
-    } }, undefined, undefined, undefined, undefined, strictOrchestratorDefaults);
-    try {
-      await act(async () => { await selectProject(fixture.container, project.id); });
-      await choosePermissionPreset(fixture.container, "Orchestrator");
-      const tui = radioRows(fixture.container)
-        .find((button) => button.textContent?.includes("Native TUI"))!;
-      assert.ok(tui);
-      assert.equal(cardRefused(tui), protocolVersion < 112);
-      if (protocolVersion === 112) {
-        await act(async () => { tui.click(); });
-        await act(async () => { createButton(fixture.container).click(); });
-        assert.equal(fixture.requests[0]?.launchSurface, "native_tui");
-        assert.equal(fixture.requests[0]?.config?.permissionMode, "orchestrator");
-      }
-    } finally { await unmountFixture(fixture); }
-  }
-});
-
-test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and fresh launcher attestation", async () => {
+test("WSL keeps ordinary sessions while an Orchestrator requires v124 and fresh launcher attestation", async () => {
   const wslRunner: RunnerView = {
     ...runner,
     os: "windows",
@@ -2408,26 +2375,20 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
   };
   const ordinary = await mountFixture({
     runners: [wslRunner],
-    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false },
   });
   try {
     await act(async () => { await selectProject(ordinary.container, project.id); });
-    const tui = radioRows(ordinary.container)
-      .find((button) => button.textContent?.includes("Native TUI"))!;
-    assert.ok(tui);
-    assert.equal(cardRefused(tui), false, "ordinary WSL Native TUI remains available");
-    await act(async () => { tui.click(); });
-    assert.equal(createButton(ordinary.container).disabled, false,
-      "ordinary WSL Native TUI remains launchable rather than only selectable");
+    assert.equal(createButton(ordinary.container).disabled, false, "an ordinary WSL session stays launchable");
     await act(async () => { createButton(ordinary.container).click(); });
-    assert.equal(ordinary.requests[0]?.launchSurface, "native_tui");
+    assert.equal(ordinary.requests.length, 1);
   } finally {
     await unmountFixture(ordinary);
   }
 
   const orchestrator = await mountFixture({
     runners: [wslRunner],
-    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false },
   }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu-24.04" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -2445,7 +2406,7 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
 
   const protocolOnly = await mountFixture({
     runners: [{ ...wslRunner, protocolVersion: 124 }],
-    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false },
   }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu-24.04" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -2472,7 +2433,7 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
   const providerMode = await mountFixture({
     runners: [{ ...safeRunner, runtime: { ...safeRunner.runtime!,
       executionIsolation: { mode: "provider", network: "inherit" } } }],
-    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false },
   }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu-24.04" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
@@ -2485,61 +2446,47 @@ test("WSL keeps ordinary Native TUI while Direct Orchestrator requires v124 and 
   } finally { await unmountFixture(providerMode); }
   const bridged = await mountFixture({
     runners: [safeRunner],
-    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
+    capabilities: { sessionSubscriptionsV2: false },
   }, undefined, undefined, async () => ({ defaults: [{
     agentId: "claude", driver: "claude-code", context: { kind: "wsl", distro: "Ubuntu-24.04" }, name: "Claude",
     installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
   }] }), undefined, strictOrchestratorDefaults);
   try {
     await act(async () => { await selectProject(bridged.container, project.id); });
-    assert.equal(createButton(bridged.container).disabled, false, "verified bridge enables Direct creation");
-    const tui = radioRows(bridged.container)
-      .find((button) => button.textContent?.includes("Native TUI"))!;
-    assert.equal(cardRefused(tui), true, "WSL Orchestrator Native TUI stays fail-closed");
+    assert.equal(createButton(bridged.container).disabled, false, "verified bridge enables creation");
     await choosePermissionPreset(bridged.container, "Orchestrator");
     await act(async () => { createButton(bridged.container).click(); });
-    assert.equal(bridged.requests[0]?.launchSurface, undefined, "the omitted field is the Direct launch default");
     assert.equal(bridged.requests[0]?.config?.permissionMode, "orchestrator");
   } finally { await unmountFixture(bridged); }
 });
 
-test("saved Orchestrator default is visible and gates Native TUI without requiring an override", async () => {
-  for (const protocolVersion of [111, 112]) {
-    const enabledRunner: RunnerView = { ...runner, protocolVersion,
-      runtime: { dataDir: "/runner", worktreeRoot: "/runner/worktrees", maxConcurrentSessions: 4,
-        executionIsolation: { mode: "bwrap", network: "inherit" } },
-      agents: runner.agents.map((agent) => ({ ...agent, capabilities: {
-        models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true,
-        permissionModes: ["default", "dontAsk", "orchestrator"],
-      } })),
-    };
-    const fixture = await mountFixture({ runners: [enabledRunner], capabilities: {
-      sessionSubscriptionsV2: false, nativeTuiLaunch: true,
-    } }, undefined, undefined, async () => ({ defaults: [{
-      agentId: "claude", driver: "claude-code", context: { kind: "native" }, name: "Claude",
-      installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
-    }] }), undefined, strictOrchestratorDefaults);
-    try {
-      await act(async () => { await selectProject(fixture.container, project.id); });
-      assert.equal(permissionPresetCard(fixture.container, "Orchestrator")?.getAttribute("aria-checked"), "true",
-        "a saved Orchestrator default selects the role without an explicit override");
-      assert.match(fixture.container.textContent!, /Saved Default — Orchestrator/,
-        "the saved default names itself in the Permissions row");
-      const tui = radioRows(fixture.container)
-        .find((button) => button.textContent?.includes("Native TUI"))!;
-      assert.equal(cardRefused(tui), protocolVersion < 112);
-      if (protocolVersion === 112) {
-        await act(async () => { tui.click(); });
-        assert.match(settingRowOf(tui).textContent!, /Native TUI opens the provider's own terminal UI\./);
-      }
-      await act(async () => { createButton(fixture.container).click(); });
-      assert.equal(fixture.requests.length, 1);
-      assert.equal(fixture.requests[0]?.config?.permissionMode, undefined, "Default still delegates to the server");
-      assert.equal(fixture.requests[0]?.orchestrator?.behavior?.maximumConcurrentChildren, undefined,
-        "a visible inherited default is resolved by the server rather than mislabeled as an override");
-      assert.equal(fixture.requests[0]?.launchSurface, protocolVersion === 112 ? "native_tui" : undefined);
-    } finally { await unmountFixture(fixture); }
-  }
+test("saved Orchestrator default is visible without requiring an override", async () => {
+  const enabledRunner: RunnerView = { ...runner, protocolVersion: 112,
+    runtime: { dataDir: "/runner", worktreeRoot: "/runner/worktrees", maxConcurrentSessions: 4,
+      executionIsolation: { mode: "bwrap", network: "inherit" } },
+    agents: runner.agents.map((agent) => ({ ...agent, capabilities: {
+      models: [], effortLevels: [], slashCommands: [], supportsImages: false, supportsApprovals: true,
+      permissionModes: ["default", "dontAsk", "orchestrator"],
+    } })),
+  };
+  const fixture = await mountFixture({ runners: [enabledRunner], capabilities: {
+    sessionSubscriptionsV2: false,
+  } }, undefined, undefined, async () => ({ defaults: [{
+    agentId: "claude", driver: "claude-code", context: { kind: "native" }, name: "Claude",
+    installations: [], compatibleInstallations: 1, preference: { permissionMode: "orchestrator" },
+  }] }), undefined, strictOrchestratorDefaults);
+  try {
+    await act(async () => { await selectProject(fixture.container, project.id); });
+    assert.equal(permissionPresetCard(fixture.container, "Orchestrator")?.getAttribute("aria-checked"), "true",
+      "a saved Orchestrator default selects the role without an explicit override");
+    assert.match(fixture.container.textContent!, /Saved Default — Orchestrator/,
+      "the saved default names itself in the Permissions row");
+    await act(async () => { createButton(fixture.container).click(); });
+    assert.equal(fixture.requests.length, 1);
+    assert.equal(fixture.requests[0]?.config?.permissionMode, undefined, "Default still delegates to the server");
+    assert.equal(fixture.requests[0]?.orchestrator?.behavior?.maximumConcurrentChildren, undefined,
+      "a visible inherited default is resolved by the server rather than mislabeled as an override");
+  } finally { await unmountFixture(fixture); }
 });
 
 test("default loading fails closed, retries, and allows old control planes without the endpoint", async () => {
@@ -3209,239 +3156,45 @@ test("removing the selected Project from the live inventory disables submission 
   }
 });
 
-test("Native TUI is capability-gated, sends one-shot intent, and opens Terminal after success", async () => {
-  const fixture = await mountFixture({
-    capabilities: {
-      sessionSubscriptionsV2: false,
-      boundedDelivery: false,
-      paginatedSessionHistory: false,
-      projects: true,
-      nativeTuiLaunch: true,
-    },
-  });
-  try {
-    await act(async () => { await selectProject(fixture.container, project.id); });
-    const harness = fixture.container.querySelector('[role="radiogroup"][aria-label="Harness"]');
-    assert.ok(harness);
-    const description = () => settingRowOf(harness).querySelector(".setting-row-desc")?.textContent;
-    assert.equal(description(), "Direct gives structured chat, approval cards and usage tracking.");
-    const native = radioRows(harness)
-      .find((button) => button.textContent?.includes("Native TUI"));
-    assert.ok(native);
-    // `cardRefused`, not `.disabled`: the segmented option never sets the DOM property, so asserting
-    // it is `false` would pass even for a refused option. The click below only means something if
-    // the option is genuinely selectable.
-    assert.equal(cardRefused(native), false);
-
-    await act(async () => { native.click(); });
-    assert.equal(description(),
-      "Native TUI opens the provider's own terminal UI. It doesn't track usage or show approval cards, so sessions with budgets must use Direct.");
-    assert.doesNotMatch(fixture.container.textContent ?? "", /Usage Accounting: Unavailable/);
-    await act(async () => { createButton(fixture.container).click(); });
-
-    assert.equal(fixture.requests[0]?.launchSurface, "native_tui");
-    assert.equal(fixture.terminalOpens.count, 1);
-  } finally {
-    await unmountFixture(fixture);
-  }
-});
-
-test("Native TUI says one sentence, without the accounting paragraph, whatever the runner reports (#2954)", async () => {
-  const fixture = await mountFixture({
-    capabilities: {
-      sessionSubscriptionsV2: false,
-      boundedDelivery: false,
-      paginatedSessionHistory: false,
-      projects: true,
-      nativeTuiLaunch: true,
-    },
+test("New Session offers no Harness and names no launch surface, even when its peers still report Native TUI (#5594)", async () => {
+  const olderPeers = {
+    capabilities: { sessionSubscriptionsV2: false, nativeTuiLaunch: true },
     runners: [{
       ...runner,
       protocolVersion: 121,
-      agents: [{
-        ...runner.agents[0]!,
-        nativeTuiAccounting: {
-          status: "unavailable",
-          provider: "claude-code",
-          installedVersion: "2.1.261",
-          verification: "live-cli-contract",
-          nearestStructuredSurface: "print-mode-only",
-          missingRequirements: [
-            "authoritative_usage_events",
-            "stable_event_identity",
-            "replay_watermark",
-            "gap_detection",
-          ],
-        },
-      }],
+      agents: [{ ...runner.agents[0]!, nativeTuiAccounting: { status: "unavailable", provider: "claude-code" } }],
     }],
-  });
+  } as unknown as Parameters<typeof mountFixture>[0];
+  const fixture = await mountFixture(olderPeers);
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
-    const native = radioRows(fixture.container)
-      .find((button) => button.textContent?.includes("Native TUI"));
-    assert.ok(native);
-    await act(async () => { native.click(); });
-    assert.match(settingRowOf(native).textContent ?? "", /Native TUI opens the provider's own terminal UI\./);
-    for (const retired of [/Provider Contract/, /Usage Accounting/, /Manager policy hook status/, /remaining-budget calculations/]) {
-      assert.doesNotMatch(fixture.container.textContent ?? "", retired);
-    }
+    assertNoDomNode(fixture.container.querySelector('[role="radiogroup"][aria-label="Harness"]'));
+    assert.equal(optionsMeta(fixture.container)[0], "In Place");
+    assert.doesNotMatch(fixture.container.textContent ?? "", /TUI/);
+    await act(async () => { createButton(fixture.container).click(); });
+    assert.equal(fixture.requests.length, 1);
+    assert.equal(Object.hasOwn(fixture.requests[0]!, "launchSurface"), false);
   } finally {
     await unmountFixture(fixture);
   }
 });
 
-test("Native TUI is disabled when the control plane does not advertise atomic launch", async () => {
-  const fixture = await mountFixture();
+test("a failed launch is one sentence above the footer, with the raw error behind Show Details", async () => {
+  const fixture = await mountFixture({}, undefined, "provider exited");
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
-    const native = radioRows(fixture.container)
-      .find((button) => button.textContent?.includes("Native TUI"));
-    assert.ok(native);
-    assert.equal(cardRefused(native), true);
-    // The reason replaces the row's description, and the refused option is described by it, so a
-    // sentence elsewhere in the dialog cannot satisfy this while the control explains nothing.
-    const reason = settingRowOf(native).querySelector(".setting-row-desc")?.textContent ?? "";
-    assert.equal(reason, "Native TUI launch requires a newer version of Wollipog. Update Wollipog to use it.");
-    assert.equal(ariaReferencedText(native, "aria-describedby"), reason);
-    assert.doesNotMatch(reason, RETIRED_PROJECT_TERMS);
-  } finally {
-    await unmountFixture(fixture);
-  }
-});
-
-test("Native TUI initial launch fails closed against a v66 runner", async () => {
-  const fixture = await mountFixture({
-    capabilities: {
-      sessionSubscriptionsV2: false,
-      boundedDelivery: false,
-      paginatedSessionHistory: false,
-      projects: true,
-      nativeTuiLaunch: true,
-    },
-    runners: [{ ...runner, protocolVersion: 66 }],
-  });
-  try {
-    await act(async () => { await selectProject(fixture.container, project.id); });
-    const native = radioRows(fixture.container)
-      .find((button) => button.textContent?.includes("Native TUI"));
-    assert.ok(native);
-    assert.equal(cardRefused(native), true);
-    // The start-fence hint is the refused option's own reason, in its row's description.
-    assert.match(settingRowOf(native).textContent ?? "", /This machine needs a newer runner for initial Native TUI launch\. Update and restart the runner\./);
-  } finally {
-    await unmountFixture(fixture);
-  }
-});
-
-test("a failed atomic Native TUI launch leaves Terminal closed and surfaces the error", async () => {
-  const fixture = await mountFixture({
-    capabilities: {
-      sessionSubscriptionsV2: false,
-      boundedDelivery: false,
-      paginatedSessionHistory: false,
-      projects: true,
-      nativeTuiLaunch: true,
-    },
-  }, undefined, "provider TUI exited");
-  try {
-    await act(async () => { await selectProject(fixture.container, project.id); });
-    const native = radioRows(fixture.container)
-      .find((button) => button.textContent?.includes("Native TUI"));
-    assert.ok(native);
-    await act(async () => { native.click(); });
     await act(async () => { createButton(fixture.container).click(); });
 
-    assert.equal(fixture.requests[0]?.launchSurface, "native_tui");
-    assert.equal(fixture.terminalOpens.count, 0);
     const notice = failureNotice(fixture.container);
     assert.equal(notice.querySelector(".notice-title")?.textContent, "Couldn't Start the Session");
     assert.equal(notice.querySelector(".notice-body")?.textContent,
       "Wollipog couldn't reach the server. Check your connection and try again.");
-    assert.doesNotMatch(notice.textContent ?? "", /provider TUI exited/, "the raw error waits behind Show Details");
+    assert.doesNotMatch(notice.textContent ?? "", /provider exited/, "the raw error waits behind Show Details");
     await act(async () => { buttonNamed(notice, "Show Details").click(); });
-    assert.match(notice.textContent ?? "", /provider TUI exited/);
-    assert.equal(buttonNamed(notice, "Open Session", false), undefined, "no session was kept");
-  } finally {
-    await unmountFixture(fixture);
-  }
-});
-
-test("an ambiguous Native TUI launch retains one session and prevents duplicate creation", async () => {
-  const retainedId = "session-retained";
-  const fixture = await mountFixture({
-    capabilities: {
-      sessionSubscriptionsV2: false,
-      boundedDelivery: false,
-      paginatedSessionHistory: false,
-      projects: true,
-      nativeTuiLaunch: true,
-    },
-  }, undefined, new ApiError(
-    `Session ${retainedId} was retained because the Native TUI launch outcome is unknown.`,
-    504,
-    "NATIVE_TUI_LAUNCH_AMBIGUOUS",
-    { sessionId: retainedId },
-  ));
-  try {
-    await act(async () => { await selectProject(fixture.container, project.id); });
-    const native = radioRows(fixture.container)
-      .find((button) => button.textContent?.includes("Native TUI"));
-    assert.ok(native);
-    await act(async () => { native.click(); });
-    await act(async () => { createButton(fixture.container).click(); });
-
-    assert.equal(fixture.requests.length, 1);
-    assert.equal(fixture.terminalOpens.count, 0);
-    // A mocked create failure that kept a session: the notice above the footer, not the footer (#2952).
-    const notice = failureNotice(fixture.container);
-    assert.equal(notice.querySelector(".notice-title")?.textContent, "Couldn't Start the Session");
-    assert.equal(notice.querySelector(".notice-body")?.textContent,
-      "Wollipog kept the session, but its terminal may not have opened.");
-    const openSession = buttonNamed(notice, "Open Session");
-    assert.ok(buttonNamed(notice, "Show Details"));
+    assert.match(notice.textContent ?? "", /provider exited/);
     assert.equal(notice.closest(".modal-body") !== null, true, "the notice is in the body");
     assert.equal(notice.parentElement?.lastElementChild === notice, true, "at the body's end, above the footer");
-    const footerButtons = [...fixture.container.querySelectorAll(".modal-foot button")].map((button) => button.textContent);
-    assert.deepEqual(footerButtons, ["Account Setup…", "Cancel", "Create Session"], "setup remains separate from the creation actions");
-    assertNoDomNode(fixture.container.querySelector(".modal-foot .form-error"));
-
-    await assertCreateRefused(fixture);
-    assert.equal((domWindow.document.activeElement as unknown) === openSession, true,
-      "pressing Create Session again lands on Open Session");
-    assert.ok(failureNotice(fixture.container), "the kept session's notice stays");
-  } finally {
-    await unmountFixture(fixture);
-  }
-});
-
-test("failed Native TUI compensation exposes the retained session and disables retry", async () => {
-  const retainedId = "session-cleanup-failed";
-  const fixture = await mountFixture({
-    capabilities: {
-      sessionSubscriptionsV2: false,
-      boundedDelivery: false,
-      paginatedSessionHistory: false,
-      projects: true,
-      nativeTuiLaunch: true,
-    },
-  }, undefined, new ApiError(
-    `Native TUI open failed; session cleanup failed. Session ${retainedId} was retained.`,
-    500,
-    "NATIVE_TUI_COMPENSATION_FAILED",
-    { sessionId: retainedId },
-  ));
-  try {
-    await act(async () => { await selectProject(fixture.container, project.id); });
-    const native = radioRows(fixture.container)
-      .find((button) => button.textContent?.includes("Native TUI"));
-    assert.ok(native);
-    await act(async () => { native.click(); });
-    await act(async () => { createButton(fixture.container).click(); });
-
-    assert.equal(fixture.requests.length, 1);
-    await assertCreateRefused(fixture);
-    assert.ok(buttonNamed(failureNotice(fixture.container), "Open Session"));
+    assert.equal(createButton(fixture.container).disabled, false, "the launch can be tried again");
   } finally {
     await unmountFixture(fixture);
   }
@@ -3688,14 +3441,14 @@ test("New Session's description replaces the closing hint, and retired pieces ar
   }
 });
 
-test("the Location groups and Harness share one control family", async () => {
+test("Role and Working Copy share one control family", async () => {
   // The point of #832: the same question asked the same way. Before this, the dialog answered
   // "pick one of N" with two bespoke `.loc-pick` grids, a `.workflow-preset` grid, a custom
   // listbox and a segmented control, inside one 520px form.
   const fixture = await mountFixture();
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
-    for (const label of ["Role", "Harness", "Working Copy"]) {
+    for (const label of ["Role", "Working Copy"]) {
       const group = fixture.container.querySelector(`[role="radiogroup"][aria-label="${label}"]`);
       assert.ok(group, `${label} is a labelled radiogroup`);
       assert.ok(group.matches(".seg.block"), `${label} is the shared full-width segmented control`);
@@ -4253,13 +4006,13 @@ function optionsMeta(container: HTMLDivElement): string[] {
   return [...optionsHead(container).querySelectorAll(".session-options-meta-item")].map((item) => item.textContent ?? "");
 }
 
-test("with every option at its default, Role is visible and Options is one closed row listing Direct, In Place and the permissions (#2954, #3929)", async () => {
+test("with every option at its default, Role is visible and Options is one closed row listing In Place and the permissions (#2954, #3929)", async () => {
   const fixture = await mountFixture({ runners: [{ ...runner, executionTargets: hostTargets() }] });
   try {
     await act(async () => { await selectProject(fixture.container, project.id); });
     const head = optionsHead(fixture.container);
     assert.equal(head.getAttribute("aria-expanded"), "false");
-    assert.deepEqual(optionsMeta(fixture.container), ["Direct", "In Place", "Harness Default"],
+    assert.deepEqual(optionsMeta(fixture.container), ["In Place", "Harness Default"],
       "Run On is listed only when there is a choice, and Role is not listed because it is always visible");
     // Role sits above Options, outside its hidden body, so one click picks Orchestrator.
     const role = permissionPresetGroup(fixture.container);
@@ -4278,14 +4031,14 @@ test("with every option at its default, Role is visible and Options is one close
     }
     await act(async () => { head.click(); });
     const titles = [...fixture.container.querySelectorAll(".session-options-body .setting-row-title")];
-    assert.deepEqual(titles.map(title => title.textContent), ["Harness", "Working Copy", "Permissions", "Historical Evidence Access"]);
-    assert.equal(settingRowOf(titles[3]!).querySelector(".setting-row-value-text")?.textContent, "Ask Every Time");
+    assert.deepEqual(titles.map(title => title.textContent), ["Working Copy", "Permissions", "Historical Evidence Access"]);
+    assert.equal(settingRowOf(titles[2]!).querySelector(".setting-row-value-text")?.textContent, "Ask Every Time");
     const workingCopy = fixture.container.querySelector('[role="radiogroup"][aria-label="Working Copy"]')!;
     assert.equal(settingRowOf(workingCopy).querySelector(".setting-row-desc")?.textContent,
       "A worktree keeps your checkout untouched. Recommended for code changes.");
     await act(async () => { radioRows(workingCopy).find((radio) => radio.textContent === "Worktree")!.click(); });
     await act(async () => { head.click(); });
-    assert.deepEqual(optionsMeta(fixture.container), ["Direct", "Worktree", "Harness Default"]);
+    assert.deepEqual(optionsMeta(fixture.container), ["Worktree", "Harness Default"]);
     await act(async () => { createButton(fixture.container).click(); });
     assert.equal(fixture.requests[0]?.useWorktree, true);
     assert.equal(fixture.requests[0]?.executionTargetId, "host-worktree", "the same request as before");
@@ -4586,7 +4339,7 @@ test("an ACP Orchestrator's permissions come from the preset, and a warning noti
     assert.match(permissionsSummary(fixture.container).textContent, /Orchestrator Preset/);
     // Nothing about the role opens Options any more (#3929), so it is still closed here.
     assert.equal(optionsHead(fixture.container).getAttribute("aria-expanded"), "false");
-    assert.deepEqual(optionsMeta(fixture.container), ["Direct", "In Place", "Orchestrator Preset"],
+    assert.deepEqual(optionsMeta(fixture.container), ["In Place", "Orchestrator Preset"],
       "the role is shown above Options, so its head lists only the permissions it sets");
   } finally { await unmountFixture(fixture); }
 });

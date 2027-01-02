@@ -82,7 +82,7 @@ function validScope(scope: OperatorVideoValidationScope): boolean {
     s.frames === expected.frames && s.width === expected.width && s.height === expected.height && s.durationUs === expected.durationUs &&
     subject.privateOracleCommitmentSha256 === s.privateOracleCommitmentSha256 &&
     r.agentId === t.agentId && r.runnerId === t.runnerId && r.role !== "orchestrator" &&
-    r.launchSurface !== "native_tui" && !r.images?.length && !r.workspacePath && r.config?.model === t.modelId &&
+    !r.images?.length && !r.workspacePath && r.config?.model === t.modelId &&
     positive(r.config?.costBudgetUsd) && Number.isSafeInteger(r.config?.maxToolCalls) && Number(r.config?.maxToolCalls) > 0;
 }
 

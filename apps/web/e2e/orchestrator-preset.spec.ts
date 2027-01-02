@@ -95,7 +95,7 @@ for (const scenario of [
 
 for (const theme of ["light", "dark"] as const) {
   for (const viewport of [{ width: 1280, height: 1000 }, { width: 390, height: 844 }]) {
-    test(`saved orchestrator default and TUI accounting ${theme} ${viewport.width}`, async ({ page }, testInfo) => {
+    test(`saved orchestrator default ${theme} ${viewport.width}`, async ({ page }, testInfo) => {
       await page.setViewportSize(viewport);
       await page.goto("/command-inbox-projects-e2e.html?orchestratorDefault=1");
       await page.evaluate(({ selectedTheme, protocolVersion }) => {
@@ -112,25 +112,17 @@ for (const theme of ["light", "dark"] as const) {
       // itself in the Permissions row (#1281 separated the two).
       await expect(presetCard(dialog, /^Orchestrator/)).toBeChecked();
       await expect(permissionsRow(dialog)).toContainText("Saved Default — Orchestrator");
-      await dialog.getByRole("radio", { name: /^Native TUI/ }).click();
-      // One sentence (#2954): the five-sentence accounting paragraph is gone.
-      // The row's visible description; the option also carries it as its accessible description.
-      const harnessRow = dialog.locator(".setting-row").filter({ has: page.getByRole("radiogroup", { name: "Harness" }) });
-      await expect(harnessRow.locator(".setting-row-desc")).toHaveText("Native TUI opens the provider's own terminal UI. It doesn't track usage or show approval cards, so sessions with budgets must use Direct.");
-      await expect(dialog.getByRole("radio", { name: /^Native TUI/ })).toHaveAccessibleDescription("Native TUI opens the provider's own terminal UI. It doesn't track usage or show approval cards, so sessions with budgets must use Direct.");
-      await expect(dialog.getByText(/Usage Accounting: Unavailable|spending and tool calls are not included/)).toHaveCount(0);
       await editPolicy(dialog, "Behavior", (policy) => policy.getByRole("spinbutton", { name: "Maximum Concurrent Children" }).fill("8"));
-      await page.screenshot({ path: testInfo.outputPath("native-tui-unmetered.png") });
+      await page.screenshot({ path: testInfo.outputPath("saved-default.png") });
       await dialog.getByRole("button", { name: "Create Session" }).click();
       await expect.poll(() => page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.lastCreateSessionRequest()))
-        .toMatchObject({ launchSurface: "native_tui" });
+        .not.toBeNull();
       expect(await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.lastCreateSessionRequest()?.config?.permissionMode))
         .toBeUndefined();
       expect(await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.lastCreateSessionRequest()?.orchestrator?.behavior?.maximumConcurrentChildren))
         .toBe(8);
     });
-    for (const surface of ["direct", "native_tui"] as const) {
-    test(`orchestrator creation preset ${surface} ${theme} ${viewport.width}`, async ({ page }, testInfo) => {
+    test(`orchestrator creation preset ${theme} ${viewport.width}`, async ({ page }, testInfo) => {
       await page.setViewportSize(viewport);
       await page.evaluate((theme) => {
         document.documentElement.dataset.theme = theme;
@@ -172,9 +164,6 @@ for (const theme of ["light", "dark"] as const) {
       await expect(dialog.locator(".orchestrator-policy-summary")).toContainText("Up to 7 Children");
       await expect(dialog.locator(".orchestrator-policy-summary")).toContainText("4 changes");
       await expect(dialog.getByText("An Orchestrator delegates work to child sessions.", { exact: true })).toBeVisible();
-      const tui = dialog.getByRole("radio", { name: /^Native TUI/ });
-      await expect(tui).toBeEnabled();
-      if (surface === "native_tui") await tui.click();
       await page.screenshot({ path: testInfo.outputPath("preset-selected.png") });
       await dialog.getByRole("button", { name: "Create Session" }).click();
       await expect.poll(() => page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.lastCreateSessionRequest()))
@@ -182,10 +171,8 @@ for (const theme of ["light", "dark"] as const) {
           orchestrator: { behavior: {
             childHarness: { agentId: "codex", driver: "codex-app-server", context: { kind: "native" } },
             childModel: "gpt-5.6-sol", childEffort: "high", maximumConcurrentChildren: 7,
-          } },
-          ...(surface === "native_tui" ? { launchSurface: "native_tui" } : {}) });
+          } } });
     });
-    }
   }
 }
 

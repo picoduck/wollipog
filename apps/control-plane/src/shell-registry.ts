@@ -6,7 +6,6 @@
 
 import type {
   ShellHistoryPage,
-  ShellKind,
   ShellOutputChunk,
   ShellSnapshotMessage,
   ShellView,
@@ -28,7 +27,6 @@ export class ShellRegistry {
     name: string;
     createdAt: number;
     pty?: boolean;
-    kind?: ShellKind;
   }): ShellView {
     return this.db.createShell(input);
   }
@@ -66,6 +64,17 @@ export class ShellRegistry {
 
   inventoryComplete(runnerId: string, shellIds: string[], now: number): ShellView[] {
     return this.db.completeShellInventory(runnerId, shellIds, now);
+  }
+
+  /** Saved Agent TUIs to close at a reconnect inventory (#5594): any the runner has not reported
+   * exited. One it is still preparing is missing from the inventory, and closing it cancels the open.
+   * Saved state cannot tell that one from a TUI that ended long ago, and a close can be lost with the
+   * connection, so every inventory asks again; closing an ended TUI does nothing. */
+  retiredTuiCloseIds(runnerId: string, inventoryShellIds: string[]): string[] {
+    const reported = new Set(inventoryShellIds);
+    return this.db.listRunnerAgentTuis(runnerId)
+      .filter((shell) => shell.status !== "exited" || !reported.has(shell.shellId))
+      .map((shell) => shell.shellId);
   }
 
   markReconnecting(runnerId: string, now: number): ShellView[] {

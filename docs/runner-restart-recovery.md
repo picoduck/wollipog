@@ -23,8 +23,8 @@ that provider's loaded guard socket, in-memory policy state or credential transp
 therefore records nonterminal native Orchestrators as recovery candidates. After registration with
 a capable control plane, its authoritative root list identifies which need one durable **Relaunch
 Orchestrator After Runner Restart** action. Other existing recovery blocks retain their own actions.
-This conservative rule also covers idle native Orchestrators: their former TUI registry is gone,
-so startup cannot prove they have no surviving provider.
+This conservative rule also covers idle native Orchestrators, since startup cannot prove they have
+no surviving provider.
 
 The action appears in the owner's Inbox and Campaign Status. **Relaunch Orchestrator** uses the
 ordinary restart path, including its launch checks, fresh credential and guard provisioning,
@@ -60,7 +60,7 @@ not a live-stack restart or an installed-provider end-to-end rehearsal.
 
 ## Startup Retirement of Recorded Providers
 
-On Linux, runner-owned native structured provider launches and Native TUI controllers publish
+On Linux, runner-owned native structured provider launches publish
 owner-only process ownership under the runner's private `provider-processes-v1` directory.
 The enclosing data-directory lease is acquired for the attested runner/control-plane identity
 before any retirement is considered; foreign data-directory ownership is never adopted here.

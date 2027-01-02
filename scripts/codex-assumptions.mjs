@@ -13,7 +13,7 @@ export const PROBES = [
   { id: "review-skills", script: runner + "codex-review-skills-probe.mjs", minimum: 1, timeout: 210_000, documentation: "docs/DRIVERS.md#review-session-skill-isolation" },
   { id: "schema", script: "scripts/check-codex-app-server-schema.mjs", minimum: 1, timeout: 120_000, documentation: "docs/DRIVERS.md; apps/runner/src/discovery/fixtures/codex-app-server-required-contract.json" },
   { id: "escalation", script: runner + "codex-escalation-probe.ts", minimum: 13, timeout: 25 * 60_000, documentation: "docs/adr/0012-managed-worktree-guard-hook.md" },
-  { id: "guard", script: runner + "codex-guard-hook-probe.ts", minimum: 26, timeout: 40 * 60_000, documentation: "docs/adr/0012-managed-worktree-guard-hook.md" },
+  { id: "guard", script: runner + "codex-guard-hook-probe.ts", minimum: 19, timeout: 40 * 60_000, documentation: "docs/adr/0012-managed-worktree-guard-hook.md" },
   { id: "diagnostics", script: runner + "codex-diagnostics-probe.ts", minimum: 3, timeout: 90_000, documentation: "docs/DRIVERS.md#openai-inference-transport" },
   // One result on a Codex that is not offered thread/sample, six otherwise. The probe itself reports "could not run" when it stops early.
   { id: "thread-sample", script: runner + "codex-thread-sample-probe.ts", minimum: 1, timeout: 90_000, documentation: "docs/DRIVERS.md#suggested-follow-ups" },
@@ -46,7 +46,7 @@ export function collectResult(probe, execution) {
     try {
       const e = JSON.parse(line);
       return probe.id === "guard" && e.event === "codex_guard_phase" &&
-        ["fixture", "version", "inventory", "cli-exec", "cli-tui", "app-server"].includes(e.phase) &&
+        ["fixture", "version", "inventory", "cli-exec", "app-server"].includes(e.phase) &&
         ["started", "completed", "failed"].includes(e.state) &&
         [e.id, e.limitMs, e.elapsedMs].every(n => Number.isSafeInteger(n) && n >= 0) && e.limitMs <= 120_000
         ? [{ phase: e.phase, id: e.id, state: e.state, limitMs: e.limitMs, elapsedMs: e.elapsedMs }] : [];

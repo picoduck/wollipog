@@ -922,7 +922,7 @@ test("when the retention fails after the budget saved, the notice says so and a 
 
 test("a budget failure saves nothing else and says the budget wasn't saved (#3015)", async () => {
   const page = await renderBudgetHistory({
-    updateUsageDailyBudget: async () => { throw new ApiError("Daily cost budgets cannot be enabled while a user-owned Agent TUI is running", 409, "CONFLICT"); },
+    updateUsageDailyBudget: async () => { throw new ApiError("The daily budget changed while it was being saved", 409, "CONFLICT"); },
   });
   try {
     await page.open();

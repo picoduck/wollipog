@@ -19,7 +19,7 @@ Isolation cannot be enabled during conversion; a strict default can be disabled 
 Both peers must support protocol v203. Conversion requires a quiet, resumable native Claude Code,
 Codex, Codex app-server, or Pi session on the host with advertised additive-role support. Coupled
 Orchestrator presets, Strict Project Isolation, unsupported permissions, workflow/side-chat sessions,
-busy providers, open Native TUIs, queued/background work, account/worktree transitions, live descendants, and unsettled
+busy providers, queued/background work, account/worktree transitions, live descendants, and unsettled
 requests or decisions refuse with actionable guidance. No permission or isolation setting is silently
 changed. Completed children keep their parent links and remain human-accessible; pending ownership
 stays with the current controller until resolved.

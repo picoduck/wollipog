@@ -62,7 +62,7 @@ session, then resumes the established provider conversation. Claude, Codex exec,
 sessions are eligible after establishing a provider identity. ACP is eligible only when its live
 capabilities prove `sessionResume` or `loadSession`; other providers remain resident. Input-required
 and approval states, queued provider commands, provider-owned steering, authentication recovery,
-and background/detached work all block parking. Shells and Native TUI processes are independent of
+and background/detached work all block parking. Shells are independent of
 the provider-process lease: parking does not stop them or change their preserved session worktree.
 
 ## Enforcement and Fairness

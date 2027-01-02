@@ -449,9 +449,6 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   providerHomeWait: 248,
   /** v248 runner reports a refused fork's typed provider-HOME refusal in `fork_result` (#3240). */
   providerHomeForkRefusals: 248,
-  /** v258 runner reports a refused Agent TUI open's typed provider-HOME refusal in
-   * `shell_open_result` (#3338). */
-  providerHomeAgentTuiRefusals: 258,
   /** v260 runner imports a Codex API-key sign-in into a new managed profile (#3719). The runner
    * must also report `runtime.providerCredentialImport`, which only supported hosts do. */
   providerCredentialImport: 260,
@@ -466,14 +463,13 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   authoritativeHistoryWindow: 213,
   promptImageReferences: 56,
   durableSessionShells: 57,
-  agentTuiMirror: 58,
+  // Capability floors 58, 67, 112, 121 and 258 for Native TUI and Agent TUI are retired (#5594).
   editorLocations: 59,
   executionTargets: 60,
   containerExecutionTargets: 61,
   cloudExecutionHandoffs: 62,
   codexAppServerExternalSessions: 63,
   policyHookAsk: 66,
-  sessionStartFencedShells: 67,
   sessionFiles: 16,
   workspaceReferences: 106,
   sessionShells: 17,
@@ -684,8 +680,6 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   nativeWindowsMachineSkillSnapshots: 119,
   nativeWindowsSkillDeployment: 119,
   nativeMacosMachineSkillSnapshots: 120,
-  /** v121 runners publish a content-free, live-discovered Native TUI accounting boundary. */
-  nativeTuiAccountingDiagnostics: 121,
   wslMachineSkills: 125,
   /** Per-model Codex service-tier catalogs and the selected session tier travel end to end. */
   codexServiceTiers: 126,
@@ -717,7 +711,6 @@ export const RUNNER_CAPABILITY_MIN_PROTOCOL = {
   sessionAgentControl: 100,
   sessionAgentControlReasoningEffort: 138,
   sessionOrchestration: 109,
-  orchestratorNativeTui: 112,
   /** Target-local Linux helper plus runner-side authenticated broker for Direct WSL only. */
   wslAgentControlBridge: 123,
   /** Fresh discovery attests the no-follow target-local launcher required for Direct WSL. */
@@ -2058,29 +2051,6 @@ export interface ClaudeCodeCapabilities {
   failure?: ClaudeCodeFailure;
 }
 
-/** Proof obligations a provider-owned Native TUI must meet before Wollipog may attribute usage.
- * These are deliberately fixed identifiers: discovery never forwards provider output, terminal
- * text, local paths, prompts, or history into runner metadata. */
-export type NativeTuiAccountingRequirement =
-  | "authoritative_usage_events"
-  | "pre_first_turn_binding"
-  | "stable_event_identity"
-  | "replay_watermark"
-  | "gap_detection";
-
-/** Live-discovered boundary for provider-owned interactive terminals. This diagnostic is not an
- * accounting capability: an incomplete provider contract always remains unavailable, and no
- * caller may use it to relax Native TUI budget or usage guardrails. */
-export interface NativeTuiAccountingBoundary {
-  status: "unavailable";
-  provider: "claude-code" | "codex";
-  installedVersion?: string;
-  verification: "live-cli-contract" | "provider-not-installed";
-  /** Where the nearest structured usage signal exists; neither value is the launched Native TUI. */
-  nearestStructuredSurface: "print-mode-only" | "separate-app-server" | "none";
-  missingRequirements: NativeTuiAccountingRequirement[];
-}
-
 /** Compatible fallback and supported upper bound for a parent's concurrent live children. */
 export const DEFAULT_LIVE_CHILD_LIMIT = 4;
 export const MAX_LIVE_CHILD_LIMIT = 64;
@@ -2185,8 +2155,8 @@ export interface SessionRoleResultMessage {
 }
 
 /** The legacy coupled provider policy: `permissionMode` carries this literal when the harness
- * launches with the runner-owned Orchestrator preset (strict isolation, Codex, Pi, ACP, Native
- * TUI, and sessions created before the role became independent). A v160 native Claude Code
+ * launches with the runner-owned Orchestrator preset (strict isolation, Codex, Pi, ACP, and
+ * sessions created before the role became independent). A v160 native Claude Code
  * Orchestrator keeps an ordinary permission mode instead. */
 export const ORCHESTRATOR_PRESET_PERMISSION_MODE = "orchestrator";
 
@@ -3100,22 +3070,11 @@ export interface UpdateOrchestratorCampaignBehaviorRequest {
   behavior: OrchestratorCampaignBehavior;
 }
 
-/** Native provider TUIs do not expose their turns through Wollipog's structured event stream.
- * A positive tracked guardrail therefore cannot coexist with a Native TUI without presenting a
- * limit that the provider process can silently bypass. Keep this check shared by API and UI. */
-export function nativeTuiHasTrackedGuardrails(
-  config: {
-    costBudgetUsd?: number | null;
-    maxToolCalls?: number | null;
-    costCheckpointsUsd?: number[] | null;
-  },
-): boolean {
-  return (typeof config.costBudgetUsd === "number" && Number.isFinite(config.costBudgetUsd) && config.costBudgetUsd > 0) ||
-    (typeof config.maxToolCalls === "number" && Number.isFinite(config.maxToolCalls) && Math.floor(config.maxToolCalls) > 0) ||
-    (Array.isArray(config.costCheckpointsUsd) && config.costCheckpointsUsd.some(
-      (checkpoint) => Number.isFinite(checkpoint) && checkpoint > 0,
-    ));
-}
+/** Native TUI, which ran a provider's own terminal UI as a separate untracked process, was removed
+ * (#5594). Clients and peers that predate the removal can still ask for one. Every such request is
+ * refused with this reason and never becomes an ordinary shell or session instead. */
+export const NATIVE_TUI_REMOVED_REASON =
+  "Native TUI was removed from Wollipog. To use the provider's own terminal UI, open a shell in a session's Terminal and run its command there.";
 
 /** A runner-local environment lookup. The referenced value is resolved only on the runner and is
  * never persisted by the control plane or included in diagnostics. */
@@ -3293,8 +3252,6 @@ export interface AgentDefinition {
   codexAppServer?: CodexAppServerCapabilities;
   /** Claude-only launch-readiness result. Absent on pre-v30 runners and non-Claude agents. */
   claudeCode?: ClaudeCodeCapabilities;
-  /** Content-free Native TUI accounting boundary. Absent on pre-v121 runners and non-provider agents. */
-  nativeTuiAccounting?: NativeTuiAccountingBoundary;
   /** The logical binary name discovery resolved ("claude", "codex"). Launch-target identity for
    * config↔discovery merging: a version-manager install launches as `node <entry.js>` whose
    * entry file may be generically named (cli.js/index.js), so neither command nor args identify
@@ -12268,7 +12225,7 @@ export interface ImportProviderCredentialMessage {
  * - `LABEL_IN_USE`: an account or running sign-in already uses the label.
  * - `SOURCE_NOT_FOUND`: the named account is not configured, or no default HOME can be resolved.
  * - `SOURCE_MISSING`: the source holds no sign-in.
- * - `SOURCE_IN_USE`: a session, sign-in, Agent TUI or import on this or another runner holds it.
+ * - `SOURCE_IN_USE`: a session, sign-in or import on this or another runner holds it.
  * - `SOURCE_UNSAFE`: its files are linked, foreign-owned, irregular or not private.
  * - `SOURCE_FOREIGN`: it is another provider's profile.
  * - `SOURCE_UNSUPPORTED`: the sign-in is not an API key in file storage (for example ChatGPT).
@@ -12809,6 +12766,8 @@ export interface CreateWorkspaceReferenceResultMessage {
 
 /* --------------------------- per-session shells --------------------------- */
 
+/** `agent_tui` is retired (#5594): only an older runner's snapshot, a saved row, or an older peer's
+ * open request still carries it. Nothing opens one. */
 export type ShellKind = "shell" | "agent_tui";
 export type ShellStatus = "running" | "reconnecting" | "exited";
 
@@ -12827,7 +12786,6 @@ export interface ShellView {
   createdAt: number;
   /** A real PTY backs this shell (xterm renderer + raw keystrokes). Absent/false ⇒ pipe mode. */
   pty?: boolean;
-  /** Ordinary shell or an explicitly separate provider TUI process. */
   kind?: ShellKind;
   /** Reconnecting never means exited: input waits for authoritative runner inventory. */
   status?: ShellStatus;
@@ -12847,7 +12805,7 @@ export interface ShellHistoryPage {
   truncatedBefore: boolean;
 }
 
-/** Open a persistent shell or separately spawned provider TUI process in the session's root
+/** Open a persistent shell in the session's root
  * (worktreePath ?? repoPath, resolved by the runner from box meta). POSIX/WSL use util-linux
  * `script`; Windows native uses ConPTY when supported by the runner. */
 export interface ShellOpenMessage {
@@ -12858,9 +12816,6 @@ export interface ShellOpenMessage {
   name?: string;
   createdAt?: number;
   kind?: ShellKind;
-  /** True only for the Agent TUI opened atomically by create-session. Manual attachments omit
-   * this field and retain the pre-v67 immediate-open behavior. */
-  fenceStart?: true;
   /** Initial terminal size (PTY shells; ignored in pipe mode). Runner clamps to sane bounds. */
   cols?: number;
   rows?: number;
@@ -12873,8 +12828,6 @@ export interface ShellOpenResultMessage {
   error?: string;
   /** Whether a real PTY was allocated (dashboards pick renderer/input mode on this). */
   pty?: boolean;
-  /** Protocol v258 (#3338): the Agent TUI's provider-HOME lease refused the open. */
-  providerHomeRefusal?: ProviderHomeLaunchRefusalView;
 }
 
 /** Best-effort terminal resize (PTY shells; no-op in pipe mode). Fire-and-forget like input. */
@@ -13478,8 +13431,6 @@ export interface UiSnapshotMessage {
     idempotentProjectCreation?: boolean;
     /** Project and Location creation/settings support explicit, preflighted access scopes. */
     accessScopeManagement?: boolean;
-    /** New Session can atomically create a session and open its separate provider TUI. */
-    nativeTuiLaunch?: boolean;
     /** Archive keeps nonterminal sessions visible until durable Stop evidence releases capacity. */
     stopBeforeArchive?: boolean;
     /** Durable Stop operations expose bounded failure metadata and an idempotent recovery API. */
@@ -13731,8 +13682,9 @@ export interface CreateSessionRequest {
   agentId: string;
   /** Protocol v170 opaque runner account selection. */
   providerAccountId?: string;
-  /** One-shot launch intent. Omitted by older clients and defaults to the structured Direct flow. */
-  launchSurface?: "direct" | "native_tui";
+  /** Accepted from older clients; `direct` is the only launch surface. The retired `native_tui` is
+   * refused with `NATIVE_TUI_REMOVED_REASON`. */
+  launchSurface?: "direct";
   title?: string;
   prompt?: string;
   images?: PromptImageInput[];

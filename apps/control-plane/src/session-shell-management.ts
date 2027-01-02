@@ -6,10 +6,9 @@ import type {OwnerManagementResult} from "./owner-management.js";
 export interface ManagedShellOpenResult {
   ok: boolean; status: number; shell?: ShellView; error?: string;
   capabilityRequirement?: import("@wollipog/protocol").RunnerCapabilityRequirementDetails;
-  providerHomeRefusal?: import("@wollipog/protocol").ProviderHomeLaunchRefusalView;
 }
 /** Terminal process inventory/lifecycle is app management. Raw terminal input/output remains
- * workspace I/O. Both transports use the owner's exact runner/TUI opening path. */
+ * workspace I/O. Both transports use the owner's exact runner opening path. */
 export function createSessionShellManagement(deps: {
   hub: Hub; registry: ShellRegistry;
   open(sessionId: string, input: {cols?: unknown; rows?: unknown; kind?: unknown}, options?: {recheck?: () => Promise<unknown>}): Promise<ManagedShellOpenResult>;

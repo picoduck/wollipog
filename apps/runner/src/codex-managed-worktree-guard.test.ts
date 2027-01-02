@@ -1,13 +1,11 @@
 /**
- * Issue #1377: a Codex native TUI launch of a session with a runner-owned worktree must carry the
- * managed-worktree guard as a Codex `PreToolUse` hook, or be refused.
+ * The managed-worktree guard every Codex session carries as a `PreToolUse` hook (#1377, #1499).
  *
- * These tests drive the REAL provisioning (`provisionAgentTuiManagedWorktreeGuard`, the wiring
- * `index.ts` hands `prepareAgentTuiLaunch`) into a temp hook directory, then put the reproduction's
- * removal command through the REAL guard decision using the protections file named inside the
- * `-c` override the TUI actually launches with. Only the hook inventory is stubbed where a test
- * needs a specific inventory; the probe client itself is exercised against a fake app-server
- * process, and against the installed `codex` when one is present.
+ * These tests drive the REAL provisioning into a temp hook directory, then put a removal command
+ * through the REAL guard decision using the protections file named inside the `-c` override the
+ * provider actually launches with. Only the hook inventory is stubbed where a test needs a specific
+ * inventory; the probe client itself is exercised against a fake app-server process, and against
+ * the installed `codex` when one is present.
  */
 
 import assert from "node:assert/strict";
@@ -16,11 +14,8 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { PROTOCOL_VERSION } from "@wollipog/protocol";
+import { isOrchestratorLaunch } from "@wollipog/protocol";
 import { parse as shellParse } from "shell-quote";
-import { prepareAgentTuiLaunch } from "./agent-tui.js";
-import { provisionAgentTuiManagedWorktreeGuard } from "./agent-tui-guard.js";
-import { UnguardedAgentTuiRegistry, unguardedAgentTuiNotice } from "./agent-tui-guard-notice.js";
 import {
   CODEX_HOOK_TRUST_BYPASS_FLAG,
   codexGuardArgsActive,
@@ -45,6 +40,7 @@ import {
   refreshClaudeGuardProtections,
   resetClaudeGuardState,
   type ClaudeHookHost,
+  type CodexGuardProvisioning,
 } from "./hook-settings.js";
 import {
   MANAGED_WORKTREE_GUARD_MATCHER,
@@ -134,45 +130,39 @@ function guardEvent(logs: string[]): Record<string, unknown> | undefined {
     .find((event) => event.event === "codex_managed_worktree_guard_provisioned");
 }
 
-function dependencies(
+interface Options {
+  protections?: typeof PROTECTED;
+  inventory?: (probe: CodexHookInventoryProbe) => CodexHookEntry[] | Promise<CodexHookEntry[]>;
+  selfTest?: { ok: true } | { ok: false; reason: string };
+  platform?: NodeJS.Platform;
+}
+
+/** Provision the guard the way a session launch does, over a stubbed hook inventory. */
+function provision(
+  source: SessionMeta,
   configDir: string,
-  options: {
-    protections?: typeof PROTECTED;
-    inventory?: (probe: CodexHookInventoryProbe) => CodexHookEntry[] | Promise<CodexHookEntry[]>;
-    selfTest?: { ok: true } | { ok: false; reason: string };
-    platform?: NodeJS.Platform;
-    version?: string | null;
-  } = {},
+  options: Options = {},
   harness: Harness = { probes: [], logs: [] },
-) {
-  return {
-    controlPlaneProtocolVersion: PROTOCOL_VERSION,
-    platform: "linux" as const,
-    prepareScratch: async () => assert.fail("an ordinary TUI must not prepare scratch"),
-    assertSessionNotDeleted: () => {},
-    provision: () => assert.fail("an ordinary TUI must not reprovision agent control"),
-    provisionManagedWorktreeGuard: (spec: SessionMeta, cwd?: string) =>
-      provisionAgentTuiManagedWorktreeGuard(
-        spec,
-        {
-          controlPlaneUrl: "ws://127.0.0.1:4317/runner",
-          controlPlaneProtocolVersion: PROTOCOL_VERSION,
-          enabled: false,
-          protections: () => options.protections ?? PROTECTED,
-          // managed-worktree-guard.test.ts runs the real sidecar launch probe.
-          verifyGuardLaunch: () => options.selfTest ?? { ok: true as const },
-          readCodexHookInventory: async (probe) => {
-            probe.onVersion?.(options.version === undefined ? "0.166.0" : options.version ?? undefined);
-            harness.probes.push(probe);
-            return options.inventory ? options.inventory(probe) : [runnerHookEntry(probe)];
-          },
-          platform: options.platform ?? "linux",
-        },
-        (line) => harness.logs.push(line),
-        hookHost(configDir),
-        cwd,
-      ),
-  };
+): Promise<CodexGuardProvisioning> {
+  return provisionCodexGuard(source, {
+    protections: options.protections ?? PROTECTED,
+    cwd: source.worktreePath ?? source.repoPath,
+    platform: options.platform ?? "linux",
+    isolateForeignHooks: isOrchestratorLaunch(source),
+    // managed-worktree-guard.test.ts runs the real sidecar launch probe.
+    verifyGuardLaunch: () => options.selfTest ?? { ok: true },
+    readHookInventory: async (probe) => {
+      probe.onVersion?.("0.166.0");
+      harness.probes.push(probe);
+      return options.inventory ? options.inventory(probe) : [runnerHookEntry(probe)];
+    },
+  }, (line) => harness.logs.push(line), hookHost(configDir));
+}
+
+async function assertUnguarded(result: Promise<CodexGuardProvisioning>, reason: RegExp): Promise<void> {
+  const { guardActive, reason: given } = await result;
+  assert.equal(guardActive, false);
+  assert.match(given ?? "", reason);
 }
 
 function overrideArgument(args: readonly string[]): string | null {
@@ -196,7 +186,7 @@ function bashCall(command: string, cwd: string): string {
 }
 
 async function withDir(run: (dir: string) => Promise<void>): Promise<void> {
-  const dir = mkdtempSync(join(tmpdir(), "wollipog-codex-tui-guard-"));
+  const dir = mkdtempSync(join(tmpdir(), "wollipog-codex-guard-"));
   resetClaudeGuardState();
   try {
     await run(dir);
@@ -206,17 +196,16 @@ async function withDir(run: (dir: string) => Promise<void>): Promise<void> {
   }
 }
 
-test("a Codex TUI for a session with a managed worktree carries the guard hook and refuses the removal", async () => {
+test("a Codex launch for a session with a managed worktree carries the guard hook and refuses the removal", async () => {
   await withDir(async (dir) => {
     const harness: Harness = { probes: [], logs: [] };
     const source = meta();
     const durable = JSON.stringify(source);
-    const launch = await prepareAgentTuiLaunch(source, dependencies(dir, {}, harness));
+    const launch = await provision(source, dir, {}, harness);
 
-    assert.ok(launch);
-    // The guard is observable in the argv the TUI launches with, never inferred.
+    // The guard is observable in the argv the provider launches with, never inferred.
     assert.deepEqual(guardEvent(harness.logs), {
-      event: "codex_managed_worktree_guard_provisioned", sessionId: "s1377", entryPoint: "tui",
+      event: "codex_managed_worktree_guard_provisioned", sessionId: "s1377", entryPoint: "structured",
       mechanism: "trusted-hash", codexVersion: "0.166.0", replacedExplicitBypass: false,
     });
     const override = overrideArgument(launch.args);
@@ -239,14 +228,14 @@ test("a Codex TUI for a session with a managed worktree carries the guard hook a
     assert.equal(codexGuardActiveInArgs(launch.args), true,
       "provisioning's argv satisfies the driver's own re-derivation");
 
-    // The inventory was enumerated with the same flags, in the TUI's directory, twice.
+    // The inventory was enumerated with the same flags, in the session's directory, twice.
     assert.equal(harness.probes.length, 2, "read once for the hook's content hash, then again to prove the trust override landed (#1499)");
     assert.deepEqual(harness.probes[0]!.args, [
       "app-server", "-c", 'model="gpt-5-codex"', "-c", override,
     ]);
     assert.equal(harness.probes[0]!.cwd, WORKTREE);
 
-    // The reproduction: `git worktree remove <worktree-path>` from the TUI session.
+    // The reproduction: `git worktree remove <worktree-path>` from the session.
     const refused = runManagedWorktreeGuardDecision(
       bashCall(`git worktree remove ${WORKTREE}`, WORKTREE),
       protectionsFile,
@@ -264,7 +253,7 @@ test("a Codex TUI for a session with a managed worktree carries the guard hook a
 test("a foreign enabled-but-untrusted hook keeps its gate beside the trusted Codex guard", async () => {
   await withDir(async (dir) => {
     const foreign = "/home/u/.codex/config.toml:pre_tool_use:0:0";
-    const launch = await prepareAgentTuiLaunch(meta(), dependencies(dir, {
+    const launch = await provision(meta(), dir, {
         inventory: (probe) => [
           runnerHookEntry(probe),
           { key: foreign, enabled: true, trustStatus: "untrusted", command: "/home/u/hook.sh" },
@@ -273,26 +262,24 @@ test("a foreign enabled-but-untrusted hook keeps its gate beside the trusted Cod
           { key: "managed", enabled: true, trustStatus: "managed", command: "/m.sh" },
           { key: "off", enabled: false, trustStatus: "untrusted", command: "/o.sh" },
         ],
-      }));
-    assert.ok(launch);
-    assert.equal(launch.managedWorktreeGuard?.active, true);
+      });
+    assert.equal(launch.guardActive, true);
     assert.ok(!launch.args.includes(CODEX_HOOK_TRUST_BYPASS_FLAG));
     assert.ok(!stateOverrideOf(launch.args)?.includes(foreign));
   });
 });
 
-test("a Codex TUI opened before the first worktree is guarded over an empty list, and the worktree that appears later is protected inside it (#1438)", async () => {
+test("a Codex launch opened before the first worktree is guarded over an empty list, and the worktree that appears later is protected in it (#1438)", async () => {
   await withDir(async (dir) => {
     const harness: Harness = { probes: [], logs: [] };
-    const launch = await prepareAgentTuiLaunch(
+    const launch = await provision(
       meta({ worktreePath: undefined }),
-      dependencies(dir, { protections: [] }, harness),
+      dir, { protections: [] }, harness,
     );
 
-    assert.ok(launch);
     const override = overrideArgument(launch.args);
     assert.ok(override && codexGuardArgsActive(launch.args, override));
-    assert.deepEqual(launch.managedWorktreeGuard, { active: true });
+    assert.equal(launch.guardActive, true);
     // The #1377 rule was applied, not skipped: the inventory was enumerated for this launch too.
     assert.equal(harness.probes.length, 2, "read once for the hook's content hash, then again to prove the trust override landed (#1499)");
     assert.equal(harness.probes[0]!.cwd, REPO);
@@ -307,7 +294,7 @@ test("a Codex TUI opened before the first worktree is guarded over an empty list
     );
 
     // The worktree appears AFTER the launch was prepared. The session store's patch observer calls
-    // exactly this, and the hook the running TUI already carries reads the same file.
+    // exactly this, and the hook the running provider already carries reads the same file.
     assert.deepEqual(refreshClaudeGuardProtections("s1377", PROTECTED, dir), { state: "refreshed" });
     const refused = runManagedWorktreeGuardDecision(removal, protectionsFile);
     assert.match(refused.stdout, /"permissionDecision":"deny"/u);
@@ -315,59 +302,24 @@ test("a Codex TUI opened before the first worktree is guarded over an empty list
   });
 });
 
-test("with nothing to protect, a foreign untrusted hook neither refuses the Codex TUI nor earns the trust bypass (#1438)", async () => {
+test("with nothing to protect, a foreign untrusted hook neither disarms the guard nor earns the trust bypass (#1438)", async () => {
   await withDir(async (dir) => {
     const foreign = "/home/u/.codex/config.toml:pre_tool_use:0:0";
     const source = meta({ worktreePath: undefined });
-    const launch = await prepareAgentTuiLaunch(source, dependencies(dir, {
+    const launch = await provision(source, dir, {
       protections: [],
       inventory: (probe) => [
         runnerHookEntry(probe),
         { key: foreign, enabled: true, trustStatus: "untrusted", command: "/home/u/hook.sh" },
       ],
-    }));
+    });
 
-    assert.ok(launch);
     // The guard is now available without lifting the foreign hook's trust gate.
     assert.ok(!launch.args.includes(CODEX_HOOK_TRUST_BYPASS_FLAG));
-    assert.equal(launch.managedWorktreeGuard?.active, true);
+    assert.equal(launch.guardActive, true);
     assert.ok(!stateOverrideOf(launch.args)?.includes(foreign));
 
-    // The already-guarded TUI needs no reopen notice for its first worktree.
-    const registry = new UnguardedAgentTuiRegistry();
-    assert.equal(registry.opened("shell-1", "s1377", launch.managedWorktreeGuard, 0), null);
-    assert.equal(registry.protectionsChanged("other-session", 1), null);
-    const notice = registry.protectionsChanged("s1377", 1);
-    assert.equal(notice, null);
-    assert.equal(registry.protectionsChanged("s1377", 2), null);
   });
-});
-
-test("the reopen notice is for an unguarded, still-open TUI only (#1438)", () => {
-  const registry = new UnguardedAgentTuiRegistry();
-  // A guarded TUI is kept in step by the live refresh, and a provider with no guard has no state.
-  assert.equal(registry.opened("guarded", "s1", { active: true }, 0), null);
-  assert.equal(registry.opened("plain", "s1", undefined, 0), null);
-  assert.equal(registry.protectionsChanged("s1", 1), null);
-
-  // Closed before the worktree appeared: nothing is left open to reopen.
-  assert.equal(registry.opened("closed", "s2", { active: false }, 0), null);
-  registry.exited("closed");
-  assert.equal(registry.protectionsChanged("s2", 1), null);
-
-  // A worktree created while the launch was being prepared is announced at open.
-  assert.equal(
-    registry.opened("raced", "s3", { active: false }, 1),
-    unguardedAgentTuiNotice(),
-  );
-  assert.equal(registry.protectionsChanged("s3", 2), null);
-
-  // Discarding down to nothing is not news, and a reopened TUI is judged afresh.
-  assert.equal(registry.opened("first", "s4", { active: false, reason: "why" }, 0), null);
-  assert.equal(registry.protectionsChanged("s4", 0), null);
-  registry.exited("first");
-  assert.equal(registry.opened("second", "s4", { active: false, reason: "why" }, 0), null);
-  assert.equal(registry.protectionsChanged("s4", 1), unguardedAgentTuiNotice("why"));
 });
 
 test("a modified foreign hook does not prevent trusting only the runner's hook", () => {
@@ -429,34 +381,34 @@ test("Codex guard provisioning refuses a hook that stays untrusted after the tru
   });
 });
 
-test("a Codex TUI is refused when the inventory cannot be enumerated", async () => {
+test("a Codex launch is unguarded when the inventory cannot be enumerated", async () => {
   await withDir(async (dir) => {
-    await assert.rejects(
-      prepareAgentTuiLaunch(meta(), dependencies(dir, {
+    await assertUnguarded(
+      provision(meta(), dir, {
         inventory: () => { throw new Error("the Codex hook inventory probe timed out"); },
-      })),
+      }),
       /could not be enumerated \(the Codex hook inventory probe timed out\)/u,
     );
   });
 });
 
-test("a Codex TUI is refused when Codex does not install the runner's hook", async () => {
+test("a Codex launch is unguarded when Codex does not install the runner's hook", async () => {
   await withDir(async (dir) => {
     // What `--disable hooks`, or a Codex build with a different hook schema, looks like.
-    await assert.rejects(
-      prepareAgentTuiLaunch(meta(), dependencies(dir, { inventory: () => [] })),
+    await assertUnguarded(
+      provision(meta(), dir, { inventory: () => [] }),
       /Codex did not install the runner's PreToolUse hook/u,
     );
   });
 });
 
-test("a Codex TUI is refused when the sidecar's launch self-test fails, before any probe", async () => {
+test("a Codex launch is unguarded when the sidecar's launch self-test fails, before any probe", async () => {
   await withDir(async (dir) => {
     const harness: Harness = { probes: [], logs: [] };
-    await assert.rejects(
-      prepareAgentTuiLaunch(meta(), dependencies(dir, {
+    await assertUnguarded(
+      provision(meta(), dir, {
         selfTest: { ok: false, reason: "probe exited 1: ERR_MODULE_NOT_FOUND" },
-      }, harness)),
+      }, harness),
       /launch self-test failed/u,
     );
     assert.equal(harness.probes.length, 0);
@@ -465,13 +417,13 @@ test("a Codex TUI is refused when the sidecar's launch self-test fails, before a
 
 test("an unguardable Codex context with a managed worktree is refused", async () => {
   await withDir(async (dir) => {
-    await assert.rejects(
-      prepareAgentTuiLaunch(meta({ context: { kind: "wsl", distro: "Ubuntu" } as SessionMeta["context"] }),
-        dependencies(dir)),
+    await assertUnguarded(
+      provision(meta({ context: { kind: "wsl", distro: "Ubuntu" } as SessionMeta["context"] }),
+        dir),
       /WSL\/container hook path translation is not supported/u,
     );
-    await assert.rejects(
-      prepareAgentTuiLaunch(meta(), dependencies(dir, { platform: "win32" })),
+    await assertUnguarded(
+      provision(meta(), dir, { platform: "win32" }),
       /not supported on Windows/u,
     );
   });
@@ -479,20 +431,19 @@ test("an unguardable Codex context with a managed worktree is refused", async ()
 
 test("a profiled Codex launch cannot be enumerated and is refused", async () => {
   await withDir(async (dir) => {
-    await assert.rejects(
-      prepareAgentTuiLaunch(meta({ args: ["--profile", "team"] }), dependencies(dir)),
+    await assertUnguarded(
+      provision(meta({ args: ["--profile", "team"] }), dir),
       /profile may declare hooks/u,
     );
   });
 });
 
-test("a tampered protection list refuses the Codex TUI", async () => {
+test("a tampered protection list refuses the Codex launch", async () => {
   await withDir(async (dir) => {
-    const first = await prepareAgentTuiLaunch(meta(), dependencies(dir));
-    assert.ok(first);
+    const first = await provision(meta(), dir);
     writeFileSync(claudeHookSessionProtectionsPath(dir, "s1377"), JSON.stringify({ version: 1, protections: [] }));
-    await assert.rejects(
-      prepareAgentTuiLaunch(meta(), dependencies(dir)),
+    await assertUnguarded(
+      provision(meta(), dir),
       /modified outside the runner/u,
     );
   });
@@ -500,10 +451,8 @@ test("a tampered protection list refuses the Codex TUI", async () => {
 
 test("a stale runner override is replaced, never duplicated, and a later user override disarms the guard", async () => {
   await withDir(async (dir) => {
-    const first = await prepareAgentTuiLaunch(meta(), dependencies(dir));
-    assert.ok(first);
-    const again = await prepareAgentTuiLaunch(meta({ args: first.args }), dependencies(dir));
-    assert.ok(again);
+    const first = await provision(meta(), dir);
+    const again = await provision(meta({ args: first.args }), dir);
     const override = overrideArgument(first.args)!;
     assert.ok(codexGuardArgsActive(again.args, override));
     assert.equal(again.args.filter((arg) => arg.startsWith("hooks.PreToolUse=")).length, 1);
@@ -511,19 +460,18 @@ test("a stale runner override is replaced, never duplicated, and a later user ov
 
     assert.equal(codexGuardArgsActive([...first.args, "--config", "hooks.PreToolUse=[]"], override), false);
     assert.equal(codexGuardArgsActive([...first.args, CODEX_HOOK_TRUST_BYPASS_FLAG], override), false);
-    const retired = await prepareAgentTuiLaunch(meta({ args: [...first.args, CODEX_HOOK_TRUST_BYPASS_FLAG] }), dependencies(dir));
-    assert.ok(retired && !retired.args.includes(CODEX_HOOK_TRUST_BYPASS_FLAG));
+    const retired = await provision(meta({ args: [...first.args, CODEX_HOOK_TRUST_BYPASS_FLAG] }), dir);
+    assert.ok(!retired.args.includes(CODEX_HOOK_TRUST_BYPASS_FLAG));
   });
 });
 
 test("guard flags go before an option terminator, and a prompt after it is never read as a flag (review CR-2.2)", async () => {
   await withDir(async (dir) => {
     const harness: Harness = { probes: [], logs: [] };
-    const launch = await prepareAgentTuiLaunch(
+    const launch = await provision(
       meta({ args: ["-c", "a=1", "--", "--disable=hooks please"] }),
-      dependencies(dir, {}, harness),
+      dir, {}, harness,
     );
-    assert.ok(launch);
     const terminator = launch.args.indexOf("--");
     assert.deepEqual(launch.args.slice(terminator), ["--", "--disable=hooks please"]);
     const override = overrideArgument(launch.args)!;
@@ -541,8 +489,8 @@ test("guard flags go before an option terminator, and a prompt after it is never
 test("remote and Codex-worktree launches cannot be probed locally and are refused (review CR-2.1)", async () => {
   await withDir(async (dir) => {
     for (const args of [["--remote", "ws://127.0.0.1:9"], ["--remote=ws://127.0.0.1:9"], ["--worktree"]]) {
-      await assert.rejects(
-        prepareAgentTuiLaunch(meta({ args }), dependencies(dir)),
+      await assertUnguarded(
+        provision(meta({ args }), dir),
         /runs the session somewhere the local inventory probe cannot see/u,
       );
     }
@@ -652,7 +600,7 @@ test("the inventory client reads hooks/list over stdio and fails closed on anyth
   });
 });
 
-test("unmeasured inventory versions remain readable, but cannot select TUI hash trust", async () => {
+test("unmeasured inventory versions remain readable and are outside the measured range", async () => {
   await withDir(async (dir) => {
     for (const userAgent of [
       "wollipog-runner/0.155.0 (test)", "wollipog-runner/0.166.1 (test)",
@@ -666,62 +614,6 @@ test("unmeasured inventory versions remain readable, but cannot select TUI hash 
       }), []);
       assert.equal(codexGuardHashTrustVersionSupported(observed), false);
     }
-  });
-});
-
-for (const version of ["0.155.0", "0.166.1", "0.167.0", "0.166.0-beta", "malformed", null]) {
-  test(`a TUI on ${version ?? "unknown version"} verifies foreign-hook isolation before its legacy bypass`, async () => {
-    await withDir(async (dir) => {
-      const harness: Harness = { probes: [], logs: [] };
-      const launch = await prepareAgentTuiLaunch(meta(), dependencies(dir, {
-        version,
-        inventory: (probe) => [runnerHookEntry(probe), {
-          key: "foreign", command: "/foreign.sh", trustStatus: "untrusted",
-          enabled: !probe.args.some((arg) => arg.includes('"foreign"={enabled=false}')),
-        }],
-      }, harness));
-      assert.ok(launch?.managedWorktreeGuard?.active);
-      assert.ok(launch.args.includes(CODEX_HOOK_TRUST_BYPASS_FLAG));
-      assert.ok(codexGuardArgsActive(launch.args, overrideArgument(launch.args)!, undefined, "legacy-bypass"));
-      assert.equal(codexGuardActiveInArgs(launch.args), false, "a structured driver cannot claim this TUI-only guard");
-      assert.equal(harness.probes.length, 2);
-      assert.ok(harness.probes.every((probe) => !probe.args.some((arg) => arg.includes("trusted_hash"))));
-      assert.deepEqual(guardEvent(harness.logs), {
-        event: "codex_managed_worktree_guard_provisioned", sessionId: "s1377", entryPoint: "tui",
-        mechanism: "legacy-bypass", codexVersion: version, replacedExplicitBypass: false,
-        fallbackReason: "unmeasured_version",
-      });
-    });
-  });
-}
-
-test("a TUI whose hash read-back fails falls back while preserving all prior foreign-hook disables", async () => {
-  await withDir(async (dir) => {
-    const harness: Harness = { probes: [], logs: [] };
-    const launch = await prepareAgentTuiLaunch(orchestratorMeta(), orchestratorDependencies(dir, {
-      inventory: (probe) => [{ ...runnerHookEntry(probe), trustStatus: "untrusted" }, {
-        key: "foreign", command: "/foreign.sh", trustStatus: "trusted",
-        enabled: !probe.args.some((arg) => arg.includes('"foreign"={enabled=false}')),
-      }],
-    }, harness));
-    assert.ok(launch?.managedWorktreeGuard?.active);
-    assert.ok(launch.args.includes(CODEX_HOOK_TRUST_BYPASS_FLAG));
-    assert.equal(harness.probes.length, 3);
-    assert.ok(harness.probes[1]!.args.some((arg) => arg.includes("trusted_hash")));
-    assert.ok(harness.probes[2]!.args.some((arg) => arg.includes('"foreign"={enabled=false}')));
-    assert.equal(guardEvent(harness.logs)?.mechanism, "legacy-bypass");
-    assert.equal(guardEvent(harness.logs)?.fallbackReason, "hash_verification_failed");
-  });
-});
-
-test("a TUI is refused if neither hash trust nor legacy-bypass isolation can be verified", async () => {
-  await withDir(async (dir) => {
-    const harness: Harness = { probes: [], logs: [] };
-    await assert.rejects(prepareAgentTuiLaunch(meta(), dependencies(dir, {
-      inventory: (probe) => [{ ...runnerHookEntry(probe), trustStatus: "untrusted" },
-        { key: "foreign", command: "/foreign.sh", trustStatus: "untrusted", enabled: true }],
-    }, harness)), /hash trust failed.*legacy TUI bypass failed.*foreign/u);
-    assert.equal(harness.probes.length, 3);
   });
 });
 
@@ -809,7 +701,7 @@ test("against the installed codex, the override installs an enabled session-flag
 });
 
 /* ---------------------------------------------------------------------------------------------
- * Issue #1473: the Orchestrator preset's Codex TUI carries the guard without any user hook.
+ * Issue #1473: the Orchestrator preset's Codex launch carries the guard without any user hook.
  * ------------------------------------------------------------------------------------------ */
 
 const CODEX_PRESET_ARGS = orchestratorLaunchArgs("codex", { command: "/runner", args: ["--agent-control-mcp"], env: {} }, ["/repo"]);
@@ -825,22 +717,6 @@ function orchestratorMeta(overrides: Partial<SessionMeta> = {}): SessionMeta {
   });
 }
 
-/** The Orchestrator branch of `prepareAgentTuiLaunch` prepares scratch, provisions Agent Control,
- * and probes MCP servers; none of that is under test here, so each is the smallest stand-in. */
-function orchestratorDependencies(
-  configDir: string,
-  options: Parameters<typeof dependencies>[1] = {},
-  harness: Harness = { probes: [], logs: [] },
-) {
-  return {
-    ...dependencies(configDir, options, harness),
-    executionIsolationMode: "bwrap" as const,
-    prepareScratch: async () => "/scratch",
-    provision: () => {},
-    probe: async () => [] as string[],
-  };
-}
-
 function stateOverrideOf(args: readonly string[]): string | null {
   const index = args.findIndex((arg, i) => i > 0 && args[i - 1] === "-c" && arg.startsWith("hooks.state="));
   return index >= 0 ? args[index]! : null;
@@ -850,7 +726,7 @@ function hasHooksDisable(args: readonly string[]): boolean {
   return args.some((arg, i) => (arg === "--disable" && args[i + 1] === "hooks") || arg === "--disable=hooks");
 }
 
-test("a Codex Orchestrator TUI drops --disable hooks, disables every foreign hook by key, and carries the guard (#1473)", async () => {
+test("a Codex Orchestrator launch drops --disable hooks, disables every foreign hook by key, and carries the guard (#1473)", async () => {
   await withDir(async (dir) => {
     const harness: Harness = { probes: [], logs: [] };
     const foreign = [
@@ -858,7 +734,7 @@ test("a Codex Orchestrator TUI drops --disable hooks, disables every foreign hoo
       { key: "/repo/.codex/config.toml:post_tool_use:0:0", trustStatus: "untrusted", command: "/repo/u.sh" },
     ];
     const source = orchestratorMeta();
-    const launch = await prepareAgentTuiLaunch(source, orchestratorDependencies(dir, {
+    const launch = await provision(source, dir, {
       protections: [],
       inventory: (probe) => {
         // Codex honours the runner's per-key disable override; the probe reads that back.
@@ -869,10 +745,9 @@ test("a Codex Orchestrator TUI drops --disable hooks, disables every foreign hoo
           { key: "already-off", enabled: false, trustStatus: "trusted", command: "/x.sh" },
         ];
       },
-    }, harness));
+    }, harness);
 
-    assert.ok(launch);
-    assert.deepEqual(launch.managedWorktreeGuard, { active: true });
+    assert.equal(launch.guardActive, true);
     const override = overrideArgument(launch.args);
     assert.ok(override && codexGuardArgsActive(launch.args, override));
     // The preset's flag is gone from the guarded launch, and ONLY the hooks feature flag is.
@@ -897,12 +772,11 @@ test("a Codex Orchestrator TUI drops --disable hooks, disables every foreign hoo
   });
 });
 
-test("a Codex Orchestrator TUI with no foreign hook needs no isolation enumeration of its own (#1473)", async () => {
+test("a Codex Orchestrator launch with no foreign hook needs no isolation enumeration of its own (#1473)", async () => {
   await withDir(async (dir) => {
     const harness: Harness = { probes: [], logs: [] };
-    const launch = await prepareAgentTuiLaunch(orchestratorMeta(), orchestratorDependencies(dir, { protections: [] }, harness));
-    assert.ok(launch);
-    assert.deepEqual(launch.managedWorktreeGuard, { active: true });
+    const launch = await provision(orchestratorMeta(), dir, { protections: [] }, harness);
+    assert.equal(launch.guardActive, true);
     // Two, not three: with nothing foreign to disable, the trust re-read (#1499) is the only
     // second enumeration, so isolation costs this launch no extra probe.
     assert.equal(harness.probes.length, 2, "read once for the hook's content hash, then again to prove the trust override landed (#1499)");
@@ -915,68 +789,59 @@ test("a Codex Orchestrator TUI with no foreign hook needs no isolation enumerati
   });
 });
 
-test("a Codex Orchestrator TUI whose foreign hook stays enabled keeps --disable hooks and no guard, and is refused with something to protect (#1473)", async () => {
+test("a Codex Orchestrator launch whose foreign hook stays enabled keeps --disable hooks and no guard (#1473)", async () => {
   await withDir(async (dir) => {
     const stubborn = { key: "/home/u/.codex/config.toml:pre_tool_use:0:0", enabled: true, trustStatus: "trusted", command: "/home/u/t.sh" };
     const harness: Harness = { probes: [], logs: [] };
     const source = orchestratorMeta();
     // Nothing to protect yet: opened exactly as the preset wrote it, hooks feature off, no bypass.
-    const launch = await prepareAgentTuiLaunch(source, orchestratorDependencies(dir, {
+    const launch = await provision(source, dir, {
       protections: [],
       inventory: (probe) => [runnerHookEntry(probe), stubborn],
-    }, harness));
-    assert.ok(launch);
-    assert.equal(harness.probes.length, 3, "hash trust and the legacy fallback both verify isolation");
-    assert.equal(launch.managedWorktreeGuard?.active, false);
-    assert.match(launch.managedWorktreeGuard?.reason ?? "", /Orchestrator launch/u);
-    assert.ok(launch.managedWorktreeGuard?.reason?.includes(stubborn.key));
+    }, harness);
+    assert.equal(harness.probes.length, 2, "the second enumeration proves the hook is still enabled");
+    assert.equal(launch.guardActive, false);
+    assert.match(launch.reason ?? "", /Orchestrator launch/u);
+    assert.ok(launch.reason?.includes(stubborn.key));
     assert.deepEqual(launch.args, source.args, "the preset's own argv, --disable hooks included");
     assert.ok(hasHooksDisable(launch.args));
     assert.ok(!launch.args.includes(CODEX_HOOK_TRUST_BYPASS_FLAG));
 
-    // With a descendant's worktree to protect, an unguarded Orchestrator TUI is refused instead.
-    await assert.rejects(
-      prepareAgentTuiLaunch(orchestratorMeta(), orchestratorDependencies(dir, {
-        inventory: (probe) => [runnerHookEntry(probe), stubborn],
-      })),
-      /Native TUI is unavailable.*Orchestrator launch/su,
-    );
   });
 });
 
-test("a foreign hook whose key the override cannot spell leaves the Codex Orchestrator TUI as the preset wrote it (#1473)", async () => {
+test("a foreign hook whose key the override cannot spell leaves the Codex Orchestrator launch as the preset wrote it (#1473)", async () => {
   await withDir(async (dir) => {
     const harness: Harness = { probes: [], logs: [] };
     const source = orchestratorMeta();
-    const launch = await prepareAgentTuiLaunch(source, orchestratorDependencies(dir, {
+    const launch = await provision(source, dir, {
       protections: [],
       inventory: (probe) => [
         runnerHookEntry(probe),
         { key: "/home/u/odd\nname/config.toml:pre_tool_use:0:0", enabled: true, trustStatus: "trusted", command: "/x.sh" },
       ],
-    }, harness));
-    assert.ok(launch);
-    assert.equal(launch.managedWorktreeGuard?.active, false);
-    assert.match(launch.managedWorktreeGuard?.reason ?? "", /could not be disabled.*control character/u);
+    }, harness);
+    assert.equal(launch.guardActive, false);
+    assert.match(launch.reason ?? "", /could not be disabled.*control character/u);
     assert.deepEqual(launch.args, source.args);
     assert.equal(harness.probes.length, 1, "no second enumeration was attempted");
   });
 });
 
-test("an ordinary Codex TUI still admits a trusted foreign hook and never rewrites --disable hooks (#1473)", async () => {
+test("an ordinary Codex launch still admits a trusted foreign hook and never rewrites --disable hooks (#1473)", async () => {
   await withDir(async (dir) => {
     const harness: Harness = { probes: [], logs: [] };
-    const launch = await prepareAgentTuiLaunch(meta({ args: ["--disable", "hooks"] }), dependencies(dir, {
+    const launch = await provision(meta({ args: ["--disable", "hooks"] }), dir, {
       inventory: (probe) => [
         { ...runnerHookEntry(probe), enabled: false },
         { key: "trusted", enabled: true, trustStatus: "trusted", command: "/t.sh" },
       ],
-    }, harness)).catch((error: Error) => error);
+    }, harness);
     // The person's own `--disable hooks` disables the runner's hook too, which the ordinary rule
     // reports as such — it is not rewritten for them.
-    assert.ok(launch instanceof Error);
-    assert.match(launch.message, /reports the runner's PreToolUse hook as disabled/u);
-    assert.equal(harness.probes.length, 3, "both mechanisms observe the disabled runner hook");
+    assert.equal(launch.guardActive, false);
+    assert.match(launch.reason ?? "", /reports the runner's PreToolUse hook as disabled/u);
+    assert.equal(harness.probes.length, 2);
     assert.ok(hasHooksDisable(harness.probes[0]!.args));
   });
 });
