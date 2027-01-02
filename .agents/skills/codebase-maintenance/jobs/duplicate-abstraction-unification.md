@@ -29,10 +29,13 @@ produced its only finding through `jscpd`: module-private CLI helpers tracked in
   collisions across packages (for example, names that match after removing package-specific
   prefixes or suffixes), as well as families of similar names — the same concept implemented
   per-package;
-- `npx -y jscpd --min-lines 25 --min-tokens 120 --reporters json --output <scratch>/jscpd-report apps packages scripts`
+- `npx -y jscpd --min-lines 25 --min-tokens 120 --max-size 10mb --reporters json --output <scratch>/jscpd-report apps packages scripts`
   as the secondary wide-net pass for long literal and near-literal duplicated blocks. Replace
   `<scratch>` with the run-scoped scratch directory and read `jscpd-report/jscpd-report.json` for
-  the duplicated blocks. The combination
+  the duplicated blocks. The size limit is explicit because `jscpd` skips files above its 1mb
+  default, including the largest source files, yet exits 0 with only a warning. If the run still
+  reports skipped files, raise the limit and repeat the pass before treating it as complete. The
+  combination
   `--reporters console --silent` suppresses the block list and prints only a summary; never use
   the repository's default `./report` output directory. At these configured thresholds, `jscpd`
   cannot detect duplicated units shorter than `--min-lines` (25 lines). Short duplicated units
