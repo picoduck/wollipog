@@ -789,9 +789,8 @@ function repoKey(repoPath: string): string {
 
 async function command(context: AgentContext, cwd: string, args: string[], timeoutMs = 30_000): Promise<string> {
   const listing = context.kind === "native" && args[0] === "worktree" && args[1] === "list";
-  const addition = context.kind === "native" && args.includes("worktree") && args.includes("add");
   const run = async () => (await runContextCommand(context, "git", args, {
-    cwd, timeoutMs, ...(listing || addition ? { env: WORKTREE_LIST_ENV } : {}),
+    cwd, timeoutMs, ...(listing ? { env: WORKTREE_LIST_ENV } : {}),
   })).stdout;
   return listing ? readWorktreeList(cwd, run) : run();
 }

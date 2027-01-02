@@ -20835,7 +20835,8 @@ export class SessionManager {
           privateValues: [source.agentSessionId, source.repoPath, source.worktreePath, ...Object.values(source.env),
             ...Object.values(source.forkPoints ?? {}).map((checkpoint) => checkpoint.agentTurnId)].filter((value): value is string => typeof value === "string" && value.length > 0),
         });
-        const worktreeOptions = { context: source.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash };
+        const worktreeOptions = { context: source.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash,
+          refDeletionLocks: this.refDeletionLocks };
         const baseCommit = inPlace ? await worktreeHead(source.repoPath, worktreeOptions).catch(() => {
           throw new Error("Handoff needs a Git repository with at least one readable commit.");
         }) : point?.baseCommit;
@@ -20874,6 +20875,7 @@ export class SessionManager {
           baseRef: baseCommit,
           baseCommit,
           source: "legacy",
+          ...(worktree.branchPreexisted ? { branchPreexisted: true } : {}),
         };
         target.worktrees = [targetWorktree];
         this.createForkTarget(target);
@@ -20881,7 +20883,7 @@ export class SessionManager {
           handoff: { sourceAgent: source.agentId ?? source.driver, destinationAgent: handoff.agent.id, disclosure: handoffDraft.disclosure } }, now);
         const setup = await this.prepareWorktreeSetup(target, targetWorktree, undefined, sourceSessionId, true);
         if (setup === "cancelled") throw new Error("worktree setup was canceled");
-        if (setup === "none") {
+        if (setup === "none" && !worktree.branchPreexisted) {
           target.worktrees = undefined;
           this.store.patchMeta(targetSessionId, { worktrees: undefined });
         }
@@ -21000,7 +21002,8 @@ export class SessionManager {
       }
       // Preserve the source worktree's commit base as well as its exact post-turn files. The new
       // thread gets the target cwd at fork time so it never resumes against the source worktree.
-      const worktreeOptions = { context: source.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash };
+      const worktreeOptions = { context: source.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash,
+        refDeletionLocks: this.refDeletionLocks };
       const baseRef = point.baseCommit ?? (await worktreeHead(source.worktreePath, worktreeOptions));
       worktree = await createWorktreeFromTree(source.repoPath, targetSessionId, point.tree, baseRef, worktreeOptions);
       // Fork refs are anchored before the target session row exists, so their immutable ownership
@@ -21041,6 +21044,7 @@ export class SessionManager {
           baseRef,
           baseCommit: baseRef,
           source: "legacy",
+          ...(worktree.branchPreexisted ? { branchPreexisted: true } : {}),
         }],
       };
       if (source.driver === "pi") {
@@ -21224,6 +21228,7 @@ export class SessionManager {
           baseRef,
           baseCommit: baseRef,
           source: "legacy",
+          ...(worktree.branchPreexisted ? { branchPreexisted: true } : {}),
         }],
         // Hooks and descendant markers are identities of the source worktree, not conversation
         // history. The fork snapshots its own trusted config and creates its own process boundary.
@@ -21325,7 +21330,7 @@ export class SessionManager {
       const targetWorktree = this.attributedWorktreeForPath(target, worktree.path)!;
       const setup = await this.prepareWorktreeSetup(target, targetWorktree, undefined, sourceSessionId, true);
       if (setup === "cancelled") throw new Error("worktree setup was canceled");
-      if (setup === "none") {
+      if (setup === "none" && !worktree.branchPreexisted) {
         target.worktrees = undefined;
         this.store.patchMeta(targetSessionId, { worktrees: undefined });
       }
@@ -21389,6 +21394,7 @@ export class SessionManager {
           };
         }
         try {
+          if (worktree.branchPreexisted) cleanup.preserveBranch = true;
           cleanup.checkpointGenerationDisposable = true;
           await this.journalLaunchRollback(cleanup);
         } catch (cleanupErr) {

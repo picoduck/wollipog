@@ -148,9 +148,8 @@ function treeContainsSubmodules(lsTreeZ: string): boolean {
 
 async function gitNative(cwd: string, args: string[], timeoutMs = 30_000, signal?: AbortSignal): Promise<string> {
   const listing = args[0] === "worktree" && args[1] === "list";
-  const addition = args.includes("worktree") && args.includes("add");
   const run = async () => (await runContextCommand(NATIVE_CONTEXT, "git", args, {
-    cwd, timeoutMs, ...(signal ? { signal } : {}), ...(listing || addition ? { env: WORKTREE_LIST_ENV } : {}),
+    cwd, timeoutMs, ...(signal ? { signal } : {}), ...(listing ? { env: WORKTREE_LIST_ENV } : {}),
   })).stdout;
   return listing ? readWorktreeList(cwd, run) : run();
 }
