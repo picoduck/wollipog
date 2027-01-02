@@ -1251,6 +1251,10 @@ export function InboxView({
       pendingSurfaceEffectRef.current = null;
       if (expanded) {
         if (focusComposerSessionId !== surfaceSessionId && !attentionTarget && viewRef.current) {
+          // A shell control can receive focus while the reader is opening. Its landing frame
+          // belongs to this surface, not to the phone top bar or navigation rail.
+          const active = document.activeElement;
+          if (active && active !== document.body && active.isConnected && !viewRef.current.contains(active)) return;
           sessionReadingTarget(viewRef.current)?.focus();
         }
       } else if (shouldRestoreInboxScroll(pending.previous, expanded)) {

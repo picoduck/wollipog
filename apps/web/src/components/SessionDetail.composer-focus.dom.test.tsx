@@ -565,6 +565,24 @@ test("Session Detail schedules its initial reader and composer focus before eith
   });
 });
 
+test("the initial reader frame preserves a shell control focused while the session loads", async () => {
+  await withCapturedAnimationFrames(domWindow, async (frames) => {
+    const fixture = await mountFixture(deferred<ComposerDraft | null>(), { composerFocusIntent: null });
+    const toggle = document.createElement("button");
+    toggle.textContent = "Side Panel";
+    document.body.append(toggle);
+    try {
+      assert.ok(frames.pending() > 0);
+      toggle.focus();
+      await act(async () => { frames.flush(); });
+      assert.equal(document.activeElement, toggle);
+    } finally {
+      toggle.remove();
+      await unmountFixture(fixture);
+    }
+  });
+});
+
 test("a collapsed phone composer retries focus on the following captured frame", async () => {
   const priorMatchMedia = domWindow.matchMedia;
   domWindow.matchMedia = ((query: string) => ({
