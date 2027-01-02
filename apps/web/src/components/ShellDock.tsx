@@ -230,9 +230,9 @@ export function ShellDock({
           )}
           <TerminalNewTab
             id={`${tabsetId}-new`}
-            kinds={host.newTabKinds}
             busy={busy}
             disabledReason={host.offlineReason}
+            onOpen={host.newShell}
           />
           <TerminalMoreActions
             id={`${tabsetId}-more`}

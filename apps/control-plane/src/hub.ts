@@ -1385,7 +1385,6 @@ export class Hub {
         createProjectLocations: true,
         idempotentProjectCreation: true,
         accessScopeManagement: true,
-        nativeTuiLaunch: true,
         stopBeforeArchive: true,
         stopFailureRecovery: true,
         unarchiveAndRestart: true,

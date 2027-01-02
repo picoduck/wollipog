@@ -1,6 +1,5 @@
-import type { AgentContext, ProviderHomeLaunchRefusalView, ShellOpenMessage, ShellOpenResultMessage } from "@wollipog/protocol";
+import { NATIVE_TUI_REMOVED_REASON, type AgentContext, type ShellOpenMessage, type ShellOpenResultMessage } from "@wollipog/protocol";
 import type { SessionMeta } from "./session-store.js";
-import type { AgentTuiProviderHome, ShellProcessLaunch } from "./shell-manager.js";
 
 export type ShellOpenTarget =
   | { root: string; context: AgentContext; meta: SessionMeta }
@@ -17,155 +16,56 @@ export interface ShellCleanupBoundary {
 }
 
 export interface ShellOpenCommandDependencies {
-  waitForSessionStart(sessionId: string): Promise<boolean | null>;
-  registerPending(shellId: string): void;
-  unregisterPending(shellId: string): void;
   consumeCancellation(shellId: string): boolean;
-  sessionCanOpen(sessionId: string): boolean;
   resolveTarget(sessionId: string): ShellOpenTarget | Promise<ShellOpenTarget>;
   /** The reason a target is unusable, or null when it can be opened. */
   targetError(target: ShellOpenTarget): string | null;
   resolveCleanupBoundary(sessionId: string, worktreePath: string | null): ShellCleanupBoundary;
-  launchEpoch(sessionId: string): number;
-  resolveAgentTuiLaunch(meta: SessionMeta, assertCurrent: () => Promise<void>): ShellProcessLaunch | null | Promise<ShellProcessLaunch | null>;
-  /** Spawn the shell. A launch's `providerHome` is owned by the opened shell once this returns
-   * (its ended callback settles it); when this throws, no TUI process was started. */
-  open(
-    message: ShellOpenMessage,
-    target: ShellOpenLaunchTarget,
-    launch: ShellProcessLaunch | undefined,
-    cleanupBoundary: ShellCleanupBoundary,
-  ): { pty: boolean };
+  open(message: ShellOpenMessage, target: ShellOpenLaunchTarget, cleanupBoundary: ShellCleanupBoundary): { pty: boolean };
   send(result: ShellOpenResultMessage): void;
   errorText(error: unknown): string;
-  /** The typed refusal of an Agent TUI open its provider-HOME lease refused (#3338), mapped as a
-   * refused session launch is, or undefined for any other failure or a peer too old to read it. */
-  providerHomeRefusal?(error: unknown, meta: SessionMeta): ProviderHomeLaunchRefusalView | undefined;
 }
 
-/** Coordinate a shell open without letting an initial Agent TUI outrun its session start.
- * Ordinary interactive shells intentionally bypass the start fence so manual attachment keeps
- * the legacy v58 behavior. Cancellation is checked on both sides of asynchronous preparation and at
- * the synchronous spawn boundary. */
+/** Open a session's shell. Cancellation is checked before the target is resolved and again at the
+ * synchronous spawn boundary. */
 export async function handleShellOpenCommand(
   message: ShellOpenMessage,
   dependencies: ShellOpenCommandDependencies,
 ): Promise<void> {
-  const fail = (error: string, providerHomeRefusal?: ProviderHomeLaunchRefusalView) => dependencies.send({
+  const fail = (error: string) => dependencies.send({
     type: "shell_open_result",
     requestId: message.requestId,
     ok: false,
     error,
-    ...(providerHomeRefusal ? { providerHomeRefusal } : {}),
   });
 
-  const registered = message.kind === "agent_tui";
-  if (registered) dependencies.registerPending(message.shellId);
+  // Only an older control plane still asks for one. Opening a plain shell instead would put the
+  // person somewhere they did not choose.
+  if (message.kind === "agent_tui") {
+    fail(NATIVE_TUI_REMOVED_REASON);
+    return;
+  }
+  if (dependencies.consumeCancellation(message.shellId)) {
+    fail("shell open was canceled");
+    return;
+  }
+
+  const target = await dependencies.resolveTarget(message.sessionId);
+  const unusable = dependencies.targetError(target);
+  if (unusable || !target || target === "pending" || "invalid" in target) {
+    fail(unusable ?? "unknown session");
+    return;
+  }
+
   try {
-    if (dependencies.consumeCancellation(message.shellId)) {
-      fail("shell open was canceled");
-      return;
-    }
-
-    if (message.kind === "agent_tui") {
-      if (!dependencies.sessionCanOpen(message.sessionId)) {
-        fail("session is being deleted");
-        return;
-      }
-      if (message.fenceStart === true) {
-        const started = await dependencies.waitForSessionStart(message.sessionId);
-        if (started !== true) {
-          fail("session launch failed or was canceled");
-          return;
-        }
-      }
-      if (!dependencies.sessionCanOpen(message.sessionId)) {
-        fail("session is being deleted");
-        return;
-      }
-      if (dependencies.consumeCancellation(message.shellId)) {
-        fail("shell open was canceled");
-        return;
-      }
-    }
-
-    const target = await dependencies.resolveTarget(message.sessionId);
-    const unusable = dependencies.targetError(target);
-    if (unusable || !target || target === "pending" || "invalid" in target) {
-      fail(unusable ?? "unknown session");
-      return;
-    }
-
-    // The launch's provider-HOME reference (#3238) until a TUI process owns it: any refusal between
-    // a successful preparation and a successful spawn settles it as "no TUI process started".
-    let unopenedProviderHome: AgentTuiProviderHome | undefined;
-    // Likewise the agent-control state its preparation provisioned (#1735).
-    let releaseAgentControl: (() => Promise<void>) | undefined;
-    try {
-      // Only launch-relevant fields participate: transcript ticks must not continually
-      // invalidate a slow MCP probe, but a replacement launch or workspace change must.
-      const launchIdentity = (value: ShellOpenLaunchTarget) => JSON.stringify([
-        value.root, value.context, value.meta.agentId, value.meta.driver,
-        value.meta.command, value.meta.args, value.meta.config,
-        value.meta.executionTarget, value.meta.providerCredentialScopeId, value.meta.status,
-        value.meta.orchestrator, value.meta.roleConversion,
-      ]);
-      const identity = launchIdentity(target);
-      const epoch = dependencies.launchEpoch(message.sessionId);
-      const assertOpenable = () => {
-        if (!dependencies.sessionCanOpen(message.sessionId)) throw new Error("session is being deleted");
-        if (dependencies.consumeCancellation(message.shellId)) throw new Error("shell open was canceled");
-      };
-      const assertTarget = (current: ShellOpenTarget) => {
-        // A deleted session has no target. A session changing role keeps one, and has only changed.
-        if (!current) assertOpenable();
-        if (!current || current === "pending" || "invalid" in current ||
-            launchIdentity(current) !== identity || dependencies.launchEpoch(message.sessionId) !== epoch) {
-          throw new Error("session launch or workspace changed while preparing Agent TUI; try again");
-        }
-        // Target verification itself awaits; cancellation/deletion may arrive in that window.
-        assertOpenable();
-      };
-      const assertCurrent = async () => {
-        assertOpenable();
-        assertTarget(await dependencies.resolveTarget(message.sessionId));
-      };
-      const launch = message.kind === "agent_tui"
-        ? (await dependencies.resolveAgentTuiLaunch(target.meta, assertCurrent)) ?? undefined
-        : undefined;
-      unopenedProviderHome = launch?.providerHome;
-      releaseAgentControl = launch?.releaseAgentControl;
-      if (message.kind === "agent_tui" && !launch) {
-        throw new Error("this session's agent does not expose a standalone TUI");
-      }
-      if (message.kind === "agent_tui") {
-        assertOpenable();
-        // Not `await assertCurrent()`: the check must run in the same continuation as the spawn, so
-        // that no deletion or cancellation can land between them (#1735).
-        assertTarget(await dependencies.resolveTarget(message.sessionId));
-      } else if (dependencies.consumeCancellation(message.shellId)) {
-        throw new Error("shell open was canceled");
-      }
-      const cleanupBoundary = dependencies.resolveCleanupBoundary(
-        message.sessionId,
-        target.meta.worktreePath ?? null,
-      );
-      const { pty } = dependencies.open(message, target, launch, cleanupBoundary);
-      unopenedProviderHome = undefined;
-      releaseAgentControl = undefined;
-      dependencies.send({ type: "shell_open_result", requestId: message.requestId, ok: true, pty });
-    } catch (error) {
-      const unopened = unopenedProviderHome;
-      unopenedProviderHome = undefined;
-      // Settled before the failure is reported, so a caller that saw the refusal sees the release.
-      await releaseAgentControl?.();
-      await unopened?.settle(null).catch(() => {});
-      // A busy, foreign-owned or not-granted account offers the same recovery as the session (#3338).
-      fail(dependencies.errorText(error), message.kind === "agent_tui"
-        ? dependencies.providerHomeRefusal?.(error, target.meta)
-        : undefined);
-    }
-  } finally {
-    if (registered) dependencies.unregisterPending(message.shellId);
+    if (dependencies.consumeCancellation(message.shellId)) throw new Error("shell open was canceled");
+    const cleanupBoundary = dependencies.resolveCleanupBoundary(
+      message.sessionId,
+      target.meta.worktreePath ?? null,
+    );
+    const { pty } = dependencies.open(message, target, cleanupBoundary);
+    dependencies.send({ type: "shell_open_result", requestId: message.requestId, ok: true, pty });
+  } catch (error) {
+    fail(dependencies.errorText(error));
   }
 }

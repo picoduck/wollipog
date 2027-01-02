@@ -159,7 +159,7 @@ for (const [width, height, theme] of [[1440, 900, "dark"], [390, 844, "light"], 
       if (width === 360) await capture(page, "unavailable");
     });
     test("campaign launch shows both access summaries", async ({ page }) => {
-      await page.goto("/new-session-choices-e2e.html?policy=1&role=1&nativeTui=1&oneAccount=1&theme=" + theme);
+      await page.goto("/new-session-choices-e2e.html?policy=1&role=1&oneAccount=1&theme=" + theme);
       const dialog = page.getByRole("dialog", { name: "New Session" });
       const head = dialog.getByRole("button", { name: "Options", exact: true });
       if ((await head.getAttribute("aria-expanded")) !== "true") await head.click();

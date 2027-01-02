@@ -624,7 +624,7 @@ test("provider fork preserves exact post-turn files, commit base, and target cwd
           "const { spawn } = require('node:child_process');",
           "const { writeFileSync } = require('node:fs');",
           "const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });",
-          "writeFileSync(process.argv[1], String(child.pid) + '\\n');",
+          "writeFileSync(process.argv[2], String(child.pid) + '\\n');",
           "child.unref();",
           "setInterval(() => {}, 1000);",
         ].join(" ");
@@ -632,11 +632,11 @@ test("provider fork preserves exact post-turn files, commit base, and target cwd
         assert.equal(cleanupBoundary.cleanupOwnsDescendants, true,
           "implicit legacy attribution owns shell descendants");
         assert.ok(cleanupBoundary.cleanupDescendantMarker);
-        shellManager.open("fork-shell", target.sessionId, target.worktreePath!, { kind: "native" }, undefined, {
-          kind: "shell",
-          launch: { command: process.execPath, args: ["-e", childSource, pidFile] },
-          ...cleanupBoundary,
-        });
+        const childScript = join(storeRoot, "fork-shell-descendant.cjs");
+        writeFileSync(childScript, childSource);
+        shellManager.open("fork-shell", target.sessionId, target.worktreePath!, { kind: "native" }, undefined,
+          cleanupBoundary);
+        assert.ok(shellManager.input("fork-shell", `'${process.execPath}' '${childScript}' '${pidFile}'\n`));
         detachedIdentity = await waitForLiveProcessPidFile(pidFile);
         assert.ok(detachedIdentity, "fork shell did not publish a live descendant PID");
         assert.equal(shellManager.snapshots().find((shell) => shell.shellId === "fork-shell")?.status, "running",

@@ -1,6 +1,6 @@
 import { performance } from "node:perf_hooks";
 
-export type GuardPhase = "fixture" | "version" | "inventory" | "cli-exec" | "cli-tui" | "app-server";
+export type GuardPhase = "fixture" | "version" | "inventory" | "cli-exec" | "app-server";
 let sequence = 0;
 
 /** Only fixture-owned labels and timings enter reports, never provider output or exceptions. */

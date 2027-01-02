@@ -4,7 +4,7 @@ Reviewer admission uses static installation trust, available tools and the nativ
 It never reads writer records, session statuses, worktree leases or launch generations. Existing
 records under `unprotected-agent-writers` are ignored for admission after upgrade, including
 legacy, malformed, previous-runner and uncertain records. No manual cleanup is required after a
-runner restart or host reboot. Running Orchestrators, Agent TUIs and unsandboxed sessions do not
+runner restart or host reboot. Running Orchestrators and unsandboxed sessions do not
 change admission. Unsandboxed processes already have host-user access to the runner itself.
 
 Every native bubblewrap and Seatbelt launch protects configured Codex package trees and the

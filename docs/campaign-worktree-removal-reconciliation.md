@@ -41,7 +41,7 @@ runner-owned process markers follow the existing cleanup finalization path.
 For an unselected inventory row, reconciliation leaves the session's selected location alone.
 For a selected row, retiring inventory and clearing selection atomically records the existing
 durable worktree-recovery hold with the previous path and branch. Restart, provider launch,
-Files, shells, and Native TUI root resolution must refuse a recovery hold with no selection.
+Files and shell root resolution must refuse a recovery hold with no selection.
 They never fall back to the primary checkout or silently recreate a checkout. Selecting or
 creating a verified replacement worktree clears the hold through the ordinary selection flow.
 This hold concerns a future resume; it does not make an archived, verified child's absent

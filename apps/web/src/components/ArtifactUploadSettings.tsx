@@ -124,7 +124,6 @@ function ArtifactUploadSettingsEditor() {
           <div className="disclosure-body">
             <p>Saved for your sessions on this instance. Applies when sessions launch or resume; live sessions keep their current instructions until then.</p>
             <p>Explicit task and project hosting requirements take priority.</p>
-            <p>Native TUI sessions do not receive this guidance automatically; use explicit task instructions or the opt-in using-wollipog skill.</p>
           </div>
         </details>
       )}

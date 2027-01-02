@@ -9,8 +9,8 @@ import { dialogMotionSettled } from "./dialog-motion.js";
  */
 
 const PAGE = "/new-session-choices-e2e.html?defaults=orchestrator&policy=1";
-/** Normal saved defaults on a current control plane, which takes the role and launches Native TUI. */
-const PLAIN = "/new-session-choices-e2e.html?policy=1&role=1&nativeTui=1";
+/** Normal saved defaults on a current control plane, which takes the role. */
+const PLAIN = "/new-session-choices-e2e.html?policy=1&role=1";
 
 async function openNewSession(page: Page, query = PAGE, openOptions = true): Promise<Locator> {
   await page.goto(query);
@@ -144,8 +144,8 @@ test.describe("New Session's height with Orchestrator at 1440px (#2955)", () => 
     await expect(dialog.getByRole("button", { name: /^Account:/ })).toHaveCount(0);
     await expect(dialog.locator(".session-options-body .notice")).toHaveCount(0);
     await expect(summaryRow(dialog).locator(".orchestrator-policy-facts > span")).toHaveCount(5);
-    // Role, Harness and Working Copy keep their pills beside their text in the desktop dialog.
-    for (const name of ["Role", "Harness", "Working Copy"]) {
+    // Role and Working Copy keep their pills beside their text in the desktop dialog.
+    for (const name of ["Role", "Working Copy"]) {
       const seg = dialog.getByRole("radiogroup", { name });
       const row = seg.locator("xpath=ancestor::*[contains(concat(' ', normalize-space(@class), ' '), ' setting-row ')][1]");
       const text = (await row.locator(".setting-row-text").boundingBox())!;

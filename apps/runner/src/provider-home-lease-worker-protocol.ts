@@ -105,7 +105,7 @@ export const LEASE_WORKER_ERRORS: Record<LeaseWorkerError, string> = {
   no_reboot_proof: "Wollipog can't safely unlock this account until this machine has restarted. Save your work, restart the machine, then recover the account in Connections.",
   recovery_unconfirmed: "The provider HOME lease recovery may have been recorded but could not be confirmed. Inspect the lease again before retrying.",
   import_source_missing: "There's no Codex sign-in to copy there. Sign in to create the profile instead.",
-  import_source_held: "This sign-in is in use by a session, sign-in or Agent TUI on this Machine. Try again once it's free, or sign in instead.",
+  import_source_held: "This sign-in is in use by a session or sign-in on this Machine. Try again once it's free, or sign in instead.",
   import_source_unsafe: "Wollipog can't verify this sign-in's files: they must be private regular files and directories owned by the runner's user, without links. Sign in instead.",
   import_source_foreign: "This HOME belongs to another provider's profile, so its sign-in can't be copied. Sign in instead.",
   import_source_unsupported: "Only a Codex sign-in that uses an API key stored in auth.json can be copied. A ChatGPT sign-in, or one kept in the keyring, can't be shared safely; sign in instead.",

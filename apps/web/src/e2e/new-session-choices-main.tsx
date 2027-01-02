@@ -163,11 +163,10 @@ const antigravityAgent: RunnerView["agents"][number] | null = antigravityState ?
 
 /**
  * #2955: a current control plane and a single account, the plain state New Session's 700px budget is
- * measured in. `?role=1` takes the Orchestrator role, `?nativeTui=1` launches Native TUI, and
- * `?oneAccount=1` leaves only Work, so New Session draws no Account field.
+ * measured in. `?role=1` takes the Orchestrator role and `?oneAccount=1` leaves only Work, so New
+ * Session draws no Account field.
  */
 const currentRole = fixtureParams.get("role") === "1";
-const currentNativeTui = fixtureParams.get("nativeTui") === "1";
 const oneAccount = fixtureParams.get("oneAccount") === "1";
 
 /** `?theme=light|dark` pins the theme; without it the page keeps the app's own default. */
@@ -425,7 +424,6 @@ const snapshot: UiSnapshotMessage = {
     projects: true,
     // The saved Orchestrator default's note appears only when the control plane takes the role.
     ...(savedDefaults === "orchestrator" || currentRole ? { orchestratorRole: true } : {}),
-    ...(currentNativeTui ? { nativeTuiLaunch: true } : {}),
   },
   runners: [runner],
   boxes: [],

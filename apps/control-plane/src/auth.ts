@@ -15,7 +15,7 @@ import { delegatedImageReviewerApiRouteAllowed } from "./delegated-image-reviews
  */
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
-import { sessionRole, type SessionRole } from "@wollipog/protocol";
+import type { SessionRole } from "@wollipog/protocol";
 
 /** 256-bit URL-safe token; rides in an Authorization header or a WS `?token=` param. */
 export function newDeviceToken(): string {
@@ -63,8 +63,6 @@ export function isAuthenticatedAgentControlClaim(input: {
   credentialValid: boolean;
   claimedSessionId: unknown;
   session: { id: string; status: string; permissionMode?: string | null; role?: SessionRole } | null | undefined;
-  /** Computed from the online owning runner and its live Agent TUI registry, never request input. */
-  hasLiveOrchestratorTui?: boolean;
   /** Computed from the server's in-flight worktree-create coordinator for an already-started
    * progress-aware poll on POST /api/sessions/:id/worktrees (#4904). Never authorizes starting
    * new work or reaching any other route while `idle`. */
@@ -76,9 +74,7 @@ export function isAuthenticatedAgentControlClaim(input: {
     input.claimedSessionId.length <= 256 &&
     input.session?.id === input.claimedSessionId &&
     (["starting", "running", "input_required"].includes(input.session.status) ||
-      (input.session.status === "idle" &&
-        ((sessionRole(input.session) === "orchestrator" && input.hasLiveOrchestratorTui === true) ||
-          input.hasInFlightWorktreeCreatePoll === true)));
+      (input.session.status === "idle" && input.hasInFlightWorktreeCreatePoll === true));
 }
 
 /** Authenticate one hook sidecar with a credential independently bound to its live Claude session. */

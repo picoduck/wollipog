@@ -310,7 +310,7 @@ test("an ordinary start never replaces a review session, and nothing else opens 
   assert.equal(await h.manager.start(ordinary, "now implement it"), false);
   assert.equal(h.drivers.length, 1, "no ordinary provider launched");
   assert.equal(h.store.readMeta("s_review")?.review?.update?.state, "completed", "the review kind and outcome stand");
-  assert.equal(h.manager.sessionCanOpen("s_review"), false, "no shell, Native TUI or worktree operation opens on it");
+  assert.equal(h.manager.sessionCanOpen("s_review"), false, "no shell or worktree operation opens on it");
 });
 
 test("outcomes recorded before a session existed are re-sent at registration", (t) => {

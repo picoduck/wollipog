@@ -654,20 +654,11 @@ test("an unanswered policy-hook registration stays due for a re-send, and only i
   });
 });
 
-test("a spawn without manager hooks stops the retry; a rejectable restart or a TUI does not", () => {
+test("a spawn without manager hooks stops the retry; a rejectable restart does not", () => {
   temp((dir) => {
     const launch = spec({ sessionId: "sess_hook_resend_blocked" });
     const due = () => policyHookRegistrationsToResend(0).filter((entry) => entry.sessionId === launch.sessionId);
     provisionClaudeHooks(launch, config, () => {}, host(dir));
-    assert.equal(due().length, 1);
-
-    // A native TUI alongside the provider does not replace the hook that is still waiting.
-    provisionClaudeHooks(spec({ sessionId: launch.sessionId, config: { permissionMode: "default" } }), {
-      ...config,
-      managedWorktreeProtections: [],
-      verifyGuardLaunch: () => ({ ok: true }),
-      concurrentLaunch: true,
-    }, () => {}, host(dir));
     assert.equal(due().length, 1);
 
     // The pre-authorization `start_session` provisioning of a hook-less restart may yet be rejected,
@@ -1220,15 +1211,12 @@ test("a sandboxed launch with no verdict socket gets no guard, never a file-mode
 test("a launch that does not say how the guard answers keeps the session's verdict socket", () => temp((dir) => {
   const socket = join(dir, "sess_hook_1.guard", "sock");
   provisionGuarded(dir, {}, { enabled: false, managedWorktreeGuardSocket: socket });
-  // A native TUI provisions alongside the sandboxed provider without knowing about the sandbox. It
-  // must not rewrite the shared document into file mode, which the next sandboxed spawn reads.
-  const tui = guardedSpec();
-  provisionClaudeHooks(tui, {
+  // It must not rewrite the shared document into file mode, which the next sandboxed spawn reads.
+  provisionClaudeHooks(guardedSpec(), {
     ...config,
     enabled: false,
     managedWorktreeProtections: PROTECTIONS,
     verifyGuardLaunch: guardVerifies,
-    concurrentLaunch: true,
   }, () => {}, host(dir));
   assert.equal(managedSettingsGuardSocket(settingsOf(dir).file), socket);
 }));
@@ -1772,17 +1760,16 @@ test("a memory-held list follows the live refresh, and an invalidated one refuse
   assert.equal(prepareClaudeHookArgs(launch.args).guardActive, false);
 }));
 
-test("a concurrent launch keeps the session's memory-held guard, and a file-form one replaces it", () => temp((dir) => {
+test("a launch that names no socket keeps the session's memory-held guard, and a file-form one replaces it", () => temp((dir) => {
   provisionGuarded(dir, {}, { enabled: false, managedWorktreeGuardSocket: MEMORY_SOCKET });
-  const tui = guardedSpec();
-  provisionClaudeHooks(tui, {
+  const silent = guardedSpec();
+  provisionClaudeHooks(silent, {
     ...config,
     enabled: false,
     managedWorktreeProtections: PROTECTIONS,
     verifyGuardLaunch: guardVerifies,
-    concurrentLaunch: true,
   }, () => {}, host(dir));
-  const args = guardEntries(inlineSettings(prepareClaudeHookArgs(tui.args).args))[0]!.hooks[0]!.args;
+  const args = guardEntries(inlineSettings(prepareClaudeHookArgs(silent.args).args))[0]!.hooks[0]!.args;
   assert.equal(args[args.indexOf("--guard-socket") + 1], MEMORY_SOCKET);
 
   // A pre-authorization provisioning that does not know the worktree set carries it too.

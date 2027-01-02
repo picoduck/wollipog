@@ -1087,7 +1087,7 @@ test("New Session's Run On reaches the Full Control root through ordinary creati
   } finally { await server.close(); f.db.close(); }
 });
 
-test("a Run On or Harness choice an Orchestrator can't use refuses the Full Control launch in words and creates nothing (#2940)", async () => {
+test("a Run On choice or launch surface an Orchestrator can't use refuses the Full Control launch in words and creates nothing (#2940)", async () => {
   const offline: ExecutionTargetDefinition = { ...containerTarget, id: "runner:r:container:offline",
     environment: { ...containerTarget.environment!, id: "offline" }, available: false,
     unavailableReason: "The Tools image is not pulled." };
@@ -1096,11 +1096,11 @@ test("a Run On or Harness choice an Orchestrator can't use refuses the Full Cont
     { name: "container target", body: withSession({ executionTargetId: containerTarget.id }), status: 409,
       error: /^Full Control launch is blocked: An Orchestrator runs only on its machine's host, so Full Control can't start on a container target\. Choose a host target under Run On\.$/ },
     { name: "unavailable container target", body: withSession({ executionTargetId: offline.id }), status: 409, error: /can't start on a container target/ },
-    { name: "Native TUI", body: withSession({ launchSurface: "native_tui" }), status: 409,
-      error: /^Full Control launch is blocked: Full Control needs the Direct harness, because Native TUI doesn't track usage or show approval cards\. Choose Direct under Harness\.$/ },
+    { name: "Native TUI", body: withSession({ launchSurface: "native_tui" as "direct" }), status: 409,
+      error: /^(Full Control launch is blocked: )?Native TUI was removed from Wollipog\./ },
     { name: "unknown target", body: withSession({ executionTargetId: "runner:elsewhere:host:in_place" }), status: 400,
       error: /execution target is unknown or does not belong to the selected runner/ },
-    { name: "malformed harness", body: withSession({ launchSurface: "terminal" as "direct" }), status: 400, error: shapeError },
+    { name: "malformed launch surface", body: withSession({ launchSurface: "terminal" as "direct" }), status: 400, error: shapeError },
     // ACP session context is not a Full Control override; it is refused, never dropped.
     { name: "ACP context", body: withSession({ acpSessionContext: { additionalDirectories: ["/fixture/other"] } } as never), status: 400, error: shapeError },
   ];

@@ -467,10 +467,9 @@ function codexMcpLaunch(mcp: OrchestratorMcpLaunch): Record<string, unknown> {
  * command ran), so an Orchestrator could `git worktree remove` a child's runner-created worktree
  * unrefused. The runner-owned settings document is injected by hook provisioning, not here.
  *
- * The Codex preset still disables the `hooks` feature outright: the structured Codex launch
- * carries no guard hook (its protection is driver-side), so nothing there needs hooks on. A
- * Codex TUI, which does carry the guard, removes that flag itself once every foreign hook is
- * disabled by key and the inventory proves the runner's hook is the only enabled one. */
+ * The Codex preset still disables the `hooks` feature outright. Guard provisioning removes that
+ * flag itself once every foreign hook is disabled by key and the inventory proves the runner's
+ * hook is the only enabled one; a launch it could not prove keeps hooks off. */
 export function orchestratorLaunchArgs(
   driver: SessionLaunchSpec["driver"],
   mcp: OrchestratorMcpLaunch,

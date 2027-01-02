@@ -2,14 +2,10 @@
  * Codex's form of the managed-worktree guard (#1377), updated by #1488.
  *
  * Current trust contract (codex-cli 0.166.0, 2026-10-30): a matching trusted_hash runs the guard
- * on the real TUI, exec and app-server without a trust bypass. A foreign untrusted hook stays
- * gated; a stale hash silently skips ours. scripts/codex-guard-hook-probe.ts records both hook
- * calls and execution outcomes. Provisioning reads currentHash, trusts only our hook key, then
- * reads back enabled + trusted. TUIs prefer hash trust within the measured version range; outside
- * it or on failed read-back they may use the legacy bypass only after disabling every foreign
- * hook by key and verifying isolation. The bypass is inert on app-server, whose existing hash
- * admission remains version-independent. Failed proof never claims a guard. ADR 0012 records
- * the controls and the three residuals that remain open on the legacy TUI fallback path.
+ * on exec and app-server without a trust bypass. A foreign untrusted hook stays gated; a stale hash
+ * silently skips ours. scripts/codex-guard-hook-probe.ts records both hook calls and execution
+ * outcomes. Provisioning reads currentHash, trusts only our hook key, then reads back enabled +
+ * trusted, on every Codex version. Failed proof never claims a guard. ADR 0012 records the controls.
  *
  * The provider-side interception point survives an argv-only launch, unlike the structured
  * driver's approval-time veto. Its Claude-shaped PreToolUse payload and hookSpecificOutput deny
@@ -32,13 +28,16 @@ import {
   MANAGED_WORKTREE_GUARD_MODE,
 } from "./managed-worktree-guard.js";
 
-/** Codex drivers whose TUI launch is the interactive `codex` CLI. */
+/** Codex drivers that carry the guard hook. */
 export const CODEX_GUARD_DRIVERS: ReadonlySet<string> = new Set(["codex", "codex-app-server"]);
 
-/** Invocation-wide trust, restricted to the verified TUI fallback. Inert on app-server. */
+/** Codex's invocation-wide hook trust. Inert on app-server, so the runner never adds it and drops a
+ * caller's from a guarded launch. */
 export const CODEX_HOOK_TRUST_BYPASS_FLAG = "--dangerously-bypass-hook-trust";
 
-/** Full matrix measured at 0.155.1, 0.157.0, 0.158.0, 0.159.0, 0.159.2, 0.160.0, 0.162.1, 0.163.0, 0.164.0, 0.165.0, 0.166.0. */
+/** The releases `pnpm probe:codex-guard-hook` measured, at 0.155.1, 0.157.0, 0.158.0, 0.159.0, 0.159.2, 0.160.0, 0.162.1,
+ * 0.163.0, 0.164.0, 0.165.0 and 0.166.0. The assumption probes read it to choose and report
+ * releases; no launch depends on it. */
 export const CODEX_GUARD_TRUST_VERSION_RANGE = ">=0.155.1 <0.166.1";
 
 export function codexHookTrustVersion(userAgent: unknown): string | undefined {
@@ -86,6 +85,7 @@ export function codexArgsHaveCustomHookOrContextFlags(args: readonly string[]): 
   return false;
 }
 
+/** Whether `version` is inside `CODEX_GUARD_TRUST_VERSION_RANGE`. */
 export function codexGuardHashTrustVersionSupported(version: string | undefined): boolean {
   if (!version || !/^(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*)$/u.test(version)) return false;
   const parts = version?.split(".").map(Number);
@@ -100,12 +100,12 @@ const CODEX_CONFIG_FLAGS: ReadonlySet<string> = new Set(["-c", "--config"]);
 const CODEX_FEATURE_FLAGS: ReadonlySet<string> = new Set(["--enable", "--disable"]);
 /**
  * A profile layers `$CODEX_HOME/<name>.config.toml`, which may declare hooks, and `app-server`
- * accepts no `--profile`. The inventory below could therefore not see what the TUI would load, so
+ * accepts no `--profile`. The inventory below could therefore not see what the launch would load, so
  * a profiled launch is treated as un-enumerable rather than enumerated incorrectly.
  */
 const CODEX_PROFILE_FLAGS: ReadonlySet<string> = new Set(["-p", "--profile"]);
 /**
- * `--remote` attaches the TUI to another app-server, whose hooks are its own, and `--worktree` runs
+ * `--remote` attaches Codex to another app-server, whose hooks are its own, and `--worktree` runs
  * the session in a new Codex-made worktree; a local probe describes neither.
  */
 const CODEX_UNPROBEABLE_FLAGS: ReadonlySet<string> = new Set(["--remote", "--worktree"]);
@@ -204,14 +204,12 @@ function splitAtOptionTerminator(args: readonly string[]): { options: string[]; 
 /**
  * The argv this spawn must use. The override goes LAST, so no earlier override of the same dotted
  * path can replace it; whether it took effect is not assumed but read from the hook inventory.
- * Hash trust replaces a caller's bypass only on a proven guarded launch. Legacy TUI fallback
- * carries exactly one bypass; callers must have verified every foreign hook disabled first.
+ * Hash trust replaces a caller's bypass only on a proven guarded launch.
  */
 export function codexGuardLaunchArgs(
   args: readonly string[],
   override: string,
   trustOverride?: string,
-  mechanism: "trusted-hash" | "legacy-bypass" = "trusted-hash",
 ): string[] {
   const { options: arrived, rest } = splitAtOptionTerminator(withoutCodexGuardArgs(args, true));
   // `hooks.state` is a dotted path where the LAST `-c` replaces the whole table, so a prior
@@ -231,7 +229,6 @@ export function codexGuardLaunchArgs(
   }
   const result = [...options, "-c", override];
   if (trustOverride) result.push("-c", trustOverride);
-  if (mechanism === "legacy-bypass") result.push(CODEX_HOOK_TRUST_BYPASS_FLAG);
   return [...result, ...rest];
 }
 
@@ -278,14 +275,12 @@ export function codexGuardActiveInArgs(args: readonly string[]): boolean {
  * Whether the guard really is in this argv, read from the argv itself rather than inferred.
  *
  * It has to be the LAST `hooks.PreToolUse` override present — a later one, in any spelling,
- * replaces it. Hash trust requires its override and no bypass. A TUI fallback explicitly selects
- * legacy-bypass; the structured driver's codexGuardActiveInArgs never accepts that mechanism.
+ * replaces it. Hash trust requires its override and no bypass.
  */
 export function codexGuardArgsActive(
   args: readonly string[],
   override: string,
   trustOverride?: string,
-  mechanism: "trusted-hash" | "legacy-bypass" = "trusted-hash",
 ): boolean {
   const { options } = splitAtOptionTerminator(args);
   let last = -1;
@@ -309,9 +304,7 @@ export function codexGuardArgsActive(
     if (disablesCodexHooksFeature(options[index]!, options[index + 1]) > 0) return false;
   }
   return options[last] === override && CODEX_CONFIG_FLAGS.has(options[last - 1]!) &&
-    (mechanism === "legacy-bypass"
-      ? options.includes(CODEX_HOOK_TRUST_BYPASS_FLAG)
-      : codexGuardActiveInArgs(options));
+    codexGuardActiveInArgs(options);
 }
 
 export interface CodexHookEntry {
@@ -385,11 +378,10 @@ const CODEX_HOOK_STATE_OVERRIDE_PREFIX = "hooks.state=";
 /**
  * The `-c hooks.state=…` override that TRUSTS the runner's own hook for one invocation.
  *
- * Historically `--dangerously-bypass-hook-trust` was used on a TUI or `codex exec`, and measured
+ * `--dangerously-bypass-hook-trust` works for `codex exec`, and measured
  * on codex-cli 0.155.1 it has NO EFFECT on `codex app-server`: the same argv that fired the hook
  * and blocked under `codex exec` did nothing at all under `app-server` — no hook process, no bypass
- * warning, no error, and `hooks/list` still reporting the hook `enabled` and `untrusted`. Hash trust
- * covers all three entry points on the measured releases. Only a TUI can fall back to the bypass.
+ * warning, no error, and `hooks/list` still reporting the hook `enabled` and `untrusted`.
  *
  * The hash is Codex's own digest of the hook's definition, so it moves with the hook's command
  * string and matcher and cannot be computed here. It is read from the launch's own inventory and
@@ -414,15 +406,14 @@ export function codexGuardTrustOverride(entries: readonly CodexHookEntry[], guar
 export function codexHookTrustVerdict(
   entries: readonly CodexHookEntry[],
   guardCommand: string,
-  /** Preserve main's structured admission for a managed copy of the same guard command. */
-  allowManaged = false,
 ): CodexHookInventoryVerdict {
   const ours = entries.filter((entry) => entry.command === guardCommand);
   if (ours.length === 0) {
     return { ok: false, reason: "Codex did not install the runner's PreToolUse hook" };
   }
   const untrusted = ours.filter((entry) =>
-    entry.trustStatus !== "trusted" && !(allowManaged && entry.trustStatus === "managed"));
+    // A managed copy of the same guard command is trusted by its policy.
+    entry.trustStatus !== "trusted" && entry.trustStatus !== "managed");
   if (untrusted.length > 0) {
     return {
       ok: false,
@@ -481,7 +472,7 @@ export interface CodexHookInventoryProbe extends CodexProbeObserver {
  *
  * Every spelling Codex accepts is handled, not only the spaced one: `--disable=hooks` turns every
  * hook off and `-cVALUE` adds one, and a probe that missed either would approve a launch it never
- * saw (measured on codex-cli 0.155.1). The probe also runs where the TUI will resolve
+ * saw (measured on codex-cli 0.155.1). The probe also runs where the launch will resolve
  * project-scoped hooks, which a `-C`/`--cd` in the launch moves. A launch carrying a flag that
  * could change the inventory without being replayable (a profile) has no faithful probe and is
  * rejected here.

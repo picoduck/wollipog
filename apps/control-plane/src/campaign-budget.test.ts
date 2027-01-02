@@ -312,8 +312,6 @@ test("service launches use the exact reservation and agent reallocations preserv
     const decrease = h.svc.allocateCampaignBudget("root", { sessionId: id, costUsd: allocation.costUsd! - 1, toolCalls: allocation.toolCalls! });
     assert.equal(decrease.ok, false, "in-flight capacity cannot be recycled without settlement");
     assert.ok(h.svc.allocateCampaignBudget("root",{sessionId:id,toolCalls:allocation.toolCalls!+2}).ok,"omitting cost preserves the current reservation");
-    assert.equal(h.svc.createSession({ runnerId: "r", workspaceId: "w", agentId: "claude", launchSurface: "native_tui" },
-      undefined, undefined, false, false, false, { parentSessionId: "root" }).ok, false);
   } finally { h.db.close(); }
 });
 

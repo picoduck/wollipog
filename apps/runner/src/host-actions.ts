@@ -165,7 +165,7 @@ export interface DetachedLaunchSpec {
 }
 
 /** Build a shell-free launch. Windows editor `.cmd` shims still require cmd.exe, but every token
- * receives the same CR/LF/percent/metacharacter treatment as the real ConPTY TUI path. */
+ * receives the same CR/LF/percent/metacharacter treatment as the ConPTY shell path. */
 export function detachedLaunchSpec(
   command: string,
   args: string[],

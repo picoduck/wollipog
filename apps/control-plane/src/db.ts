@@ -334,7 +334,6 @@ import {
   type ResolveSteeringAttemptResultMessage,
   type SteerSessionMessage,
   type ShellHistoryPage,
-  type ShellKind,
   type ShellOutputChunk,
   type ShellSnapshotMessage,
   type ShellStatus,
@@ -1008,7 +1007,7 @@ CREATE TABLE IF NOT EXISTS runner_agents (
   update_assessment TEXT,
   codex_app_server TEXT,
   claude_code TEXT,
-  native_tui_accounting TEXT,
+  native_tui_accounting TEXT, -- Unused since Native TUI was removed (#5594).
   default_provider_account_id TEXT,
   provider_account_readiness TEXT,
   provider_readiness TEXT,
@@ -6821,7 +6820,7 @@ export class ControlPlaneDb {
 
   campaignBudgetAccountingError(driver: string, model?: string | null, costProtected = false): string | null {
     if (driver === "acp") return "Campaign limits cannot admit this ACP worker without verified usage accounting.";
-    if (!["claude-code", "codex-app-server"].includes(driver)) return "Campaign limits require metered managed workers; native TUI and external reviewer processes are unsupported.";
+    if (!["claude-code", "codex-app-server"].includes(driver)) return "Campaign limits require metered managed workers; external reviewer processes are unsupported.";
     if (costProtected && (!this.usageRateTable || !model || !lookupRate(this.usageRateTable, model))) {
       return `Campaign cost accounting is unavailable or unpriced for ${model ? `model ${JSON.stringify(model)}` : "the unspecified model"}; protected admission is refused.`;
     }
@@ -9895,7 +9894,6 @@ export class ControlPlaneDb {
         meta.agents,
         now,
         !runnerSupportsProtocol(protocolVersion, "runnerLocalAgentEnv"),
-        runnerSupportsProtocol(protocolVersion, "nativeTuiAccountingDiagnostics"),
         runnerSupportsProtocol(protocolVersion, "wslSafeLauncher"),
         runnerSupportsProtocol(protocolVersion, "providerSetupReadiness"),
       );
@@ -9912,7 +9910,6 @@ export class ControlPlaneDb {
     agents: AgentDefinition[],
     now: number,
     persistEnvironment: boolean,
-    persistNativeTuiAccounting: boolean,
     persistWslSafeLauncher: boolean,
     persistProviderReadiness: boolean,
   ): void {
@@ -9923,8 +9920,8 @@ export class ControlPlaneDb {
     );
     const insRa = this.stmt(
       `INSERT INTO runner_agents
-         (runner_id, agent_id, command, args, env, driver, context, capabilities, version, auth_status, available, unavailable_reason, source, installation, update_assessment, codex_app_server, claude_code, native_tui_accounting, default_provider_account_id, wsl_agent_control, acp, registry, acp_transport, provider_account_readiness, provider_readiness, provider_command_home_write_separation)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+         (runner_id, agent_id, command, args, env, driver, context, capabilities, version, auth_status, available, unavailable_reason, source, installation, update_assessment, codex_app_server, claude_code, default_provider_account_id, wsl_agent_control, acp, registry, acp_transport, provider_account_readiness, provider_readiness, provider_command_home_write_separation)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     );
     for (const a of agents) {
       upAgent.run(a.id, a.name, now);
@@ -9946,7 +9943,6 @@ export class ControlPlaneDb {
         a.update ? JSON.stringify(a.update) : null,
         a.codexAppServer ? JSON.stringify(a.codexAppServer) : null,
         a.claudeCode ? JSON.stringify(a.claudeCode) : null,
-        persistNativeTuiAccounting && a.nativeTuiAccounting ? JSON.stringify(a.nativeTuiAccounting) : null,
         a.defaultProviderAccountId ?? null,
         persistWslSafeLauncher && a.wslAgentControl?.safeLauncherProtocolVersion === 1
           ? JSON.stringify(a.wslAgentControl)
@@ -9975,7 +9971,6 @@ export class ControlPlaneDb {
         agents,
         now,
         !runnerSupportsProtocol(protocol?.protocol_version, "runnerLocalAgentEnv"),
-        runnerSupportsProtocol(protocol?.protocol_version, "nativeTuiAccountingDiagnostics"),
         runnerSupportsProtocol(protocol?.protocol_version, "wslSafeLauncher"),
         runnerSupportsProtocol(protocol?.protocol_version, "providerSetupReadiness"),
       );
@@ -17426,7 +17421,6 @@ export class ControlPlaneDb {
                   ra.installation AS installation,
                   ra.update_assessment AS update_assessment,
                   ra.codex_app_server AS codex_app_server, ra.claude_code AS claude_code,
-                  ra.native_tui_accounting AS native_tui_accounting,
                   ra.default_provider_account_id AS default_provider_account_id,
                   ra.provider_account_readiness AS provider_account_readiness,
                   ra.provider_readiness AS provider_readiness,
@@ -17454,7 +17448,6 @@ export class ControlPlaneDb {
         update_assessment: string | null;
         codex_app_server: string | null;
         claude_code: string | null;
-        native_tui_accounting: string | null;
         default_provider_account_id: string | null;
         provider_account_readiness: string | null;
         provider_readiness: string | null;
@@ -17484,7 +17477,6 @@ export class ControlPlaneDb {
       update: parseJson<AgentDefinition["update"]>(a.update_assessment) ?? undefined,
       codexAppServer: parseJson<AgentDefinition["codexAppServer"]>(a.codex_app_server) ?? undefined,
       claudeCode: parseJson<AgentDefinition["claudeCode"]>(a.claude_code) ?? undefined,
-      nativeTuiAccounting: parseJson<AgentDefinition["nativeTuiAccounting"]>(a.native_tui_accounting) ?? undefined,
       defaultProviderAccountId: a.default_provider_account_id ?? undefined,
       providerAccountReadiness: parseJson<AgentDefinition["providerAccountReadiness"]>(a.provider_account_readiness) ?? undefined,
       providerReadiness: safeProviderReadiness(parseJson(a.provider_readiness)),
@@ -30645,12 +30637,11 @@ export class ControlPlaneDb {
     name: string;
     createdAt: number;
     pty?: boolean;
-    kind?: ShellKind;
   }): ShellView {
     this.stmt(
       `INSERT INTO session_shells
        (shell_id, session_id, runner_id, name, created_at, pty, kind, status, updated_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, 'running', ?)`,
+       VALUES (?, ?, ?, ?, ?, ?, 'shell', 'running', ?)`,
     ).run(
       input.shellId,
       input.sessionId,
@@ -30658,7 +30649,6 @@ export class ControlPlaneDb {
       input.name,
       input.createdAt,
       input.pty ? 1 : 0,
-      input.kind ?? "shell",
       input.createdAt,
     );
     return this.getShell(input.shellId)!;
@@ -30681,19 +30671,6 @@ export class ControlPlaneDb {
       "SELECT * FROM session_shells WHERE session_id=? ORDER BY created_at, shell_id",
     ).all(sessionId) as unknown as Array<Record<string, unknown>>;
     return rows.map((row) => this.shellView(row));
-  }
-
-  /** Daily cost governance cannot cover provider TUIs. The organization setting route uses this
-   * bounded existence query to avoid enabling a budget that a live user-owned TUI can bypass. */
-  hasUserOwnedActiveAgentTui(organizationId: string): boolean {
-    return Boolean(this.stmt(
-      `SELECT 1
-         FROM session_shells shell
-         JOIN session_ownership owner ON owner.session_id=shell.session_id
-        WHERE owner.organization_id=? AND owner.owner_kind='user'
-          AND shell.kind='agent_tui' AND shell.status<>'exited'
-        LIMIT 1`,
-    ).get(organizationId));
   }
 
   appendShellOutput(

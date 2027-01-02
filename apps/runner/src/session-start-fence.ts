@@ -1,60 +1,18 @@
-/**
- * Tracks the runner-side materialization of a session so commands delivered immediately after
- * start_session cannot observe the transient "pending worktree" state.
- */
+/** Session starts that have not materialized their durable root yet, so machine maintenance can wait
+ * for them. */
 export class SessionStartFence {
-  private readonly starts = new Map<string, {
-    generation: number;
-    result: Promise<boolean>;
-    cancel: () => void;
-    expiry?: ReturnType<typeof setTimeout>;
-  }>();
-  private readonly generations = new Map<string, number>();
+  private readonly pending = new Map<string, Promise<boolean>>();
 
-  get busy(): boolean { return [...this.starts.values()].some(start => !start.expiry); }
+  get busy(): boolean { return this.pending.size > 0; }
 
-  constructor(private readonly retentionMs = 60_000) {}
-
-  track(sessionId: string, start: Promise<boolean>): Promise<boolean> {
-    const previous = this.starts.get(sessionId);
-    previous?.cancel();
-    if (previous?.expiry) clearTimeout(previous.expiry);
-    const generation = (this.generations.get(sessionId) ?? 0) + 1;
-    this.generations.set(sessionId, generation);
-    let cancel!: () => void;
-    const cancelled = new Promise<boolean>((resolve) => {
-      cancel = () => resolve(false);
-    });
-    const result = Promise.race([start, cancelled]).catch(() => false);
-    const record = { generation, result, cancel, expiry: undefined as ReturnType<typeof setTimeout> | undefined };
-    this.starts.set(sessionId, record);
-    const retainBoundedly = () => {
-      record.expiry = setTimeout(() => {
-        if (this.starts.get(sessionId) === record) {
-          this.starts.delete(sessionId);
-          this.generations.delete(sessionId);
-        }
-      }, this.retentionMs);
-      record.expiry.unref?.();
+  track(sessionId: string, start: Promise<boolean>): void {
+    this.pending.set(sessionId, start);
+    // A replacement start for the same session is not settled by the one it replaced.
+    const settled = () => {
+      if (this.pending.get(sessionId) === start) this.pending.delete(sessionId);
     };
-    void result.then(retainBoundedly, retainBoundedly);
-    return result;
+    void start.then(settled, settled);
   }
 
-  async wait(sessionId: string): Promise<boolean | null> {
-    const start = this.starts.get(sessionId);
-    if (!start) return null;
-    const result = await start.result;
-    if (this.starts.get(sessionId)?.generation === start.generation) {
-      if (start.expiry) clearTimeout(start.expiry);
-      this.starts.delete(sessionId);
-      this.generations.delete(sessionId);
-    }
-    return result;
-  }
-
-  /** Cancel the current generation synchronously. A waiter still consumes the retained failure. */
-  cancel(sessionId: string): void {
-    this.starts.get(sessionId)?.cancel();
-  }
+  cancel(sessionId: string): void { this.pending.delete(sessionId); }
 }

@@ -84,7 +84,6 @@ import {
   providerSupportsConversationFork,
   isOrchestratorOnlyCapabilities,
   mergeSessionCapabilities,
-  nativeTuiHasTrackedGuardrails,
   type SessionStatus,
   type AgentCapabilities,
   type AgentDefinition,
@@ -148,14 +147,6 @@ test("agent context identity ignores JSON property order", () => {
   assert.equal(agentContextKey({ kind: "wsl", distro: "Ubuntu" }),
     agentContextKey({ distro: "Ubuntu", kind: "wsl" }));
   assert.notEqual(agentContextKey({ kind: "native" }), agentContextKey({ kind: "wsl", distro: "Ubuntu" }));
-});
-
-test("Native TUI guardrail detection follows persisted positive-limit semantics", () => {
-  assert.equal(nativeTuiHasTrackedGuardrails({}), false);
-  assert.equal(nativeTuiHasTrackedGuardrails({ costBudgetUsd: 0, maxToolCalls: 0.9, costCheckpointsUsd: [] }), false);
-  assert.equal(nativeTuiHasTrackedGuardrails({ costBudgetUsd: 1 }), true);
-  assert.equal(nativeTuiHasTrackedGuardrails({ maxToolCalls: 1 }), true);
-  assert.equal(nativeTuiHasTrackedGuardrails({ costCheckpointsUsd: [0.5] }), true);
 });
 
 const DURABLE_SESSION_COMMAND_ERROR_CODES = [
@@ -523,9 +514,6 @@ test("public runner capability floors retain their recorded version boundaries",
   for (const value of ["", "Command_Sandbox_Unavailable", "unknown_code", 1, null, undefined, {}]) {
     assert.equal(isSessionLaunchFailureCode(value), false, JSON.stringify(value));
   }
-  // A v257 runner reports a refused Agent TUI open by its sentence alone (#3338).
-  assert.equal(runnerSupportsProtocol(257, "providerHomeAgentTuiRefusals"), false);
-  assert.equal(runnerSupportsProtocol(258, "providerHomeAgentTuiRefusals"), true);
   // A v255 runner never says that a session is switching worktrees (#3810).
   assert.equal(runnerSupportsProtocol(255, "worktreeSwitchStatus"), false);
   assert.equal(runnerSupportsProtocol(256, "worktreeSwitchStatus"), true);
@@ -723,8 +711,6 @@ test("public runner capability floors retain their recorded version boundaries",
   assert.equal(runnerSupportsProtocol(113, "progressAwareSessionWorktrees"), true);
   assert.equal(runnerSupportsProtocol(113, "hostAdministration"), false);
   assert.equal(runnerSupportsProtocol(114, "hostAdministration"), true);
-  assert.equal(runnerSupportsProtocol(111, "orchestratorNativeTui"), false);
-  assert.equal(runnerSupportsProtocol(112, "orchestratorNativeTui"), true);
   assert.equal(runnerSupportsProtocol(110, "machineSkillSnapshots"), false);
   assert.equal(runnerSupportsProtocol(111, "machineSkillSnapshots"), true);
   assert.equal(runnerSupportsProtocol(118, "nativeWindowsMachineSkillSnapshots"), false);
@@ -733,8 +719,6 @@ test("public runner capability floors retain their recorded version boundaries",
   assert.equal(runnerSupportsProtocol(119, "nativeWindowsSkillDeployment"), true);
   assert.equal(runnerSupportsProtocol(119, "nativeMacosMachineSkillSnapshots"), false);
   assert.equal(runnerSupportsProtocol(120, "nativeMacosMachineSkillSnapshots"), true);
-  assert.equal(runnerSupportsProtocol(120, "nativeTuiAccountingDiagnostics"), false);
-  assert.equal(runnerSupportsProtocol(121, "nativeTuiAccountingDiagnostics"), true);
   assert.equal(runnerSupportsProtocol(124, "wslMachineSkills"), false);
   assert.equal(runnerSupportsProtocol(125, "wslMachineSkills"), true);
   assert.equal(runnerSupportsProtocol(175, "targetHarnessInstallations"), false);

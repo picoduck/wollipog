@@ -19,7 +19,7 @@ import type { SessionMeta } from "./session-store.js";
 /** The runner's own network namespace, so a command can tell whether it shares the network. */
 export const RUNNER_NETWORK_NAMESPACE_ENV = "WOLLIPOG_RUNNER_NETWORK_NAMESPACE";
 /** Whether the runner's own boundary around the provider process allows the network. Absent when
- * the runner does not govern the session's commands, as in a native Agent TUI. */
+ * the runner does not govern the session's commands. */
 export const SESSION_NETWORK_ENV = "WOLLIPOG_SESSION_NETWORK";
 /** Facts about one launch. A runner can itself run inside a session, so a launch that does not set
  * them must not inherit them. */

@@ -14,7 +14,7 @@ test("no model request and timeouts remain unavailable while measured mismatch r
   assert.equal(cliProbeStatus("finished", 2, true), "unchanged");
 });
 
-test("TUI timeout resolves after bounded shutdown even when the helper never closes", async (t) => {
+test("CLI timeout resolves after bounded shutdown even when the helper never closes", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const home = mkdtempSync(join(tmpdir(), "guard-phase-test-"));
   t.after(() => rmSync(home, { recursive: true, force: true }));
@@ -24,12 +24,12 @@ test("TUI timeout resolves after bounded shutdown even when the helper never clo
   child.stdout = new EventEmitter();
   child.stderr = new EventEmitter();
   child.stdout.destroy = child.stderr.destroy = () => {};
-  const pending = runCliTurnImpl({ codexHome: home, repo: home }, [], "tui", () => child);
+  const pending = runCliTurnImpl({ codexHome: home, repo: home }, [], () => child);
   t.mock.timers.tick(90000);
-  assert.deepEqual(signals, ["SIGTERM"]);
+  assert.deepEqual(signals, ["SIGKILL"]);
   t.mock.timers.tick(5000);
   assert.match(await pending, /TIMED OUT: CLI shutdown/);
-  assert.deepEqual(signals, ["SIGTERM", "SIGKILL"]);
+  assert.deepEqual(signals, ["SIGKILL", "SIGKILL"]);
   child.emit("close", 0);
 });
 
@@ -48,6 +48,6 @@ test("guard phases record active operations and sanitize failures", async (t) =>
   assert.equal(events[1].id, events[0].id);
   assert.ok(events[1].elapsedMs >= 0);
   assert.doesNotMatch(JSON.stringify(events), /private transcript/);
-  assert.equal(await guardPhase("cli-tui", 95000, async () => "TIMED OUT"), "TIMED OUT");
+  assert.equal(await guardPhase("cli-exec", 95000, async () => "TIMED OUT"), "TIMED OUT");
   assert.equal(events.at(-1).state, "completed");
 });

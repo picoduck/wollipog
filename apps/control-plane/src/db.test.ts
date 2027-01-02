@@ -121,14 +121,6 @@ function claudeAgent(): AgentDefinition {
       replayUserMessages: true,
       auth: { status: "authenticated", method: "claude.ai", provider: "firstParty", billingSource: "subscription", subscriptionType: "max" },
     },
-    nativeTuiAccounting: {
-      status: "unavailable",
-      provider: "claude-code",
-      installedVersion: "2.1.205",
-      verification: "live-cli-contract",
-      nearestStructuredSurface: "print-mode-only",
-      missingRequirements: ["authoritative_usage_events", "stable_event_identity", "replay_watermark", "gap_detection"],
-    },
     // no capabilities -> should round-trip as undefined
   };
 }
@@ -1742,17 +1734,14 @@ test("registerRunner + getRunner round-trips driver/context/capabilities via JSO
   assert.deepEqual(claude.env, {});
   assert.equal(claude.claudeCode?.status, "ready");
   assert.equal(claude.claudeCode?.auth.billingSource, "subscription");
-  assert.equal(claude.nativeTuiAccounting?.status, "unavailable");
-  assert.deepEqual(claude.nativeTuiAccounting?.missingRequirements, [
-    "authoritative_usage_events", "stable_event_identity", "replay_watermark", "gap_detection",
-  ]);
 
-  db.registerRunner(meta(), 600, 120);
-  assert.equal(
-    db.getRunner("runner-1")?.agents.find((candidate) => candidate.id === "claude-agent")?.nativeTuiAccounting,
-    undefined,
-    "pre-v121 runners cannot publish the diagnostic",
-  );
+  // An older runner still sends its Native TUI accounting diagnostic (#5594).
+  const older = meta();
+  older.agents = older.agents.map((agent) => ({ ...agent, nativeTuiAccounting: { status: "unavailable" } }) as typeof agent);
+  db.registerRunner(older, 600, PROTOCOL_VERSION);
+  const agents = db.getRunner("runner-1")!.agents;
+  assert.equal(agents.length, 2);
+  assert.equal(agents.some((agent) => "nativeTuiAccounting" in agent), false, "the retired diagnostic is ignored");
 });
 
 test("runner runtime storage/admission diagnostics round-trip only for v32+", () => {

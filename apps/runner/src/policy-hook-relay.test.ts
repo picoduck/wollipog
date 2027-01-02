@@ -241,7 +241,7 @@ test("a circuit written into the hook state directory does not touch a relayed m
     assert.equal(prepared.circuitReprobePending, false);
     assert.deepEqual(prepared.args, before.args, "the same document, manager hooks included");
     assert.deepEqual(prepared.env, before.env);
-    // Re-provisioning (the next spawn, a restart, a TUI) is not sent down the circuit-open path.
+    // Re-provisioning (the next spawn or a restart) is not sent down the circuit-open path.
     const messages: string[] = [];
     provisionRelayed(dir, launch, [], messages);
     assert.ok(!messages.some((message) => /circuit is open/u.test(message)), messages.join("\n"));

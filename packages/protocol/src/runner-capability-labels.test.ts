@@ -21,8 +21,6 @@ const SEED_SINKS = new Map([
 const PROPER_NOUNS = new Set([
   "Antigravity", "Claude", "Codex", "Git", "GitHub", "GitLab", "Google", "Linux", "Orchestrator", "Pi", "Windows", "Wollipog", "macOS",
 ]);
-/** Multi-word names whose first word is not a proper noun on its own. */
-const PROPER_PHRASES = ["Native TUI"];
 
 function sourceFiles(directory: string): string[] {
   return readdirSync(directory).flatMap((entry) => {
@@ -35,9 +33,7 @@ function sourceFiles(directory: string): string[] {
 }
 
 function labelCasingProblem(label: string): string | null {
-  let rest = label;
-  for (const phrase of PROPER_PHRASES) rest = rest.split(phrase).join(" ");
-  for (const word of rest.split(/[^A-Za-z0-9]+/u)) {
+  for (const word of label.split(/[^A-Za-z0-9]+/u)) {
     if (!/[A-Z]/u.test(word) || PROPER_NOUNS.has(word)) continue;
     // Acronyms (TUI, ACP, MCP, WSL), including a plural "s".
     if (/^[A-Z][A-Z0-9]+s?$/u.test(word)) continue;
@@ -221,7 +217,7 @@ function scanRunnerCapabilityLabels(files: Array<{ file: string; text: string }>
 test("label casing accepts lowercase phrases, proper nouns and acronyms only", () => {
   assert.equal(labelCasingProblem("directory browsing"), null);
   assert.equal(labelCasingProblem("GitHub review reconciliation"), null);
-  assert.equal(labelCasingProblem("Orchestrator Native TUI"), null);
+  assert.equal(labelCasingProblem("Orchestrator issue scope"), null);
   assert.equal(labelCasingProblem("ACP MCP and additional-directory context"), null);
   assert.equal(labelCasingProblem("macOS machine skill adoption"), null);
   assert.match(labelCasingProblem("Directory browsing") ?? "", /"Directory"/);

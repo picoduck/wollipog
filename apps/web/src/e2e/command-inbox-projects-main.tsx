@@ -140,8 +140,6 @@ function fixtureShells(sessionId: string): ShellView[] {
   if (!shells) {
     shells = TERMINAL_SHELLS > 0
       ? Array.from({ length: TERMINAL_SHELLS }, (_, index) => fixtureShell(sessionId, index + 1))
-      : lastCreateSessionRequest?.launchSurface === "native_tui"
-      ? [{ ...fixtureShell(sessionId, 1), shellId: `agent-tui-${sessionId}`, name: "Agent TUI", kind: "agent_tui" }]
       : [];
     fixtureShellRegistry.set(sessionId, shells);
   }
@@ -178,8 +176,6 @@ const ACP_LOGOUT = FIXTURE_QUERY.get("acpLogout") === "1";
 /** `?machineName=<name>` names the fixture runner; `?remoteMachine=1` reaches it over SSH (#2277). */
 const MACHINE_NAME = FIXTURE_QUERY.get("machineName");
 const REMOTE_MACHINE = FIXTURE_QUERY.get("remoteMachine") === "1";
-/** `?createError=kept` fails New Session's request after the session was kept (#2952). */
-const CREATE_ERROR = FIXTURE_QUERY.get("createError");
 /** `?offlineMachine=1` adds an offline second machine, Build Server 02, for its locations (#2952). */
 const OFFLINE_MACHINE = FIXTURE_QUERY.get("offlineMachine") === "1";
 const HISTORY_PAGE_DELAY_MS = Number(FIXTURE_QUERY.get("historyDelay") ?? 25);
@@ -1255,7 +1251,6 @@ async function waitForGitFixture(id: string, action: GitFixtureAction): Promise<
   }
 }
 let lastCreateSessionRequest: CreateSessionRequest | null = null;
-let terminalOpenCount = 0;
 let cancelTurnCount = 0;
 let failNextCancelTurn = false;
 let deferNextCancelTurnRequest = false;
@@ -1733,7 +1728,6 @@ function snapshot(): UiSnapshotMessage {
       paginatedSessionHistory: TARGETED_READER_STREAMS,
       projects: !LEGACY_WORKSPACES && SHELL_PROJECTS_MODE !== "unsupported",
       createProjectLocations: !LEGACY_WORKSPACES,
-      nativeTuiLaunch: true,
       stopBeforeArchive: true,
       ...(UNARCHIVE_RESTART ? { unarchiveAndRestart: true } : {}),
       ...(SESSION_REMINDERS ? { sessionReminders: true } : {}),
@@ -2813,14 +2807,6 @@ const client = {
   } : {}),
   createSession: async (request: CreateSessionRequest) => {
     lastCreateSessionRequest = structuredClone(request);
-    if (CREATE_ERROR === "kept") {
-      throw new ApiError(
-        "Session session-kept was retained because the Native TUI launch outcome is unknown.",
-        504,
-        "NATIVE_TUI_LAUNCH_AMBIGUOUS",
-        { sessionId: "session-kept" },
-      );
-    }
     const created = session(
       `session-created-${model.sessions.length + 1}`,
       "Created Session",
@@ -2828,9 +2814,6 @@ const client = {
       request.workspaceId,
     );
     created.projectLocationId = request.projectLocationId ?? null;
-    if (request.launchSurface === "native_tui") {
-      created.agentCapabilities = { elicitation: { default: ["hook"] } };
-    }
     model.sessions.push(created);
     const owningProject = request.projectId
       ? model.projects.find((candidate) => candidate.id === request.projectId)
@@ -3323,12 +3306,11 @@ const client = {
       truncatedBefore: false,
     };
   },
-  openShell: async (sessionId: string, request?: { kind?: "shell" | "agent_tui" }) => {
+  openShell: async (sessionId: string) => {
     shellCalls.opens += 1;
     const shells = fixtureShells(sessionId);
     const index = shells.length + shellCalls.opens;
     const shell = fixtureShell(sessionId, index);
-    if (request?.kind === "agent_tui") Object.assign(shell, { shellId: `agent-tui-${index}`, name: "Agent TUI", kind: "agent_tui" });
     shells.push(shell);
     return { shell: structuredClone(shell) };
   },
@@ -3856,7 +3838,6 @@ declare global {
       removeProject(id: string): void;
       model(): FixtureModel;
       lastCreateSessionRequest(): CreateSessionRequest | null;
-      terminalOpenCount(): number;
       /** The shell API's calls (#2868): sizes reported per shell, input, opens and closes. */
       shellCalls(): typeof shellCalls;
       cancelTurnCount(): number;
@@ -4332,7 +4313,6 @@ window.__WOLLIPOG_PROJECT_INBOX_E2E__ = {
   },
   model: () => structuredClone(model),
   lastCreateSessionRequest: () => structuredClone(lastCreateSessionRequest),
-  terminalOpenCount: () => terminalOpenCount,
   shellCalls: () => structuredClone(shellCalls),
   cancelTurnCount: () => cancelTurnCount,
   failNextPrompt: () => {
@@ -4380,7 +4360,6 @@ function FixtureSurface() {
     shortcutPresetRef.current = preset;
   }, []);
   const openTerminal = useCallback(() => {
-    terminalOpenCount += 1;
     setTerminalSessionId(model.sessions.at(-1)?.id ?? null);
   }, []);
   useNewSessionShortcut(true, openShortcutSession);
@@ -4411,7 +4390,6 @@ function FixtureSurface() {
           <NewSessionDialog
             preset={newSession.preset}
             onClose={() => setNewSession(null)}
-            onOpenTerminal={openTerminal}
           />
         )}
       </>
@@ -4474,7 +4452,6 @@ function FixtureSurface() {
         <NewSessionDialog
           preset={newSession.preset}
           onClose={() => setNewSession(null)}
-          onOpenTerminal={openTerminal}
         />
       )}
     </>

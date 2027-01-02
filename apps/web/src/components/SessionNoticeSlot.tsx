@@ -158,9 +158,9 @@ export const PANEL_NOTICE_RANK = {
 } as const;
 
 /**
- * The terminal's own ranks (`TerminalNoticeSlot`, #2865): machine offline, a shell reconnecting, the
- * Agent TUI blocked, the Agent TUI outside tracking, output that may be incomplete, then a failed
- * action. The table lives beside the conditions that use it, in `shells-panel.ts`.
+ * The terminal's own ranks (`TerminalNoticeSlot`, #2865): machine offline, a shell reconnecting,
+ * output that may be incomplete, then a failed action. The table lives beside the conditions that
+ * use it, in `shells-panel.ts`.
  */
 export const TERMINAL_NOTICE_RANK = TERMINAL_NOTICE_RANKS;
 

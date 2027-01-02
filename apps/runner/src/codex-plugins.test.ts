@@ -12,8 +12,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { inheritProviderPlugins } from "./provider-plugins.js";
 import { inheritCodexPlugins } from "./codex-plugins.js";
-import { prepareAgentTuiLaunch } from "./agent-tui.js";
-import type { SessionMeta } from "./session-store.js";
 import { JsonRpcPeer } from "./jsonrpc.js";
 import { codexSkillsFromList } from "./drivers/codex-skill-catalog.js";
 import { CodexAppServerDriver } from "./drivers/codex-app-server.js";
@@ -161,25 +159,6 @@ test("dotted plugin IDs and nested tool policies retain their keys and account o
     "review@local.market": { enabled: true, mcp_servers: { review: { enabled_tools: ["review.diff", "review.patch"] } } },
     "other@local": { enabled: false },
   } });
-});
-
-test("native TUI inheritance runs under the home lease before guard enumeration", async (t) => {
-  const f = fixture(t);
-  let acquired = false;
-  const meta = { ...f.launch, sessionId: "plugins", driver: "codex-app-server", config: {} } as unknown as SessionMeta;
-  const launch = await prepareAgentTuiLaunch(meta, {
-    controlPlaneProtocolVersion: null,
-    acquireProviderHome() { assert.equal(existsSync(join(f.account, f.cache)), false); acquired = true; },
-    provision() {}, assertSessionNotDeleted() {}, provisionManagedWorktreeGuard: (prepared) => {
-      assert.equal(acquired, true);
-      assert.ok(existsSync(join(f.account, f.cache)));
-      assert.ok(prepared.args.includes("plugins.review@local.enabled=true"));
-      return { args: prepared.args, protections: [], guardActive: false };
-    },
-    prepareScratch: async () => f.root,
-  });
-  assert.ok(launch?.args.includes('plugins.review@local.enabled=true'));
-  assert.deepEqual(meta.args, []);
 });
 
 test("installed Codex CLI loads inherited plugins from an existing account", {

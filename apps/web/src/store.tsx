@@ -397,8 +397,6 @@ export interface State {
   projectCreationRetrySupported: boolean;
   /** False against older control planes without explicit, preflighted access-scope mutations. */
   accessScopeManagementSupported: boolean;
-  /** True only when New Session can atomically open the separate Native TUI process. */
-  nativeTuiLaunchSupported: boolean;
   /** False against older control planes that archive without first proving runtime Stop. */
   stopBeforeArchiveSupported: boolean;
   /** False against older control planes without the correlated Stop recovery route. */
@@ -1375,7 +1373,6 @@ function reducer(state: State, action: Action): State {
             projectLocationCreationSupported: msg.capabilities?.createProjectLocations === true,
             projectCreationRetrySupported: msg.capabilities?.idempotentProjectCreation === true,
             accessScopeManagementSupported: msg.capabilities?.accessScopeManagement === true,
-            nativeTuiLaunchSupported: msg.capabilities?.nativeTuiLaunch === true,
             stopBeforeArchiveSupported: msg.capabilities?.stopBeforeArchive === true,
             stopFailureRecoverySupported: msg.capabilities?.stopFailureRecovery === true,
             unarchiveAndRestartSupported: msg.capabilities?.unarchiveAndRestart === true,
@@ -1850,7 +1847,6 @@ function initialState(
     projectLocationCreationSupported: false,
     projectCreationRetrySupported: false,
     accessScopeManagementSupported: false,
-    nativeTuiLaunchSupported: false,
     stopBeforeArchiveSupported: false,
     stopFailureRecoverySupported: false,
     unarchiveAndRestartSupported: false,

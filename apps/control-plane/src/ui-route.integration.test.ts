@@ -14,6 +14,7 @@ import {
   waitForControlPlaneListeningPort,
 } from "@wollipog/test-support/control-plane-process";
 import {
+  NATIVE_TUI_REMOVED_REASON,
   PROTOCOL_VERSION,
   PROVIDER_LOGIN_START_FAILURE,
   PROVIDER_LOGIN_START_UNCERTAIN,
@@ -1469,128 +1470,65 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
   assert.equal(invalidSurface.status, 400);
   assert.match((await invalidSurface.json() as { error: string }).error, /launchSurface/);
 
-  const guardedNativeCreate = await ownerFetch("/api/sessions", {
+  // #5594: a client that predates the removal is told why, and nothing is created in its place.
+  const createBody = (launchSurface?: string) => JSON.stringify({
+    runnerId: "runner-ui-route",
+    workspaceId: "workspace-1",
+    projectId: null,
+    projectLocationId: null,
+    agentId: "agent-1",
+    useWorktree: false,
+    ...(launchSurface ? { launchSurface } : {}),
+  });
+  const create = (launchSurface?: string) => ownerFetch("/api/sessions", {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      runnerId: "runner-ui-route",
-      workspaceId: "workspace-1",
-      projectId: null,
-      projectLocationId: null,
-      agentId: "agent-1",
-      useWorktree: false,
-      launchSurface: "native_tui",
-      config: { maxToolCalls: 10 },
-    }),
+    body: createBody(launchSurface),
   });
-  assert.equal(guardedNativeCreate.status, 409);
-  assert.match((await guardedNativeCreate.json() as { error: string }).error, /Use Direct/);
+  const retiredSurface = await create("native_tui");
+  assert.equal(retiredSurface.status, 409);
+  assert.deepEqual(await retiredSurface.json(), { error: NATIVE_TUI_REMOVED_REASON });
 
-  const nativeCreate = ownerFetch("/api/sessions", {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      runnerId: "runner-ui-route",
-      workspaceId: "workspace-1",
-      projectId: null,
-      projectLocationId: null,
-      agentId: "agent-1",
-      useWorktree: false,
-      launchSurface: "native_tui",
-    }),
-  });
+  const created = await create("direct");
+  assert.equal(created.status, 201);
+  const createdSessionId = (await created.json() as { id: string }).id;
   const startRequest = await runnerInbox.take((message) => message.type === "start_session");
-  const createdSessionId = (startRequest.spec as { sessionId: string }).sessionId;
-  const shellRequest = await runnerInbox.take((message) =>
+  assert.equal((startRequest.spec as { sessionId: string }).sessionId, createdSessionId,
+    "the refused launch never reached the runner");
+
+  const openShell = (body: Record<string, unknown>) => ownerFetch(`/api/sessions/${createdSessionId}/shells`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  const retiredShell = await openShell({ kind: "agent_tui" });
+  assert.equal(retiredShell.status, 409);
+  assert.deepEqual(await retiredShell.json(), { error: NATIVE_TUI_REMOVED_REASON });
+  const plainOpen = openShell({});
+  const plainRequest = await runnerInbox.take((message) =>
     message.type === "shell_open" && message.sessionId === createdSessionId);
-  assert.equal(shellRequest.kind, "agent_tui", "start_session is observed before the initial Agent TUI open");
-  assert.equal(shellRequest.fenceStart, true, "create-time Native TUI explicitly consumes the start fence");
-  runner.send(JSON.stringify({
-    type: "shell_open_result",
-    requestId: shellRequest.requestId,
-    ok: true,
-    pty: true,
+  assert.equal(plainRequest.kind, "shell", "the refused open never reached the runner, as a shell or otherwise");
+  runner.send(JSON.stringify({ type: "shell_open_result", requestId: plainRequest.requestId, ok: true, pty: true }));
+  assert.equal((await plainOpen).status, 200);
+
+  // A runner that predates the removal reconnects with a live TUI. It is closed; its session and the
+  // session's ordinary shell are not.
+  const replay = (shellId: string, kind: "shell" | "agent_tui", status: "running" | "exited") => runner.send(JSON.stringify({
+    type: "shell_snapshot", shellId, sessionId: createdSessionId, kind, name: "Terminal", createdAt: 1, pty: true,
+    status, exitCode: status === "exited" ? 0 : null, outputStartSeq: 1, outputEndSeq: 0, outputTruncated: false, chunks: [],
   }));
-  const nativeResponse = await nativeCreate;
-  assert.equal(nativeResponse.status, 201);
-  assert.equal((await nativeResponse.json() as { id: string }).id, createdSessionId);
-  const retainedShells = await (await ownerFetch(`/api/sessions/${createdSessionId}/shells`)).json() as {
-    shells: Array<{ shellId: string; kind: string; status: string }>;
-  };
-  assert.equal(retainedShells.shells.some((shell) => shell.kind === "agent_tui" && shell.status === "running"), true);
+  replay("older-runner-exited-tui", "agent_tui", "exited");
+  replay(plainRequest.shellId as string, "shell", "running");
+  replay("older-runner-tui", "agent_tui", "running");
+  const closed = await runnerInbox.take((message) => message.type === "shell_close");
+  assert.equal(closed.shellId, "older-runner-tui", "only the live TUI is closed");
+  runner.send(JSON.stringify({ type: "shell_exit", sessionId: createdSessionId, shellId: "older-runner-tui", code: null }));
+  const shellList = await ownerFetch(`/api/sessions/${createdSessionId}/shells`);
+  assert.equal(shellList.status, 200, "a session with retained TUI rows still lists its shells");
+  assert.equal((await shellList.json() as { shells: Array<{ shellId: string; status: string }> }).shells
+    .find((shell) => shell.shellId === plainRequest.shellId)?.status, "running");
+  assert.equal((await ownerFetch(`/api/sessions/${createdSessionId}`)).status, 200);
 
-  const initialTui = retainedShells.shells.find((shell) => shell.kind === "agent_tui")!;
-  assert.equal((await ownerFetch(
-    `/api/sessions/${createdSessionId}/shells/${initialTui.shellId}`,
-    { method: "DELETE" },
-  )).status, 204);
-  // #3338: a TUI its account lease refused carries the session's typed refusal to the client, and a
-  // malformed one falls back to the runner's sentence.
-  const busyRefusal = {
-    code: "busy", provider: "claude", providerAccountId: "work", providerAccountLabel: "Work", detectedAt: 7,
-  };
-  for (const [providerHomeRefusal, expected] of [
-    [busyRefusal, busyRefusal],
-    [{ ...busyRefusal, homePath: "/private/account" }, undefined],
-  ] as const) {
-    const refusedOpen = ownerFetch(`/api/sessions/${createdSessionId}/shells`, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ kind: "agent_tui" }),
-    });
-    const refusedRequest = await runnerInbox.take((message) =>
-      message.type === "shell_open" && message.sessionId === createdSessionId &&
-      message.shellId !== initialTui.shellId);
-    runner.send(JSON.stringify({
-      type: "shell_open_result",
-      requestId: refusedRequest.requestId,
-      ok: false,
-      error: "provider home is busy",
-      providerHomeRefusal,
-    }));
-    const refused = await refusedOpen;
-    assert.equal(refused.status, 502);
-    assert.deepEqual(await refused.json(), {
-      error: "provider home is busy",
-      ...(expected ? { providerHomeRefusal: expected } : {}),
-    });
-  }
-  const manualOpen = ownerFetch(`/api/sessions/${createdSessionId}/shells`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ kind: "agent_tui" }),
-  });
-  const manualShellRequest = await runnerInbox.take((message) =>
-    message.type === "shell_open" && message.sessionId === createdSessionId &&
-    message.shellId !== initialTui.shellId);
-  assert.equal(manualShellRequest.kind, "agent_tui");
-  assert.equal(manualShellRequest.fenceStart, undefined, "manual attachment retains pre-v67 wire behavior");
-  runner.send(JSON.stringify({
-    type: "shell_open_result",
-    requestId: manualShellRequest.requestId,
-    ok: true,
-    pty: true,
-  }));
-  assert.equal((await manualOpen).status, 200);
-
-  const guardedWhileTuiRuns = await ownerFetch(`/api/sessions/${createdSessionId}/config`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ costBudgetUsd: 5 }),
-  });
-  assert.equal(guardedWhileTuiRuns.status, 409);
-  assert.match((await guardedWhileTuiRuns.json() as { error: string }).error, /not reported to Wollipog/);
-  assert.equal((await (await ownerFetch(`/api/sessions/${createdSessionId}`)).json() as {
-    session: { costBudgetUsd: number | null };
-  }).session.costBudgetUsd, null, "failed live-TUI guardrail mutation is atomic");
-
-  const guardedPrompt = await ownerFetch(`/api/sessions/${createdSessionId}/prompt`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ text: "must stay unguarded", config: { maxToolCalls: 5 } }),
-  });
-  assert.equal(guardedPrompt.status, 409);
-  assert.match((await guardedPrompt.json() as { error: string }).error, /not reported to Wollipog/);
   const malformedGuardrail = await ownerFetch(`/api/sessions/${createdSessionId}/config`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -1603,7 +1541,7 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
   }).session.costBudgetUsd, null);
   assert.equal((await (await ownerFetch(`/api/sessions/${createdSessionId}`)).json() as {
     session: { maxToolCalls: number | null };
-  }).session.maxToolCalls, null, "prompt and malformed config bypasses are both atomic");
+  }).session.maxToolCalls, null, "a malformed guardrail changes nothing");
 
   assert.deepEqual(await rejectedSocket(`${wsBase}/ui`), {
     code: 1008,
@@ -1644,7 +1582,6 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
     createProjectLocations: true,
     idempotentProjectCreation: true,
     accessScopeManagement: true,
-    nativeTuiLaunch: true,
     stopFailureRecovery: true,
     stopBeforeArchive: true,
     unarchiveAndRestart: true,

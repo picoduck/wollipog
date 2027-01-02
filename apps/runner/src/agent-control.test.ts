@@ -1289,7 +1289,7 @@ test("a launch tells its commands about their network, and a relaunch keeps no s
     const facts = () => [launch.env[RUNNER_NETWORK_NAMESPACE_ENV], launch.env[SESSION_NETWORK_ENV]];
     provisionAgentControl(launch, { ...control, commandNetwork: { namespace: "net:[1]", sessionNetwork: "deny" } }, () => {}, host);
     assert.deepEqual(facts(), ["net:[1]", "deny"]);
-    // A native Agent TUI records no session network: the session's permission mode does not govern it.
+    // A launch the session's permission mode does not govern records no session network.
     provisionAgentControl(launch, { ...control, commandNetwork: { namespace: "net:[2]" } }, () => {}, host);
     assert.deepEqual(facts(), ["net:[2]", undefined]);
     provisionAgentControl(launch, { ...control, commandNetwork: { sessionNetwork: "inherit" } }, () => {}, host);
@@ -1328,7 +1328,7 @@ test("the runner answers a command's approval question itself, from the launch i
     approval = "unknown"; // Asked each time: the next turn can differ.
     assert.deepEqual(await ask(), { commandApproval: "unknown" });
     await assert.rejects(() => ask("wrong"), /authentication failed/);
-    // A native Agent TUI replaces the launch and says nothing, so an earlier answer must not remain.
+    // A later launch that says nothing replaces the facts, so an earlier answer must not remain.
     approval = "available";
     provisionAgentControl(launch, { ...control, commandNetwork: { namespace: "net:[1]" } }, () => {}, host);
     assert.deepEqual(await ask(), { commandApproval: "unknown" });

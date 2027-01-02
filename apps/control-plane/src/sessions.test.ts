@@ -42,6 +42,7 @@ import {
   BACKGROUND_JOB_STALL_MS,
   EVENT_PAYLOAD_PREVIEW_BYTES,
   MAX_UI_SESSION_SUBSCRIPTIONS,
+  NATIVE_TUI_REMOVED_REASON,
   POLICY_HOOK_ABANDONMENT_MS,
   PROTOCOL_VERSION,
   SPAWN_APPROVAL_ABANDONMENT_MS,
@@ -888,10 +889,6 @@ test("orchestrator separates default provider execution from the negotiated stri
     assert.equal(svc.createSession({ ...request, config: { permissionMode: "orchestrator" },
       orchestrator: { execution: { strictProjectIsolation: true } } }).ok, true,
     "managed strict Claude needs the runner control channel, not dontAsk");
-    assert.match(svc.createSession({ ...request, launchSurface: "native_tui",
-      config: { permissionMode: "orchestrator" },
-      orchestrator: { execution: { strictProjectIsolation: true } } }).error ?? "", /dontAsk/,
-    "strict Native TUI still needs its static fixed-rule mode");
     agent.capabilities.permissionModes = ["default", "dontAsk", "orchestrator"];
     db.registerRunner(meta, Date.now(), RUNNER_CAPABILITY_MIN_PROTOCOL.orchestratorIssueScope - 1);
     // A launch prompt grants no issue scope at creation (#4259): the Orchestrator's checked proposal
@@ -902,14 +899,6 @@ test("orchestrator separates default provider execution from the negotiated stri
     assert.equal(outdatedScope.ok, true, outdatedScope.error);
     assert.equal(outdatedScope.data!.orchestratorPolicy!.issueNumbers, undefined, "an older runner is never silently granted an issue scope");
     assert.equal(outdatedScope.data!.orchestratorPolicy!.issueScopeSeed?.state, "owner");
-    db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
-    assert.equal(svc.createSession({ ...request, launchSurface: "native_tui",
-      config: { permissionMode: "orchestrator" } }).ok, true);
-    db.registerRunner(meta, Date.now(), 111);
-    const beforeTui = db.listSessions().length;
-    assert.equal(svc.createSession({ ...request, launchSurface: "native_tui",
-      config: { permissionMode: "orchestrator" } }).status, 409);
-    assert.equal(db.listSessions().length, beforeTui, "old runner refusal precedes materialization");
     db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
     assert.equal(svc.setConfig(created.data!.id, { permissionMode: "default" }).status, 409);
     assert.equal(svc.prompt(created.data!.id, "continue", undefined, undefined, { permissionMode: "default" }).status, 409);
@@ -960,9 +949,6 @@ test("orchestrator separates default provider execution from the negotiated stri
     }] });
     assert.equal(ordinaryAcp.ok, true,
       `the orchestration-only catalog marker preserves ordinary ACP image and provider controls: ${ordinaryAcp.error}`);
-    assert.equal(svc.createSession({ ...request, launchSurface: "native_tui",
-      config: { permissionMode: "orchestrator" } }).status, 409,
-    "ACP has no standalone TUI enforcement path");
     agent.context = { kind: "wsl", distro: "Ubuntu" };
     db.registerRunner(meta, Date.now(), PROTOCOL_VERSION);
     assert.equal(svc.createSession({ ...request, config: { permissionMode: "orchestrator" },
@@ -991,9 +977,6 @@ test("orchestrator separates default provider execution from the negotiated stri
     assert.equal(svc.createSession({ ...request, config: { permissionMode: "orchestrator" },
       orchestrator: { execution: { strictProjectIsolation: true } } }).ok, true,
       "current structured Direct WSL may use the authenticated target-local safe launcher");
-    assert.equal(svc.createSession({ ...request, launchSurface: "native_tui",
-      config: { permissionMode: "orchestrator" } }).status, 409,
-    "WSL Orchestrator Native TUI remains unavailable");
   } finally { db.close(); }
 });
 
@@ -4144,88 +4127,29 @@ test("campaign continuation failures back off finitely and stopped campaigns rej
   }
 });
 
-test("tracked guardrails and Native TUI cannot coexist across creation, inheritance, or later config", () => {
+test("a retired Native TUI launch is refused with the reason and creates nothing (#5594)", () => {
   const { db, svc, hub } = makeHarness();
   try {
     const request = { runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID };
-    for (const config of [
-      { costBudgetUsd: 5 },
-      { maxToolCalls: 12 },
-      { costCheckpointsUsd: [1, 2] },
-    ]) {
-      const before = db.listSessions().length;
-      const created = svc.createSession({ ...request, launchSurface: "native_tui", config });
-      assert.equal(created.status, 409);
-      assert.match(created.error!, /Use Direct/);
-      assert.equal(db.listSessions().length, before, "refusal precedes session materialization");
-    }
-
     const parent = svc.createSession({ ...request, config: { costBudgetUsd: 20, maxToolCalls: 40 } }).data!;
     db.updateSessionStatus(parent.id, "running", Date.now());
-    const inherited = svc.createSession({ ...request, launchSurface: "native_tui" },
-      undefined, undefined, false, false, false, { parentSessionId: parent.id });
-    assert.equal(inherited.status, 409);
-    assert.match(inherited.error!, /not reported to Wollipog/);
-    assert.equal(db.childSessionAllocations(parent.id).count, 0,
-      "a refused inherited Native TUI does not reserve child allowance");
-
-    const owner = db.localIdentityContext();
-    const userScope = {
-      organizationId: owner.organizationId,
-      owner: { kind: "user" as const, userId: owner.userId },
-    };
-    const unguarded = svc.createSession(request, undefined, userScope).data!;
-    db.createShell({ shellId: "live-tui", sessionId: unguarded.id, runnerId: RUNNER_ID,
-      name: "Agent TUI", createdAt: Date.now(), kind: "agent_tui" });
-    assert.equal(db.hasUserOwnedActiveAgentTui(db.localIdentityContext().organizationId), true);
-    for (const config of [
-      { costBudgetUsd: 5 },
-      { maxToolCalls: 12 },
-      { costCheckpointsUsd: [1, 2] },
-    ]) {
-      const updated = svc.setConfig(unguarded.id, config);
-      assert.equal(updated.status, 409);
-      assert.match(updated.error!, /Use Direct/);
-    }
-    const promptWithGuardrail = svc.prompt(unguarded.id, "must stay unguarded", [], undefined, {
-      costBudgetUsd: 6,
-    });
-    assert.equal(promptWithGuardrail.status, 409);
-    assert.match(promptWithGuardrail.error!, /Use Direct/);
-    const malformed = svc.setConfig(unguarded.id, {
-      costBudgetUsd: "7",
-    } as unknown as SessionConfig);
-    assert.equal(malformed.status, 400);
-    assert.match(malformed.error!, /finite number/);
-    const unchanged = db.getSession(unguarded.id)!;
-    assert.equal(unchanged.costBudgetUsd, null);
-    assert.equal(unchanged.maxToolCalls, null);
-    assert.equal(unchanged.costCheckpointsUsd, null);
-    assert.ok(svc.setConfig(unguarded.id, { model: "opus" }).ok,
-      "unrelated config remains available while an unguarded TUI runs");
-    assert.equal(hub.sentToRunner.some((message) => message.type === "rearm_governance"), false);
-  } finally { db.close(); }
-});
-
-test("a user daily cost budget rejects Native TUI creation before materialization", () => {
-  const { db, svc } = makeHarness();
-  try {
-    const owner = db.localIdentityContext();
-    const userScope = {
-      organizationId: owner.organizationId,
-      owner: { kind: "user" as const, userId: owner.userId },
-    };
-    db.setUsageDailyBudget(owner.organizationId, 10, Date.now());
     const before = db.listSessions().length;
-    const created = svc.createSession({
-      runnerId: RUNNER_ID,
-      workspaceId: WORKSPACE_ID,
-      agentId: AGENT_ID,
-      launchSurface: "native_tui",
-    }, undefined, userScope);
-    assert.equal(created.status, 409);
-    assert.match(created.error!, /daily cost budget/);
-    assert.equal(db.listSessions().length, before);
+    const sent = hub.sentToRunner.length;
+    for (const lineage of [undefined, { parentSessionId: parent.id }]) {
+      // An older client, or a request it saved, can still name the removed surface.
+      const refused = svc.createSession({ ...request, launchSurface: "native_tui" as "direct" },
+        undefined, undefined, false, false, false, lineage);
+      assert.equal(refused.status, 409);
+      assert.equal(refused.error, NATIVE_TUI_REMOVED_REASON);
+      assert.equal(svc.createSession({ ...request, launchSurface: "future_surface" as "direct" },
+        undefined, undefined, false, false, false, lineage).status, 400);
+    }
+    assert.equal(db.listSessions().length, before, "refusal precedes session materialization");
+    assert.equal(hub.sentToRunner.length, sent, "nothing reaches the runner");
+    assert.equal(db.childSessionAllocations(parent.id).count, 0, "a refused launch reserves no child allowance");
+    const direct = svc.createSession({ ...request, launchSurface: "direct" });
+    assert.ok(direct.ok, direct.error);
+    assert.equal(db.listSessions().length, before + 1);
   } finally { db.close(); }
 });
 
@@ -24952,10 +24876,6 @@ test("a member's daily budget covers the organization-owned sessions they launch
   assert.match(refused.error ?? "", /daily budget reached/);
   assert.ok(launch("usr_other").ok, "another member still launches");
   assert.ok(launch().ok, "a launch with no human attribution keeps today's behavior");
-  const nativeTui = svc.createSession({ runnerId: RUNNER_ID, workspaceId: WORKSPACE_ID, agentId: AGENT_ID, launchSurface: "native_tui" },
-    undefined, undefined, false, false, false, { defaultOwnerUserId: "usr_other" });
-  assert.equal(nativeTui.status, 409);
-  assert.match(nativeTui.error ?? "", /daily cost budget/, "an untracked surface cannot bypass the launcher's budget");
 });
 
 test("an automation's creator launches its sessions only while a member, and meets their allowance (#3898)", () => {
@@ -25408,12 +25328,6 @@ test("Orchestrator is an additive role independent of the provider permission mo
     );
     assert.equal(strict.status, 409);
     assert.match(strict.error ?? "", /Strict Project Isolation/, "strict isolation stays on the enforced preset");
-    const tui = svc.createSession(
-      { ...request, role: "orchestrator", launchSurface: "native_tui", config: { permissionMode: "acceptEdits" } },
-      undefined, undefined, false, false, false, human,
-    );
-    assert.equal(tui.status, 409);
-    assert.match(tui.error ?? "", /Native TUI/);
     const codexAgent = meta.agents.find((item) => item.id === CODEX_APP_AGENT_ID)!;
     const codexMode = codexAgent.capabilities?.permissionModes?.[0] ?? "on-request";
     codexAgent.capabilities = { ...codexAgent.capabilities!,

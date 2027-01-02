@@ -97,8 +97,7 @@ The runtime wait registry is deliberately ephemeral across control-plane restart
 call reports fresh observations after reconnect rather than replaying old timing. PR watches are
 durable and use the runner's existing read-only forge watcher; they confer no merge authority.
 
-Terminal inventory/open/close are management paths, including the supported Native TUI opening
-path and its existing provider-home/protocol gates. Raw terminal input, resize and output history
+Terminal inventory/open/close are management paths. Raw terminal input, resize and output history
 remain interactive workspace I/O through the authorized session terminal. Shell closure requires
 destructive confirmation and binds exact process identity, not a moving output counter.
 

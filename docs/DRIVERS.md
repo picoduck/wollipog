@@ -123,11 +123,11 @@ removes access to cloud model APIs. New checkpoint refs use
 `refs/{wollipog,mam}/owners/<full-attested-owner>/<session>/<kind>-<turn>`; persisted legacy rows and
 cleanup journals retain their exact unscoped layout until explicit offline adoption. Native provider
 mode remains the broadest compatibility default but takes an exclusive whole-HOME lease shared by
-Claude, Codex, ACP, Seatbelt, Windows Job, and Agent TUI launches. Protocol-v124 Direct WSL bwrap is
+Claude, Codex, ACP, Seatbelt, and Windows Job launches. Protocol-v124 Direct WSL bwrap is
 available only for freshly discovered Codex/Claude structured drivers in the Orchestrator preset:
 the target-local launcher pins a session-private scratch cwd and writable sources through bwrap exec,
 and a root-owned per-session state anchor plus a target-local HOME lease bounds provider state,
-scratch, and relay lifetime. Direct WSL provider mode, generic ACP, conversation fork/state adoption, and WSL Native TUI
+scratch, and relay lifetime. Direct WSL provider mode, generic ACP, and conversation fork/state adoption
 remain fail-closed. Use a supported native, container, or cloud execution target for those modes.
 
 The Orchestrator role is advertised separately from optional Strict Project Isolation. Provider-mode
@@ -147,7 +147,7 @@ access; hooks, settings sources, the built-in tool inventory, and configured MCP
 untouched. Its launch does add the runner's stdio control channel on top of a fixed rule, because
 that channel is the only place the routine-operation contract can run (see §2's per-mode table).
 `permissionMode: "orchestrator"` now names the coupled Orchestrator preset, which remains
-the only shape for Strict Project Isolation, Native TUI, ACP, and pre-v160 peers. The
+the only shape for Strict Project Isolation, ACP, and pre-v160 peers. The
 control plane refuses the independent combination on older runners instead of degrading silently.
 
 Protocol v162 extends the additive role to native Codex and Codex App Server (ADR 0009). A
@@ -231,8 +231,8 @@ exactly that case, and conflating the two made additive Pi unreachable. `withOrc
 publishes the flag, and `advertisesOrchestratorAdditiveRole()` is the single rule that session
 creation, session restart, and the New Session dialog all read; for Claude Code and Codex it falls
 back to the preset advertisement so v160–v162 runners keep working, while Pi requires the explicit
-flag. An installation offering only the additive role cannot provide Strict Project Isolation or
-Orchestrator Native TUI, which still require the preset, and the dialog blocks both with a reason. The control plane has never admitted a coupled-preset Pi
+flag. An installation offering only the additive role cannot provide Strict Project Isolation,
+which still requires the preset, and the dialog blocks it with a reason. The control plane has never admitted a coupled-preset Pi
 Orchestrator, so the additive shape is the only Pi Orchestrator there is.
 
 ACP deliberately has no additive shape. #1306 audited the provider-mode permission contract against
@@ -797,8 +797,8 @@ The lifetime policy is quiescence-aware and fail-safe:
   completed top-level request is also published live as an unaccrued `provisional` record, closed by
   the next checkpoint or republished when none can cover it, so a running or interrupted turn is not
   invisible until a result, and cost guardrails count its estimate. See `usage-cost-aggregation.md`.
-- All three lifetime controls are runner-only and are scrubbed from native, WSL, and standalone
-  TUI child environments.
+- All three lifetime controls are runner-only and are scrubbed from native and WSL
+  child environments.
 
 ### 2.3.1 Per-session policy hook transport
 
@@ -1092,10 +1092,6 @@ harmless because Claude never reaches the control channel for a command the hook
   `dontAsk` (deny) itself. There is never an unprotected native launch. "Guard active" is
   established at provisioning time and observable in the launch argv
   (`prepareClaudeHookArgs(...).guardActive`), never assumed from the presence of protections.
-- **TUI.** A native TUI launch replays the session's persisted args and never re-runs launch
-  provisioning, so it carries the guard only when a structured launch persisted the `--settings`
-  argument and the file still exists. `claude` refuses to start when `--settings` names a missing
-  file, so `agentTuiLaunch` drops such pairs.
 
 ### 2.4 Turn I/O (stdin/stdout JSONL)
 

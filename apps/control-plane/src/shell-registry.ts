@@ -6,7 +6,6 @@
 
 import type {
   ShellHistoryPage,
-  ShellKind,
   ShellOutputChunk,
   ShellSnapshotMessage,
   ShellView,
@@ -28,7 +27,6 @@ export class ShellRegistry {
     name: string;
     createdAt: number;
     pty?: boolean;
-    kind?: ShellKind;
   }): ShellView {
     return this.db.createShell(input);
   }

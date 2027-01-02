@@ -60,9 +60,9 @@ export function TerminalTool({ sessionId, onMoveToDock }: {
           <TerminalNewTab
             id={`${tabsetId}-new`}
             size="md"
-            kinds={host.newTabKinds}
             busy={busy}
             disabledReason={host.offlineReason}
+            onOpen={host.newShell}
           />
           <TerminalMoreActions
             id={`${tabsetId}-more`}

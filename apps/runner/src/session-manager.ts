@@ -275,7 +275,6 @@ import {
 import { AsyncProviderHomeLeaseRegistry, type LeaseCancellation, type LeaseProfileBinding, type ProviderHomeReference, type ProviderProfileAccessSource } from "./provider-home-lease-async.js";
 import { currentLeaseProcessEvidence, isLeaseProcessEvidence, linuxLeaseProcessProbe, proveLeaseAbandoned, providerHomeRunnerMarker, type LeaseAbandonmentProof, type LeaseProcessProbe } from "./provider-home-lease-evidence.js";
 import { providerContainmentStatus, providerContainmentUnitIdentity, selectedProviderContainmentIdentity } from "./linux-cgroup.js";
-import type { AgentTuiProviderHome } from "./shell-manager.js";
 import { providerHomeLeaseEnv, providerHomeLeaseTarget, type ProviderHomeLeaseRequest } from "./provider-home-lease.js";
 import { isolatedDiscoveryEnvironment } from "./discovery/provider-home.js";
 import { LEASE_WORKER_ERRORS, type LeaseWorkerInspection } from "./provider-home-lease-worker-protocol.js";
@@ -1275,7 +1274,7 @@ function withHookElicitation(capabilities?: AgentCapabilities): AgentCapabilitie
 
 /** Refresh a held lock well within its stale window so a long turn never looks abandoned. */
 const LOCK_REFRESH_MS = 20_000;
-/** Session and Agent TUI handles stay open as long as their session or terminal. Half of the
+/** Session handles stay open as long as their session. Half of the
  * worker's 1024-handle pool; acquisitions beyond it keep a plain reference until shutdown, as
  * before #3238. */
 const DRIVER_PROVIDER_HOME_HANDLE_BUDGET = 512;
@@ -2073,7 +2072,7 @@ export class SessionManager {
    * tree we just refused to identify is not proven to be this launch's own garbage, so start()
    * must retain it instead of force-reaping whatever now sits at that path. */
   private readonly worktreeVerificationRefusals = new Map<string, number>();
-  /** Last positive proof of a session's shells/TUI/Files root, by the identity it proved. */
+  /** Last positive proof of a session's shells/Files root, by the identity it proved. */
   private readonly verifiedWorktreeRoots = new Map<string, { identity: string; at: number }>();
   /** Proofs currently in flight, so a burst that arrives before the first finishes shares it. */
   private readonly provingWorktreeRoots = new Map<string, { identity: string; proof: Promise<string | null> }>();
@@ -2230,8 +2229,8 @@ export class SessionManager {
   }> = [];
   private readonly admissionWaitReasons = new Map<string, string>();
   private lastCapacityState = "";
-  /** Worktree preparation intentionally precedes process admission so an initial Native TUI can
-   * materialize while the provider is capacity-queued. Bound those git subprocesses separately. */
+  /** Worktree preparation intentionally precedes process admission so a shell can open
+   * while the provider is capacity-queued. Bound those git subprocesses separately. */
   private worktreePreparationLimit: number;
   private readonly worktreePreparationAdmission: BoxAdmission;
   private readonly worktreePreparations = new Set<number>();
@@ -2322,8 +2321,6 @@ export class SessionManager {
   /** The provider-HOME reference each live driver instance took at launch (see
    * settleDriverProviderHome). An instance launched past the handle budget has no entry. */
   private readonly driverProviderHomes = new Map<Driver, ProviderHomeReference>();
-  /** Agent TUI reference handles not yet settled; they share the driver handle budget. */
-  private agentTuiProviderHomeHandles = 0;
   private readonly providerAuthOperations = new Set<string>();
   /** Poll interval while an accepted Dismiss Recovery waits for its provider turn to settle. */
   authDismissalPollMs = 100;
@@ -3545,13 +3542,6 @@ export class SessionManager {
       `${notice} The provider is being stopped because its protection state could not be retired.`,
     );
     if (this.active.has(sessionId)) this.stop(sessionId);
-  }
-
-  /** Surface a runner-side fact about this session's managed-worktree guard as a visible notice,
-   * through the same channel an invalidated guard is announced on. */
-  noticeManagedWorktreeGuard(sessionId: string, notice: string): void {
-    this.log(`managed worktree guard ${boundedSessionIdForLog(sessionId)}: ${notice}`);
-    this.onDriverStderr(sessionId, notice);
   }
 
   /** Surface a runner provisioning decision in the session's event stream at launch. */
@@ -7411,51 +7401,6 @@ export class SessionManager {
     await this.replayRetainedRefReclaims();
   }
 
-  /** A standalone Agent TUI bypasses structured-driver isolation but shares provider HOME. The
-   * returned reference belongs to the caller, which settles it exactly once: with the TUI's tree
-   * proof once the TUI has ended, or with no TUI process when the launch never opened (#3238).
-   * Null when nothing was acquired as a handle: no lease registry, a launch that needs no lease, or
-   * one past the handle budget, which keeps a plain reference until shutdown instead. */
-  async acquireAgentTuiProviderHome(meta: SessionMeta): Promise<AgentTuiProviderHome | null> {
-    const epoch = this.agentTuiLaunchEpoch(meta.sessionId);
-    const reference = await this.acquireDriverProviderHome({
-      driver: meta.driver,
-      command: meta.command,
-      context: meta.context,
-      env: providerHomeLeaseEnv(meta, this.runnerEnvironment),
-    }, { isCurrent: () => !this.shuttingDown && this.sessionCanOpen(meta.sessionId) &&
-      this.agentTuiLaunchEpoch(meta.sessionId) === epoch }, meta);
-    if (this.shuttingDown || !this.sessionCanOpen(meta.sessionId) || this.agentTuiLaunchEpoch(meta.sessionId) !== epoch) {
-      // No TUI process exists yet, so the reference this launch just took is safe to drop.
-      if (reference) await this.releaseProviderHomeReference(reference);
-      throw new Error("Agent TUI launch changed while waiting for provider-home ownership");
-    }
-    if (!reference) return null;
-    // Counted against the same handle budget as driver instances until it settles: a TUI can stay
-    // open for as long as a session does.
-    this.agentTuiProviderHomeHandles++;
-    let unprovable = false;
-    const processes: Promise<boolean>[] = [];
-    let settled = false;
-    return {
-      markUnprovable: () => { unprovable = true; },
-      onProcess: (proof) => { processes.push(proof); },
-      settle: async (tuiProven) => {
-        if (settled) return;
-        settled = true;
-        this.agentTuiProviderHomeHandles--;
-        // During shutdown nothing is settled here: close() releases every reference after the
-        // global reaping proof.
-        if (this.shuttingDown) return;
-        // Every preparation probe and the TUI must prove its tree gone. A launch that started
-        // no TUI process needs only its probe proofs. Never let untracked work pass vacuously.
-        const proofs = unprovable ? [Promise.resolve(false)] :
-          [...processes, ...(tuiProven === null ? [] : [Promise.resolve(tuiProven)])];
-        await this.settleProviderProcessReference(reference, proofs);
-      },
-    };
-  }
-
   /** Launch preparation's account-HOME reference: same post-grant cancellation as skill
    * acquisition. It joins the caller's `providerHome` (see `launchPreparationProviderHome`), which
    * settles it on the preparation's proofs once the caller's work is done (#3238); it is a
@@ -7555,8 +7500,8 @@ export class SessionManager {
     }
   }
 
-  /** Acquire the provider-HOME reference for one driver instance, Agent TUI, or provider fork.
-   * Driver and TUI handles live as long as their session or terminal, so past a fixed budget an
+  /** Acquire the provider-HOME reference for one driver instance or provider fork.
+   * Driver handles live as long as their session, so past a fixed budget an
    * acquisition falls back to a reference kept until shutdown (null here), which leaves the
    * worker's bounded handle pool for transactions and probes. */
   private async acquireDriverProviderHome(
@@ -7570,7 +7515,7 @@ export class SessionManager {
     let target: ReturnType<typeof providerHomeLeaseTarget> = null;
     try { target = providerHomeLeaseTarget(request); } catch { /* refused below */ }
     const profile = session && target ? sessionProviderProfileBinding(session, target.home) : {};
-    if (this.driverProviderHomes.size + this.agentTuiProviderHomeHandles >= DRIVER_PROVIDER_HOME_HANDLE_BUDGET) {
+    if (this.driverProviderHomes.size >= DRIVER_PROVIDER_HOME_HANDLE_BUDGET) {
       await this.providerHomeLeases.acquire(request, cancellation, profile);
       return null;
     }
@@ -7640,13 +7585,13 @@ export class SessionManager {
       candidate.providerCredentialIdentityId, candidate.providerCredentialIdentityEvidence,
       candidate.worktreePath, candidate.worktreeBranch,
     ]);
-    const expected = identity(meta), epoch = this.agentTuiLaunchEpoch(meta.sessionId);
+    const expected = identity(meta), epoch = this.currentLaunchEpoch(meta.sessionId);
     const wasStopped = meta.status === "stopped";
     return () => {
       const current = this.store.readMeta(meta.sessionId);
       return !this.shuttingDown && this.sessionCanOpen(meta.sessionId) && !!current &&
         (current.status !== "stopped" || wasStopped) &&
-        this.agentTuiLaunchEpoch(meta.sessionId) === epoch && identity(current) === expected;
+        this.currentLaunchEpoch(meta.sessionId) === epoch && identity(current) === expected;
     };
   }
 
@@ -7821,7 +7766,7 @@ export class SessionManager {
   }
 
   /** Account probes are no-turn provider launches, but the provider may still mutate its effective
-   * HOME while initializing. Bind them to the same attested owner lease as sessions and TUIs. */
+   * HOME while initializing. Bind them to the same attested owner lease as sessions. */
   async prepareDiscoveryProbe(agent: AgentDefinition, env: Record<string, string>, options: { useLaunchHome?: boolean; repeated?: boolean } = {}): Promise<{ env?: Record<string, string>; settle(proofs: Promise<boolean>[]): Promise<void> }> {
     if (this.shuttingDown) throw new Error("provider-HOME ownership is unavailable");
     const context = agent.context ?? { kind: "native" as const };
@@ -10036,8 +9981,8 @@ export class SessionManager {
       return false;
     }
 
-    // Worktree setup is part of durable session materialization. It must finish before the initial
-    // Agent TUI can resolve its root, but capacity admission/provider initialization must not hold
+    // Worktree setup is part of durable session materialization. It must finish before a
+    // shell can resolve its root, but capacity admission/provider initialization must not hold
     // the control plane's bounded shell-open RPC.
     let worktree: WorktreeHandle | null = null;
     let worktreeIdentity: SessionWorktreeView | undefined;
@@ -10548,7 +10493,7 @@ export class SessionManager {
 
     // acquireAdmission makes the immediate admit-or-queue decision synchronously. Publish
     // materialization after that durable decision but before waiting for capacity or constructing
-    // a provider, so an initial Native TUI can open even while the structured driver is queued.
+    // a provider, so a shell can open even while the structured driver is queued.
     const initialPromptId = initialPrompt || initialImages?.length ? durable?.commandId ?? randomUUID() : undefined;
     const admission = this.acquireAdmission(spec.sessionId, { initialPromptId });
     reportMaterialized(true);
@@ -10615,7 +10560,7 @@ export class SessionManager {
       }
       // A verification refusal proves the opposite of ownership: the path is missing, unregistered,
       // or now holds a different branch, so it may hold work this launch never made. Materialization
-      // already opened it to the Native TUI, shells, and Files. Retain it and leave the selection
+      // already opened it to shells and Files. Retain it and leave the selection
       // pointing at it, so the reported error is about a tree the user can still inspect.
       const unverified = this.worktreeVerificationRefusals.get(spec.sessionId) === launchGeneration;
       this.worktreeVerificationRefusals.delete(spec.sessionId);
@@ -11069,8 +11014,8 @@ export class SessionManager {
       !this.isReviewSession(sessionId);
   }
 
-  /** A completed replacement must still invalidate asynchronous TUI launch preparation. */
-  agentTuiLaunchEpoch(sessionId: string): number {
+  /** A completed replacement must still invalidate asynchronous provider preparation. */
+  private currentLaunchEpoch(sessionId: string): number {
     return this.latestLaunchGenerations.get(sessionId) ?? 0;
   }
 
@@ -11779,7 +11724,7 @@ export class SessionManager {
     return actual === expected ? null : `it is now on branch ${actual} instead of ${expected}`;
   }
 
-  /** Re-prove the root a session's shells, Native TUI, and Files browser are about to use. Unlike
+  /** Re-prove the root a session's shells and Files browser are about to use. Unlike
    * the launch check this skips the Project Locations boundary — the coordinate is the session's own
    * persisted selection, already located by the create/attach that stored it — which also keeps the
    * boundary's `mkdir` off a read path that a user can trigger by opening a directory. Returns the
@@ -17433,7 +17378,7 @@ export class SessionManager {
   private readonly rolePreparations = new Map<string, { conversionId: string; promise: Promise<SessionRoleResultMessage> }>();
 
   async prepareSessionRole(command: PrepareSessionRoleMessage,
-    revokeCredentials: () => void, hasLiveNativeTui: () => boolean = () => false): Promise<SessionRoleResultMessage> {
+    revokeCredentials: () => void): Promise<SessionRoleResultMessage> {
     const running = this.rolePreparations.get(command.sessionId);
     if (running) {
       if (running.conversionId !== command.conversionId) return {
@@ -17442,7 +17387,7 @@ export class SessionManager {
       };
       return { ...await running.promise, requestId: command.requestId };
     }
-    const preparation = { conversionId: command.conversionId, promise: this.prepareSessionRoleOnce(command, revokeCredentials, hasLiveNativeTui) };
+    const preparation = { conversionId: command.conversionId, promise: this.prepareSessionRoleOnce(command, revokeCredentials) };
     this.rolePreparations.set(command.sessionId, preparation);
     try { return await preparation.promise; }
     finally { if (this.rolePreparations.get(command.sessionId) === preparation) this.rolePreparations.delete(command.sessionId); }
@@ -17450,7 +17395,7 @@ export class SessionManager {
 
   /** Park only a quiet, resumable provider. No fresh conversation, prompt, or permission change. */
   private async prepareSessionRoleOnce(command: PrepareSessionRoleMessage,
-    revokeCredentials: () => void, hasLiveNativeTui: () => boolean): Promise<SessionRoleResultMessage> {
+    revokeCredentials: () => void): Promise<SessionRoleResultMessage> {
     const { sessionId, conversionId } = command;
     const reply = (ok: boolean, error?: string, pending = (() => {
       const current = this.store.readMeta(sessionId)?.roleConversion;
@@ -17500,7 +17445,6 @@ export class SessionManager {
     if (meta.adoptedProviderState?.cleanupContext) return reply(false,
       "Managed Pi transcript cleanup is pending. Restart this session to retry cleanup before changing roles.");
     const entry = this.active.get(sessionId);
-    if (hasLiveNativeTui()) return reply(false, "Close the Native TUI before changing roles so the previous provider tools can be retired safely.");
     const resumingRetirement = prior?.state === "retiring" && prior.command.conversionId === conversionId;
     if (!resumingRetirement && this.closing.has(sessionId)) return reply(false,
       "Wait for the previous provider to finish closing before changing roles.");
@@ -24354,7 +24298,7 @@ export class SessionManager {
     }
   }
 
-  /** Release mutable provider HOME ownership only after every spawned provider/TUI process tree
+  /** Release mutable provider HOME ownership only after every spawned provider process tree
    * has been reaped. shutdownAll() merely initiates that asynchronous drain. */
   async releaseProviderHomeLeasesAfterShutdown(processTreesReaped: boolean): Promise<boolean> {
     if (!this.shuttingDown) {

@@ -94,9 +94,7 @@ import {
   type OrchestratorPolicyTab,
 } from "../orchestrator-policy.js";
 import { OrchestratorPolicyDialog, OrchestratorPolicySummary } from "./OrchestratorPolicyDialog.js";
-import { supportsAgentTui } from "../shells-panel.js";
-import { nativeTuiUnavailableReason } from "../native-tui-availability.js";
-import { BranchIcon, ComputerIcon, FolderIcon, ShieldIcon, TerminalIcon } from "./Icons.js";
+import { BranchIcon, ComputerIcon, FolderIcon, ShieldIcon } from "./Icons.js";
 import { SessionOptions, describeBoundaries, type SessionOptionsAttention } from "./SessionOptions.js";
 import { NumberRow, SegmentedRow, SelectRow, SettingRow, SettingsGroup, ValueRow } from "./ui/SettingsRows.js";
 import {
@@ -131,8 +129,7 @@ function unavailableLocationSentence(availability: ProjectLocationAvailability, 
  * A failed create request in one user sentence (§8.5, §13.2). The raw message stays behind Show
  * Details, so nothing the server says is lost.
  */
-function createFailureSentence(error: unknown, kept: boolean): string {
-  if (kept) return "Wollipog kept the session, but its terminal may not have opened.";
+function createFailureSentence(error: unknown): string {
   if (!(error instanceof ApiError)) return "Wollipog couldn't reach the server. Check your connection and try again.";
   if (error.status === 403) return "You don't have permission to start a session here.";
   return "The machine didn't start the session. Check the choices above and try again.";
@@ -144,20 +141,20 @@ function createFailureSentence(error: unknown, kept: boolean): string {
  * so they can be changed per turn.
  */
 /** The field a submit's validation problem is shown under. `form` is the rare problem no field owns. */
-type ProblemField = "project" | "location" | "machine" | "folder" | "agent" | "role" | "harness" | "mode" | "form";
+type ProblemField = "project" | "location" | "machine" | "folder" | "agent" | "role" | "mode" | "form";
 /** The control a submit problem moved focus to, which is described by the problem's error. */
 type ProblemControl =
   | "antigravity-mode"
   | "project" | "location" | "add-location" | "machine" | "folder" | "browse" | "agent" | "account"
-  | "retained-session" | "open-connections" | "role" | "defaults" | "orchestrator-retry" | "orchestrator"
-  | "harness" | "mode" | "execution-target" | "cloud-budget" | "create";
+  | "open-connections" | "role" | "defaults" | "orchestrator-retry" | "orchestrator"
+  | "mode" | "execution-target" | "cloud-budget" | "create";
 
 /**
  * The controls that live inside Options, which a submit problem opens before focusing. Role and its
  * Orchestrator policy sit above Options, always visible (#3929), so their problems never open it.
  */
 const OPTIONS_CONTROLS: ReadonlySet<ProblemControl> = new Set<ProblemControl>([
-  "defaults", "harness", "mode", "execution-target", "cloud-budget",
+  "defaults", "mode", "execution-target", "cloud-budget",
 ]);
 
 const AccountSetupDialog = lazy(() => import("./AccountSetupDialog.js").then((module) => ({ default: module.AccountSetupDialog })));
@@ -175,11 +172,9 @@ export interface NewSessionPreset {
 
 export function NewSessionDialog({
   onClose,
-  onOpenTerminal,
   preset,
 }: {
   onClose: () => void;
-  onOpenTerminal?: () => void;
   preset?: NewSessionPreset;
 }) {
   const api = useApi();
@@ -195,7 +190,6 @@ export function NewSessionDialog({
     conn,
     projectCreationRetrySupported,
     accessScopeManagementSupported,
-    nativeTuiLaunchSupported,
     orchestratorRoleSupported,
     getSession,
     loadSession,
@@ -385,7 +379,6 @@ export function NewSessionDialog({
   }, [api, instanceScope, defaultsRetry]);
   const orchestratorSettingsReady = orchestratorSettings?.api === api &&
     orchestratorSettings.scope === instanceScope && !!orchestratorSettings.view;
-  const [launchSurface, setLaunchSurface] = useState<"direct" | "native_tui">("direct");
   const [useWorktree, setUseWorktree] = useState(preset?.worktree ?? false);
   const [executionTargetId, setExecutionTargetId] = useState("");
   const [cloudBudgetUsd, setCloudBudgetUsd] = useState("");
@@ -413,7 +406,6 @@ export function NewSessionDialog({
   const [locationReport, setLocationReport] = useState<FullControlLocationReport | null>(null);
   const [childCostCheck, setChildCostCheck] = useState<{ key: string; blocker: string | null } | null>(null);
   const locationNoticesRef = useRef<HTMLDivElement | null>(null);
-  const [retainedSessionId, setRetainedSessionId] = useState<string | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const projectChoiceRef = useRef<HTMLDivElement>(null);
   // The Project control as it is when the dialog above it closes: the combobox, or on touch the
@@ -475,7 +467,6 @@ export function NewSessionDialog({
   // Sentences that describe the control a problem with no field error of its own lands on.
   const noLocationsId = `${generatedFormId}-no-locations`;
   const noMachinesId = `${generatedFormId}-no-machines`;
-  const failureSentenceId = `${generatedFormId}-failure`;
   const accountReasonId = `${generatedFormId}-account-reason`;
   const policyFailureId = `${generatedFormId}-policy-failure`;
   const selectedProjectId = projectSelection && projectSelection !== NO_PROJECT_SELECTION ? projectSelection : null;
@@ -676,7 +667,6 @@ export function NewSessionDialog({
     driver: agent?.driver ?? "acp",
     contextKind: orchestratorContext,
     hostExecutionTarget,
-    nativeTui: launchSurface === "native_tui",
     strictProjectIsolation,
     savedOrchestratorDefault,
   });
@@ -742,40 +732,8 @@ export function NewSessionDialog({
   const orchestratorOverrides = policy?.overrides ?? new Set<string>();
   const liveChildLimit = Number(policyDraft.limitText);
   const directWslRequiresSafeOrchestrator = orchestratorContext === "wsl" &&
-    launchSurface !== "native_tui" && runner?.runtime?.executionIsolation?.mode === "bwrap" &&
+    runner?.runtime?.executionIsolation?.mode === "bwrap" &&
     hostExecutionTarget;
-  const nativeTuiRunnerSupported = supportsAgentTui(agent?.driver, runner?.protocolVersion, runner?.os);
-  const nativeTuiStartFenceSupported = runnerSupportsProtocol(
-    runner?.protocolVersion,
-    "sessionStartFencedShells",
-  );
-  const nativeTuiStartFenceHint = runnerCapabilityRequirement(
-    runner?.protocolVersion,
-    "sessionStartFencedShells",
-    "initial Native TUI launch",
-  );
-  const nativeTuiHostTarget = hostExecutionTarget;
-  const orchestratorTuiSupported = runnerSupportsProtocol(runner?.protocolVersion, "orchestratorNativeTui");
-  const orchestratorTuiHostContext = !orchestrator || (agent?.context?.kind ?? "native") === "native";
-  // Availability DERIVED from the sentence that explains it, so the control and its reason cannot
-  // disagree. The hand-assembled predicate this replaces enumerated the same conditions a second
-  // time, which is how `selectedAgentOption?.disabled` came to grey the option out with no message.
-  const nativeTuiUnavailable = nativeTuiUnavailableReason({
-    launchSupported: nativeTuiLaunchSupported,
-    agentReady: !selectedAgentOption?.disabled,
-    orchestrator,
-    orchestratorTuiSupported,
-    orchestratorPresetAvailable: agentOffersOrchestratorPreset,
-    orchestratorTuiHostContext,
-    runnerSupported: nativeTuiRunnerSupported,
-    startFenceSupported: nativeTuiStartFenceSupported,
-    hostExecutionTarget: nativeTuiHostTarget,
-    orchestratorTuiRequirement: runnerCapabilityRequirement(
-      runner?.protocolVersion, "orchestratorNativeTui", "Orchestrator Native TUI",
-    ),
-    startFenceHint: nativeTuiStartFenceHint,
-  });
-  const nativeTuiSupported = nativeTuiUnavailable === undefined;
   const workspace = runner?.workspaces.find((item) => item.id === workspaceId);
   const directoryGrants = !browsedPath && (agent?.driver ?? "acp") === "acp"
     ? (workspace?.additionalDirectoryGrants ?? [])
@@ -974,10 +932,6 @@ export function NewSessionDialog({
     if (!orchestratorSupported) setRoleOverride(undefined);
   }, [orchestratorSupported]);
 
-  useEffect(() => {
-    if (launchSurface === "native_tui" && !nativeTuiSupported) setLaunchSurface("direct");
-  }, [launchSurface, nativeTuiSupported]);
-
   // A browsed path may no longer apply once the agent's context (native/WSL) changes.
   useEffect(() => {
     setBrowsedPath(null);
@@ -1005,12 +959,11 @@ export function NewSessionDialog({
   const launchSelectionValid = projectPlacementValid && !!agentId && !!selectedAgentOption && !selectedAgentOption.disabled &&
     !missingRequiredAccountChoice &&
     (!executionTarget || executionTarget.available) && cloudBudgetValid &&
-    (launchSurface !== "native_tui" || nativeTuiSupported) &&
     (defaultsReady || orchestrator) && !unsupportedSavedFullPermissions &&
     // Maximum Concurrent Children is part of the policy: under Full Control it is also the
     // campaign's concurrency, which must be at least 1, so the policy refuses 0 there.
     (!orchestrator || (orchestratorSupported && orchestratorSettingsReady && !policyProblem)) &&
-    (!directWslRequiresSafeOrchestrator || (orchestrator && orchestratorSupported)) && !retainedSessionId;
+    (!directWslRequiresSafeOrchestrator || (orchestrator && orchestratorSupported));
   const controlPreview = policyDraft.controlMode;
   const valid = launchSelectionValid;
   // Full Control starts like any Orchestrator (#2940); only the server's launch route admits it,
@@ -1046,9 +999,9 @@ export function NewSessionDialog({
     runnerId, workspaceId, browsedPath, agentId, selectedAgentOption?.disabled, providerAccountId,
     defaultsReady, harnessDefaults?.error, roleOverride, orchestrator, orchestratorSupported, controlPreview,
     unsupportedSavedFullPermissions,
-    directWslRequiresSafeOrchestrator, launchSurface, nativeTuiSupported,
+    directWslRequiresSafeOrchestrator,
     executionTargetId, executionTarget?.id, executionTarget?.available,
-    cloudBudgetUsd, cloudBudgetValid, retainedSessionId,
+    cloudBudgetUsd, cloudBudgetValid,
     policyDraft, policyProblem?.message,
     orchestratorSettingsReady, orchestratorSettings?.error,
   ]);
@@ -1093,13 +1046,11 @@ export function NewSessionDialog({
     browse: '[data-validation-target="browse"]:not(:disabled)',
     agent: '[role="combobox"][aria-label="Agent"], button[aria-label^="Agent:"]',
     account: 'button[aria-label^="Account:"]',
-    "retained-session": '[data-validation-target="retained-session"]',
     "open-connections": '[data-validation-target="open-connections"]',
     role: '.seg[aria-label="Role"] > .seg-option:not([aria-disabled="true"])',
     defaults: '[data-validation-target="defaults"]',
     "orchestrator-retry": 'button[data-validation-target="orchestrator-retry"]',
     orchestrator: 'button[data-validation-target="orchestrator-policy"]',
-    harness: '.seg[aria-label="Harness"] > .seg-option:not([aria-disabled="true"])',
     mode: '.seg[aria-label="Working Copy"] > .seg-option[aria-checked="true"]',
     "execution-target": 'button[aria-label^="Run On:"]',
     "cloud-budget": `[id="${cloudBudgetInputId}"]`,
@@ -1183,7 +1134,6 @@ export function NewSessionDialog({
       ...(orchestratorRequest ? { orchestrator: orchestratorRequest } : {}),
       workspacePath: (!projectsSupported || projectSelection === NO_PROJECT_SELECTION) ? browsedPath ?? undefined : undefined,
       acpSessionContext: additionalDirectories.length ? { additionalDirectories } : undefined,
-      ...(launchSurface === "native_tui" ? { launchSurface: "native_tui" as const } : {}),
     };
   };
   // Check possible child cost conflicts alongside the read-ahead for Location disclosures.
@@ -1232,8 +1182,7 @@ export function NewSessionDialog({
     // second submit while createSession is in flight would spawn a duplicate session.
     if (busyRef.current || childCostReason) return;
     setFieldProblem(null);
-    // A kept session's failure stays: its Open Session is the way forward.
-    if (!retainedSessionId) setRequestFailure(null);
+    setRequestFailure(null);
     // Each problem is shown under its field, and focus moves to the first of its controls that renders
     // now. That control carries `aria-invalid` where it has one, and its `aria-describedby` names the
     // error, so focusing it announces why (§8.5). A problem with no message is already explained by
@@ -1243,10 +1192,7 @@ export function NewSessionDialog({
       setFieldProblem(message ? { field, message, control } : null);
     };
     if (!valid) {
-      if (retainedSessionId) {
-        // The failure notice above the footer already says a session was kept; Open Session is next.
-        report("form", null, "retained-session");
-      } else if (online.length === 0) {
+      if (online.length === 0) {
         // No Machines Online says why; Open Connections is the way forward.
         report("form", null, "open-connections");
       } else if (projectsSupported && !projectSelection) {
@@ -1298,8 +1244,6 @@ export function NewSessionDialog({
         report("role", null, "orchestrator", "role");
       } else if (directWslRequiresSafeOrchestrator && !orchestrator) {
         report("role", "Choose Orchestrator or another execution context.", "role");
-      } else if (launchSurface === "native_tui" && !nativeTuiSupported) {
-        report("harness", "Choose an available Harness.", "harness");
       } else if (executionTarget && !executionTarget.available) {
         report("mode", "Choose an available Run On target.", "execution-target", "mode");
       } else if (!cloudBudgetValid) {
@@ -1327,7 +1271,6 @@ export function NewSessionDialog({
         loadSession(session);
       }
       navigate({ name: "session", id: session.id });
-      if (launchSurface === "native_tui") onOpenTerminal?.();
       onClose();
     } catch (e) {
       if (e instanceof FullControlLocationsToReview) {
@@ -1336,18 +1279,11 @@ export function NewSessionDialog({
         locationNoticesRef.current?.firstElementChild?.scrollIntoView?.({ block: "nearest" });
         return;
       }
-      const keptSessionId = e instanceof ApiError &&
-          (e.code === "NATIVE_TUI_LAUNCH_AMBIGUOUS" ||
-            e.code === "NATIVE_TUI_COMPENSATION_FAILED") &&
-          typeof e.details?.sessionId === "string"
-        ? e.details.sessionId
-        : null;
-      if (keptSessionId) setRetainedSessionId(keptSessionId);
       // The launch's own answer may be newer than the preview: read again, so the choice it asks for appears.
       if (e instanceof ApiError && e.code === PROVIDER_ACCOUNT_CHOICE_REQUIRED) setAccountSelectionRefresh((value) => value + 1);
       setRequestFailure({
         // Only a genuine impossibility stops Full Control, and its reason is the sentence (#2940).
-        sentence: e instanceof FullControlBlockedError ? e.message : createFailureSentence(e, keptSessionId !== null),
+        sentence: e instanceof FullControlBlockedError ? e.message : createFailureSentence(e),
         detail: e instanceof Error ? e.message : String(e),
       });
     } finally {
@@ -1621,7 +1557,6 @@ export function NewSessionDialog({
     {!(orchestrator && orchestratorSettingsReady) && problemFor("role")}
   </>;
   const optionsSummary = [
-    { key: "harness", icon: <TerminalIcon size={14} />, label: launchSurface === "native_tui" ? "Native TUI" : "Direct" },
     { key: "working-copy", icon: useWorktree ? <BranchIcon size={14} /> : <FolderIcon size={14} />, label: useWorktree ? "Worktree" : "In Place" },
     ...(runOnOffered && executionTarget ? [{ key: "run-on", icon: <ComputerIcon size={14} />, label: executionTarget.name }] : []),
     ...(!antigravityPermissionMode ? [{ key: "permissions", icon: <ShieldIcon size={14} />, label: permissionsValue }] : []),
@@ -1886,25 +1821,6 @@ export function NewSessionDialog({
           <SessionOptions open={optionsOpen} onOpenChange={setOptionsOpen} summary={optionsSummary} attention={optionsAttention}>
             <SettingsGroup>
               <SegmentedRow
-                title="Harness"
-                value={launchSurface}
-                onChange={(value) => setLaunchSurface(value === "native_tui" ? "native_tui" : "direct")}
-                block
-                describedBy={controlDescribedBy("harness")}
-                invalid={controlInvalid("harness")}
-                error={problemFor("harness")}
-                options={[
-                  { value: "direct", label: "Direct", description: "Direct gives structured chat, approval cards and usage tracking." },
-                  {
-                    value: "native_tui",
-                    label: "Native TUI",
-                    description: "Native TUI opens the provider's own terminal UI. It doesn't track usage or show approval cards, so sessions with budgets must use Direct.",
-                    disabled: !nativeTuiSupported,
-                    disabledReason: nativeTuiUnavailable,
-                  },
-                ]}
-              />
-              <SegmentedRow
                 title="Working Copy"
                 description="A worktree keeps your checkout untouched. Recommended for code changes."
                 value={useWorktree ? "worktree" : "in_place"}
@@ -2024,23 +1940,9 @@ export function NewSessionDialog({
               tone="danger"
               role="alert"
               title="Couldn't Start the Session"
-              actions={retainedSessionId ? (
-                <button
-                  type="button"
-                  className="btn sm"
-                  data-validation-target="retained-session"
-                  aria-describedby={failureSentenceId}
-                  onClick={() => {
-                    navigate({ name: "session", id: retainedSessionId });
-                    onClose();
-                  }}
-                >
-                  Open Session
-                </button>
-              ) : undefined}
-              details={requestFailure ? <code>{requestFailure.detail}</code> : undefined}
+              details={<code>{requestFailure.detail}</code>}
             >
-              <span id={failureSentenceId}>{requestFailure?.sentence}</span>
+              {requestFailure.sentence}
             </Notice>
           )}
         </form>

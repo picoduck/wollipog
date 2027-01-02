@@ -2302,7 +2302,7 @@ test("a second capacity-queued start materializes before driver construction", a
   }
 });
 
-test("worktree preparation is bounded before admission while queued Native TUI materialization still completes", async () => {
+test("worktree preparation is bounded before admission while a queued session's materialization still completes", async () => {
   const root = mkdtempSync(join(tmpdir(), "wollipog-worktree-preparation-"));
   try {
     const repo = join(root, "repo");

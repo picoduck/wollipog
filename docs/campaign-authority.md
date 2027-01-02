@@ -391,5 +391,5 @@ human-established contract keeps them human-owned. Its protocol-v217 lineage, pu
 delivery and scope-revision checks compose with this resolver. Campaign spending/allocations are #2936. UI evidence
 still requires the existing compatible provider, exact artifact ownership/digests and server-recorded
 review receipts; external or unsupported evidence keeps its human fallback. Production evidence
-review is #1321. Native TUI, legacy Codex exec, Pi/ACP and external elicitation cannot claim Full
+review is #1321. Legacy Codex exec, Pi/ACP and external elicitation cannot claim Full
 Control support. Hook asks without trusted implementation/tool provenance retain human ownership.

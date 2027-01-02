@@ -10592,7 +10592,7 @@ test("a launch refused by worktree verification retains the tree it could not id
     };
     manager = new SessionManager(() => {}, () => {}, store, "runner", undefined, factory as never, dataDir, 1);
     const worktreePath = join(root, "materialized");
-    // Materialization publishes the worktree to the Native TUI, shells, and Files before capacity
+    // Materialization publishes the worktree to shells and Files before capacity
     // admission resolves. Reproduce a user who used that window: a different branch and an
     // uncommitted edit, both made in a tree this launch created and would otherwise reap.
     (manager as unknown as { createSessionWorktree: (...args: unknown[]) => Promise<unknown> })

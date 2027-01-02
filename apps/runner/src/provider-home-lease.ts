@@ -258,15 +258,15 @@ function providerKey(driver: AgentDriverKind, command: string): string {
   return `acp-${createHash("sha256").update(command).digest("hex").slice(0, 16)}`;
 }
 
-/** The environment that decides which provider home a provider process uses: an Agent TUI's
- * (#3338), a structured session driver's, a provider fork's (#3858), or a non-launch provider
+/** The environment that decides which provider home a provider process uses: a session
+ * driver's (#3338), a provider fork's (#3858), or a non-launch provider
  * process's: a recovery sign-in, an auth or discovery probe, or a naming helper (#3903). A native
  * provider is spawned with its launch environment layered over the runner's own, so a runner-level
  * `CLAUDE_CONFIG_DIR` / `CODEX_HOME` is its home whenever the launch sets none: the lease must be
  * keyed on that home, not on the home directory. A bound account's credential home is set by the
  * launch environment, so it still wins. On Windows a name matches in any case and its last
- * spelling wins, the launch's over the runner's, exactly as the ConPTY launch
- * (`windowsEnvironmentForLaunch`) and `spawnAgent` (`layerLaunchEnvironment`) merge them. A WSL
+ * spelling wins, the launch's over the runner's, exactly as `spawnAgent`
+ * (`layerLaunchEnvironment`) merges them. A WSL
  * provider receives only its explicit environment. Only the lease reads the result: it is neither
  * the launch environment nor persisted. */
 export function providerHomeLeaseEnv(
@@ -1062,7 +1062,7 @@ export class ProviderHomeLeaseRegistry {
    * Worker-internal (#3719): copy the Codex API-key sign-in of `sourceHome` into a new managed
    * profile HOME `<destinationRoot>/<profileId>`, in this one operation. The source must already
    * exist as a real directory (it is never created), hold no other provider's marker, and be
-   * neither held nor being acquired by this registry, so a running session, sign-in or Agent TUI of
+   * neither held nor being acquired by this registry, so a running session or sign-in of
    * this runner refuses the import instead of lending its reference. Its lease is then taken
    * exclusively with the source's own profile context, so another owner's lease and a profile not
    * granted here refuse exactly as an acquisition would. With `user_home` the credential directory

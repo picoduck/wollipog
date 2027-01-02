@@ -126,7 +126,7 @@ unacknowledged. Cancelled queued work never executes. Cancellation before acknow
 that acquisition's exact private reference. Cancellation crossing an already sent acknowledgement
 requires an exact compensating receipt before subsequent work can execute. A retargeted HOME alias
 cannot redirect cancellation to a different registry entry. Callers repeat launch-generation,
-account, TUI and skill-authorization checks after their awaits.
+account and skill-authorization checks after their awaits.
 
 The launch-preparation adapter also awaits account-HOME ownership before plugin inheritance and
 guard preparation. Its seven callers cover ordinary launch, authentication inspection/account
@@ -256,10 +256,10 @@ until its provider work finishes; shutdown and recovery guidance name this possi
 
 Ordinary user-owned terminals are outside provider ownership and use their previous launch path;
 provider leaf creation failures cannot prevent them opening. A `nohup`/`setsid` development server
-from such a terminal survives a clean restart without retaining the provider-HOME lease. Agent
-TUIs and agent shells whose cleanup owns descendants remain tracked inside provider containment.
+from such a terminal survives a clean restart without retaining the provider-HOME lease. Shells
+whose cleanup owns descendants remain tracked inside provider containment.
 Starting a provider manually from an ordinary terminal is user-managed execution; use a managed
-provider launch or Agent TUI for HOME ownership enforcement. Legacy/non-delegated leases retain
+provider launch for HOME ownership enforcement. Legacy/non-delegated leases retain
 their conservative process-scan rules, which may still refuse an uninspectable user daemon.
 Dedicated media review namespaces use fresh private provider HOMEs instead of the shared leased HOME.
 
@@ -392,7 +392,7 @@ with fixed, path-free texts.
 
 An acquisition that names no expected profile id takes one from the configured account whose
 directory is exactly the requested HOME path, so a directory substituted under an adopted account is
-refused as `profile_changed` for sessions, Agent TUIs, probes, sign-in and skill transactions alike.
+refused as `profile_changed` for sessions, probes, sign-in and skill transactions alike.
 
 ### Profile Marker Operations
 
@@ -453,9 +453,9 @@ Callers that release before shutdown (skill transactions, launch preparation, an
 acquisition that became stale after its grant) use `acquire_reference`. The worker keeps the receipt's exact-entry
 release for that completed acquisition, at most 1024 at once, and `release_reference` names the
 acquisition by its id. Every handle is settled: a consumer that keeps its reference until shutdown
-(a launch preparation, Agent TUI or fork whose processes were not proven gone, or an unfinished
+(a launch preparation or fork whose processes were not proven gone, or an unfinished
 adoption or restore) sends `retain_reference`, which frees only the handle. Only in-flight transactions and
-open session, TUI and fork handles occupy the pool, however many launches a runner performs. Releasing by path would re-resolve the HOME, so a symlink retargeted in
+open session and fork handles occupy the pool, however many launches a runner performs. Releasing by path would re-resolve the HOME, so a symlink retargeted in
 between could drop another HOME's reference. The handle cannot be redirected: it drops only the
 entry it joined, at most once. Path-based `release` remains only for the provider sign-in supervisor
 (sign-in settlement). Account removal retains the HOME; grant retirement still uses the worker's
@@ -553,7 +553,7 @@ Per-launch identities have the same shape. These are internal typed values, not 
 Coverage is native Linux launches through `spawnAgent` with `trackDescendants` enabled: Codex exec
 and app-server, Pi, Claude one-shot/persistent/resume/fork probes, ACP agents and client terminals,
 session and temporary fork providers, provider sign-in, account status/switch commands,
-subscription-usage and naming helpers, and Agent TUIs and managed-worktree shells. The protected
+subscription-usage and naming helpers, and managed-worktree shells. The protected
 Claude namespace's outer bwrap launch joins a leaf too; its control protocol still preserves the
 existing graceful namespace proof, and disposal additionally proves its cgroup empty. Closed
 namespaces with surviving members remain registered for shutdown. The native helper/compiler and
@@ -603,7 +603,7 @@ How an instance ended decides which proof it gets:
 
 A failed construction keeps the reference if a constructor ran, and releases it otherwise. During shutdown nothing is settled per instance; `close()` releases every reference after the global reaping proof.
 
-Session and Agent TUI handles live as long as their sessions and terminals. A runner with 512 open session and TUI handles together gives later launches and TUIs a plain reference until shutdown, so the worker's 1024-handle pool stays free for transactions and probes.
+Session handles live as long as their sessions. A runner with 512 open session handles gives later launches a plain reference until shutdown, so the worker's 1024-handle pool stays free for transactions and probes.
 
 Pi, Codex app-server, Claude Code and ACP prove their trees. Codex exec was retired in #3259.
 
@@ -622,14 +622,6 @@ The reference is released only when nothing ran unprovably and every reported pr
 
 Runner shutdown settles nothing per preparation; `close()` releases every reference after the global reaping proof. Sessions that take no preparation reference, because they have no credential home, are unchanged.
 
-**Agent TUIs** hold their reference from the grant until the TUI has ended. The launch preparation owns it first, then the shell open path, then the opened terminal:
-
-- When the TUI process closes or fails to start, `ShellManager` reports its tree proof once: on native Linux the TUI's ownerless POSIX boundary, terminated at close, decides; a Windows ConPTY process always reports false. The reference is released only for a true proof. Explicit close, session close and worktree retirement end in that same close event, so they settle the same way.
-- A preparation or open that fails after the grant settles with no TUI process: it releases, unless a probe already ran outside a boundary.
-- A Codex TUI releases only when its own tree and every preparation probe (permission-profile, hook inventory and, for an Orchestrator TUI, MCP inventory) are proven gone. A false or rejected probe proof keeps the reference. A preparation that started no probe has no process proof to wait for.
-- Windows native and WSL TUIs keep theirs too, since neither has a tree proof, and so does a false or failed proof.
-- Runner shutdown settles nothing per TUI; `close()` releases every reference after the global reaping proof.
-
 **Claude forks** take an exact-entry reference for the target fork (isolated to the new worktree), whichever client runs the fork: the live driver or a temporary one. The live client's ledger is never asked to prove, because proving would seal it. Instead `forkSession` reports the fork bootstrap's own tree proof through an optional process observer once the bootstrap has finished. The bootstrap has an ownerless boundary terminated at close. The reference is released only when that proof arrived and is true. A false proof, or none at all (a driver without the observer, or a bootstrap that never spawned), keeps it. A fork refused before `forkSession` was called releases it, since nothing was started.
 
 **Claude Code** records its one-shot and persistent provider spawns under the ledger's owner, and its resume and fork accounting probe without one, so the probe is proven on its own.
@@ -646,7 +638,7 @@ A missing, late, malformed, duplicate or mismatched completion, failed cancellat
 error or unexpected exit poisons the lane. It rejects further work, retains canonical evidence and
 never transparently creates another registry to reconstruct private authority. Terminating a worker
 does not imply rollback or release. Recovery requires the existing runner lifecycle and native
-owner/liveness proofs. Shutdown first closes acquisition admission; after provider, login and TUI
+owner/liveness proofs. Shutdown first closes acquisition admission; after provider and login
 trees have been reaped, it awaits complete release. Unproved release reports false and retains proof.
 
 Content-free `provider_home_worker_operation` logs correlate an epoch/request UUID with method,
@@ -730,7 +722,7 @@ packaged binary to measure normal heartbeat delivery through the entire shipped 
 The Codex probe boundary regressions execute fake Codex commands that start detached helpers, on
 completion and timeout. They check complete tree exit for MCP inventory, permission-profile commands,
 sandbox projection and hook inventory; cached proof sharing; app-server disposal; and
-launch-preparation/TUI reference release and conservative retention. Native discovery's Codex version
+launch-preparation reference release and conservative retention. Native discovery's Codex version
 and app-server help commands also use ownerless boundaries and return their exit proof. Windows and
 WSL MCP adapters retain their existing invocation and report false because no native POSIX tree proof
 covers them. Injected probe runners are conservatively unproven. The already tracked model-discovery,

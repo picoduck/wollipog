@@ -1399,7 +1399,7 @@ export class CodexAppServerDriver implements Driver {
         if (!inventory.ok) {
           failureReason = inventory.reason;
         } else {
-          const trusted = codexHookTrustVerdict(entries, verification.guardCommand, true);
+          const trusted = codexHookTrustVerdict(entries, verification.guardCommand);
           if (!trusted.ok) failureReason = trusted.reason;
         }
       }

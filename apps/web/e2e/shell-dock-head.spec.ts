@@ -103,57 +103,48 @@ test.describe("at 1440px with a fine pointer", () => {
     await expect(dock.getByRole("tab", { name: /Shell 2/ })).toHaveCount(0);
   });
 
-  test("New Tab lists New Shell and New Agent TUI with its second line", async ({ page }) => {
+  test("New Tab opens a shell directly, and is busy while it opens", async ({ page }) => {
     const dock = await openDock(page);
     const newTab = dock.getByRole("button", { name: "New Tab" });
     await expect(newTab).toHaveAttribute("title", "New Tab");
+    await expect(newTab).not.toHaveAttribute("aria-haspopup");
     await newTab.click();
-    const menu = page.getByRole("menu", { name: "New Tab" });
-    await expect(menu.getByRole("menuitem")).toHaveText([/New Shell/, /New Agent TUI/]);
-    const tuiItem = menu.getByRole("menuitem", { name: "New Agent TUI" });
-    await expect(tuiItem).toHaveAccessibleDescription("Claude Code's own terminal interface, outside Wollipog's tracking.");
-    await expect(tuiItem).not.toHaveAttribute("aria-disabled", "true");
-    // The dock sits at the bottom of the view, so its New Tab menu opens above the head, over the
-    // session rather than the shell output under it.
-    const menuBox = (await menu.boundingBox())!;
-    const triggerBox = (await newTab.boundingBox())!;
-    const dockBox = (await dock.boundingBox())!;
-    expect(dockBox.y + dockBox.height).toBe(900);
-    expect(menuBox.y + menuBox.height).toBeLessThanOrEqual(triggerBox.y);
-    await menu.getByRole("menuitem", { name: "New Shell" }).click();
     await expect(newTab).toHaveAttribute("aria-busy", "true");
+    await expect(page.getByRole("menu")).toHaveCount(0);
     await expect(dock.getByRole("tab", { name: /Shell 4/ })).toHaveAttribute("aria-selected", "true");
     await expect(newTab).not.toHaveAttribute("aria-busy", "true");
   });
 
-  for (const [tui, reason] of [
-    ["open", "An Agent TUI is already open for this session."],
-    ["guardrail", "Unavailable while this session has a cost budget, cost checkpoint or tool-call limit."],
-    ["offline", "Build Box is offline."],
-  ] as const) {
-    test(`an unavailable Agent TUI says why as its second line (${tui})`, async ({ page }) => {
-      const dock = await openDock(page, `?tui=${tui}`);
-      await dock.getByRole("button", { name: "New Tab" }).click();
-      const item = page.getByRole("menu", { name: "New Tab" }).getByRole("menuitem", { name: "New Agent TUI" });
-      await expect(item).toHaveAttribute("aria-disabled", "true");
-      await expect(item).toHaveAccessibleDescription(reason);
-      await expect(item.locator(".menu-desc")).toBeVisible();
-    });
-  }
+  test("New Tab is disabled while the machine is offline, and says why", async ({ page }) => {
+    const dock = await openDock(page, "?machine=offline");
+    const newTab = dock.getByRole("button", { name: "New Tab" });
+    await expect(newTab).toBeDisabled();
+    await expect(newTab).toHaveAttribute("title", "Build Box is offline.");
+  });
 
-  test("a New Tab menu opened before the first shell starts refuses a second open while it is busy", async ({ page }) => {
+  test("New Tab refuses a second open while the dock opens its first shell", async ({ page }) => {
     const response = await page.goto("/shell-dock-e2e.html?shells=0&listDelay=800");
     expect(response?.ok()).toBe(true);
     const dock = page.getByRole("region", { name: "Terminal" });
     const newTab = dock.getByRole("button", { name: "New Tab" });
-    await newTab.click();
-    const newShell = page.getByRole("menu", { name: "New Tab" }).getByRole("menuitem", { name: "New Shell" });
-    await expect(newShell).toBeVisible();
-    // The empty registry lands and the dock opens its first shell while the menu is still open.
+    // The empty registry lands and the dock opens its first shell.
     await expect(newTab).toHaveAttribute("aria-busy", "true");
-    await newShell.click();
+    await newTab.click({ force: true });
     await expect(dock.getByRole("tab", { name: /Shell 1/ })).toBeVisible();
+    await expect(newTab).not.toHaveAttribute("aria-busy", "true");
     expect(await page.evaluate(() => window.__WOLLIPOG_SHELL_DOCK_E2E__.openRequests())).toBe(1);
+  });
+
+  test("a saved Agent TUI row is an ordinary exited tab that can be closed", async ({ page }) => {
+    const dock = await openDock(page, "?savedTui=1");
+    const tab = dock.getByRole("tab", { name: /Agent TUI/ });
+    await tab.click();
+    await expect(tab).toHaveAttribute("aria-selected", "true");
+    await expect(tab).toContainText("Exited");
+    await expect(dock.locator(".term-status")).toContainText("Shell exited with code 0.");
+    await expect(dock.locator(".terminal-notice-slot .notice")).toHaveCount(0);
+    await dock.getByRole("button", { name: "Close Agent TUI" }).click();
+    await expect(tab).toHaveCount(0);
   });
 
   test("an open search never runs under New Tab and Hide Terminal, however many tabs there are", async ({ page }) => {
@@ -202,15 +193,6 @@ test.describe("at 1440px with a fine pointer", () => {
     await expect(third).toBeFocused();
     await expect(third).toHaveAttribute("aria-selected", "true");
     await expect.poll(visible, { message: "the selected tab scrolls into view" }).toBe(true);
-  });
-
-  test("without an Agent TUI, New Tab opens a shell directly", async ({ page }) => {
-    const dock = await openDock(page, "?tui=unsupported");
-    const newTab = dock.getByRole("button", { name: "New Tab" });
-    await expect(newTab).not.toHaveAttribute("aria-haspopup");
-    await newTab.click();
-    await expect(page.getByRole("menu")).toHaveCount(0);
-    await expect(dock.getByRole("tab", { name: /Shell 4/ })).toHaveAttribute("aria-selected", "true");
   });
 
   test("search shows the standard focus ring, and Escape closes it and focuses the terminal", async ({ page }) => {

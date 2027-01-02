@@ -1056,7 +1056,6 @@ function ShellContent() {
       {dialog?.kind === "session" && (
         <NewSessionDialog
           onClose={() => setDialog(null)}
-          onOpenTerminal={openTerminal}
           preset={dialog.preset}
         />
       )}

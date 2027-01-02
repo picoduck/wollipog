@@ -168,7 +168,7 @@ const CODEX_ESCALATION_DEPENDENT_MODES: ReadonlySet<string> = new Set([
 
 /**
  * Why this launch must keep its legacy sandbox policy rather than migrate, or `null` when the
- * profile costs it nothing. An `implicit` launch — a native TUI, a resumed `codex exec` turn —
+ * profile costs it nothing. An `implicit` launch sends no mode and
  * runs under Codex's own default, which is an approval-capable `:workspace`, so it counts too.
  */
 export function codexPermissionProfileEscalationLoss(legacy: CodexLegacySandbox): string | null {
@@ -462,8 +462,7 @@ export async function verifyCodexPermissionProfileDeny(
  *
  * - `explicit`: the launch sent the legacy mode itself (`codex exec -s <mode>`, or the app-server's
  *   `sandboxPolicy`).
- * - `implicit`: the launch sent nothing and Codex resolved its own default (a native TUI, and a
- *   resumed `codex exec` turn, which never passed `-s`). That default is whatever the user's Codex
+ * - `implicit`: the launch sent nothing and Codex resolved its own default. That default is whatever the user's Codex
  *   configuration selects, so it is read rather than assumed, and it migrates only when it is the
  *   plain `:workspace` built-in.
  */

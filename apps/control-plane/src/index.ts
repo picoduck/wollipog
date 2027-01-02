@@ -74,9 +74,8 @@ import {
   PROVIDER_ACCOUNT_POLICY_NOT_FIXED,
   runnerCapabilityRequirementWithAlternative,
   type RunnerCapabilityRequirementDetails,
-  type ProviderHomeLaunchRefusalView,
+  NATIVE_TUI_REMOVED_REASON,
   runnerSupportsProtocol,
-  validProviderHomeLaunchRefusal,
   isWorkspaceReference,
   type AddBoxRequest,
   type AccessScopeChangePreview,
@@ -132,11 +131,6 @@ import {
 } from "@wollipog/protocol";
 import { SESSION_ARTIFACT_RETENTION_MS } from "./artifacts.js";
 import { OutboundEventsService } from "./outbound-events.js";
-import {
-  nativeTuiCreationError,
-  nativeTuiSessionError,
-  openNativeTuiAtomically,
-} from "./native-tui-launch.js";
 import { capabilityRefusal, failureBody, type CapabilityRefusal } from "./capability-refusal.js";
 import {
   carriesTokenParam,
@@ -638,13 +632,6 @@ function authedLocalBootstrap(
   return token && tokenMatchesHash(token, LOCAL_DEVICE_TOKEN_HASH) ? localApiPrincipal() : null;
 }
 
-function hasLiveOrchestratorTui(session: { id: string; runnerId: string; permissionMode?: string | null; role?: import("@wollipog/protocol").SessionRole } | null | undefined): boolean {
-  return Boolean(session && sessionRole(session) === "orchestrator" &&
-    runnerSupportsProtocol(db.getRunner(session.runnerId)?.protocolVersion, "orchestratorNativeTui") &&
-    hub.isRunnerOnline(session.runnerId) &&
-    shellRegistry.list(session.id).some((shell) => shell.kind === "agent_tui" && shell.status === "running"));
-}
-
 /** Whether an idle session is polling status for an already-started progress-aware worktree create
  * that it initiated or joined while live (#4904). Before body parsing (`bodyParsed === false`),
  * verifies that such an operation exists for the target session; after body parsing
@@ -697,7 +684,6 @@ function authedAgentControl(
       db.agentControlCredentialValid(session.id, session.runnerId, hashToken(bearer))),
     claimedSessionId: claimed,
     session,
-    hasLiveOrchestratorTui: hasLiveOrchestratorTui(session),
     hasInFlightWorktreeCreatePoll: hasInFlightWorktreeCreatePoll(req, routePath, session, bodyParsed),
   }) ? session : null;
 }
@@ -2243,6 +2229,11 @@ app.register(async (instance) => {
       }
       case "shell_snapshot": {
         shellRegistry.snapshot(runnerId!, msg, Date.now());
+        // Native TUI was removed (#5594), so nothing budgets or tracks one any more. An older runner
+        // replays any it still runs on every reconnect: end it there. Its exit settles the saved row.
+        if (msg.kind === "agent_tui" && msg.status === "running") {
+          hub.sendToRunner(runnerId!, { type: "shell_close", shellId: msg.shellId });
+        }
         break;
       }
       case "shell_inventory_complete": {
@@ -3655,34 +3646,22 @@ type OpenSessionShellResult =
       capabilityRequirement?: RunnerCapabilityRequirementDetails;
       /** False when a runner timeout/disconnect leaves process creation unknown. */
       definitive?: boolean;
-      /** The Agent TUI's provider-HOME lease refused the open (#3338). */
-      providerHomeRefusal?: ProviderHomeLaunchRefusalView;
     };
 
 async function openSessionShell(
   sessionId: string,
   body: { cols?: unknown; rows?: unknown; kind?: unknown },
-  options: { initialNativeTui?: boolean; recheck?: () => Promise<unknown> } = {},
+  options: { recheck?: () => Promise<unknown> } = {},
 ): Promise<OpenSessionShellResult> {
   const session = db.getSession(sessionId);
   if (!session) return { ok: false, status: 404, error: "session not found" };
-  const reviewRefusal = svc.reviewSessionRefusal(sessionId, "opens no terminal or Native TUI");
+  if (body.kind === "agent_tui") return { ok: false, status: 409, error: NATIVE_TUI_REMOVED_REASON };
+  if (body.kind !== undefined && body.kind !== "shell") return { ok: false, status: 400, error: "kind must be shell" };
+  const reviewRefusal = svc.reviewSessionRefusal(sessionId, "opens no terminal");
   if (reviewRefusal) return { ok: false, status: 409, error: reviewRefusal };
   if (!hub.isRunnerOnline(session.runnerId)) return { ok: false, status: 409, error: "runner is offline" };
   const unsupported = runnerCapabilityError(session.runnerId, "sessionShells", "session terminal access");
   if (unsupported) return { ok: false, status: 409, ...unsupported };
-  if (body.kind !== undefined && body.kind !== "shell" && body.kind !== "agent_tui") {
-    return { ok: false, status: 400, error: "kind must be shell or agent_tui" };
-  }
-  const kind = body.kind === "agent_tui" ? "agent_tui" : "shell";
-  if (kind === "agent_tui") {
-    if (db.roleConversionBlocksSession(sessionId)) return { ok: false, status: 409, error: "wait for the session role change to finish before opening the Native TUI" };
-    const tuiUnsupported = nativeTuiSessionError(db, hub, session, options.initialNativeTui === true);
-    if (tuiUnsupported) return { ok: false, ...tuiUnsupported };
-    if (shellRegistry.list(sessionId).some((shell) => shell.kind === "agent_tui" && shell.status !== "exited")) {
-      return { ok: false, status: 409, error: "this session already has a running Agent TUI" };
-    }
-  }
   // Pass sizes through only as finite numbers; the runner clamps them (they end up inside a
   // `script -c` string, so the runner treats anything non-integer as the default).
   const cols = typeof body.cols === "number" && Number.isFinite(body.cols) ? body.cols : undefined;
@@ -3690,12 +3669,12 @@ async function openSessionShell(
   const shellId = `sh_${randomUUID().slice(0, 12)}`;
   const requestId = `shl_${randomUUID().slice(0, 8)}`;
   const createdAt = Date.now();
-  const name = kind === "agent_tui" ? "Agent TUI" : shellRegistry.nextName(sessionId);
+  const name = shellRegistry.nextName(sessionId);
   const forgetAmbiguousOpen = () => {
     shellRegistry.remove(shellId, session.runnerId, Date.now());
     hub.sendToRunner(session.runnerId, { type: "shell_close", shellId });
   };
-  shellRegistry.create({ shellId, sessionId, runnerId: session.runnerId, name, createdAt, kind });
+  shellRegistry.create({ shellId, sessionId, runnerId: session.runnerId, name, createdAt });
   try {
     const res = await hub.requestFromRunner(
       session.runnerId,
@@ -3707,8 +3686,7 @@ async function openSessionShell(
         shellId,
         name,
         createdAt,
-        kind,
-        ...(options.initialNativeTui === true ? { fenceStart: true as const } : {}),
+        kind: "shell",
         cols,
         rows,
       },
@@ -3722,14 +3700,7 @@ async function openSessionShell(
       // The runner answered definitively that no process was opened. A tombstone is needed only
       // for ambiguous outcomes where a late snapshot could otherwise resurrect a live process.
       shellRegistry.discardUnopened(shellId, session.runnerId);
-      // #3338: the TUI's account lease refused it; the client offers the session's recovery for it.
-      // A malformed refusal falls back to the text.
-      const providerHomeRefusal = kind === "agent_tui" && res.providerHomeRefusal !== undefined
-        ? validProviderHomeLaunchRefusal(res.providerHomeRefusal) : null;
-      return {
-        ok: false, status: 502, error: res.error ?? "could not open a shell",
-        ...(providerHomeRefusal ? { providerHomeRefusal } : {}),
-      };
+      return { ok: false, status: 502, error: res.error ?? "could not open a shell" };
     }
     await options.recheck?.();
     const shell = shellRegistry.setPty(shellId, Boolean(res.pty), Date.now());
@@ -3758,10 +3729,7 @@ app.post("/api/sessions/:id/shells", async (req, reply) => {
   );
   return result.ok
     ? reply.code(result.status).send({ shell: result.shell })
-    : reply.code(result.status).send({
-      ...failureBody(result),
-      ...(result.providerHomeRefusal ? { providerHomeRefusal: result.providerHomeRefusal } : {}),
-    });
+    : reply.code(result.status).send(failureBody(result));
 });
 
 // Best-effort PTY resize (fire-and-forget, like input — pipe shells ignore it).
@@ -5269,9 +5237,6 @@ app.post("/api/sessions", async (req, reply) => {
   if (!body || typeof body !== "object" || Array.isArray(body)) {
     return reply.code(400).send({ error: "session request is required" });
   }
-  if (body.launchSurface !== undefined && body.launchSurface !== "direct" && body.launchSurface !== "native_tui") {
-    return reply.code(400).send({ error: "launchSurface must be direct or native_tui" });
-  }
   const ownership = resolveSessionCreationOwnership(
     db,
     principal,
@@ -5279,14 +5244,11 @@ app.post("/api/sessions", async (req, reply) => {
     { preserveOmittedProject: Boolean(parentSessionId) },
   );
   if (!ownership.ok) return reply.code(ownership.status).send({ error: ownership.error });
-  const launchError = nativeTuiCreationError(db, hub, ownership.body);
-  if (launchError) return reply.code(launchError.status).send(failureBody(launchError));
-  const initialNativeTui = ownership.body.launchSurface === "native_tui";
   const created = svc.createSession(
     ownership.body,
     undefined,
     parentSessionId ? db.sessionScope(parentSessionId) ?? undefined : ownership.scope,
-    initialNativeTui,
+    false,
     false,
     false,
     {
@@ -5294,42 +5256,14 @@ app.post("/api/sessions", async (req, reply) => {
       parentSessionId,
       ...(principal ? {
         inheritAntigravityFullPermissionsDefault: true,
-        allowManagedModelChoice: !initialNativeTui,
+        allowManagedModelChoice: true,
         orchestratorDefaults: orchestratorSettings.view(principal),
         validateOrchestratorDefaults: (defaults: import("@wollipog/protocol").OrchestratorCampaignPolicy) =>
           orchestratorSettings.compatibilityError(principal, defaults),
       } : {}),
     },
   );
-  if (!created.ok || !created.data || ownership.body.launchSurface !== "native_tui") return respond(reply, created);
-  const sessionId = created.data.id;
-  const opened = await openNativeTuiAtomically(
-    sessionId,
-    () => openSessionShell(
-      sessionId,
-      { kind: "agent_tui", cols: 120, rows: 30 },
-      { initialNativeTui: true },
-    ),
-    (id) => svc.delete(id),
-  );
-  if (!opened.ok) {
-    if (opened.retainedSession) {
-      return reply.code(opened.status).send({
-        error: `${opened.error ?? "Native TUI launch failed and session cleanup did not complete"}. Session ${sessionId} was retained; open it instead of creating another session.`,
-        code: "NATIVE_TUI_COMPENSATION_FAILED",
-        sessionId,
-      });
-    }
-    if (opened.definitive === false) {
-      return reply.code(opened.status).send({
-        error: `Session ${sessionId} was retained because the Native TUI launch outcome is unknown. Open that session and retry Agent TUI from Terminal; do not create another session.`,
-        code: "NATIVE_TUI_LAUNCH_AMBIGUOUS",
-        sessionId,
-      });
-    }
-    return reply.code(opened.status).send(failureBody(opened));
-  }
-  return respond(reply, { ...created, data: db.getSession(sessionId) ?? created.data });
+  return respond(reply, created);
 });
 
 app.post("/api/sessions/:id/prompt", async (req, reply) => {
@@ -5772,8 +5706,7 @@ app.post("/api/sessions/:id/worktrees", async (req, reply) => {
   const credentialSession = principal?.kind === "agent" && principal.credentialSessionId
     ? db.getSession(principal.credentialSessionId)
     : null;
-  const joinOnly = Boolean(credentialSession && credentialSession.status === "idle" &&
-    !hasLiveOrchestratorTui(credentialSession));
+  const joinOnly = credentialSession?.status === "idle";
   return runSessionWorktreeRequest(id, {
     operation: "create",
     branch: body.branch,

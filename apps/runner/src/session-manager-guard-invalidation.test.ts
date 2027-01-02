@@ -15,7 +15,6 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { RunnerToControlPlane } from "@wollipog/protocol";
 import type { ClaudeGuardRefreshOutcome } from "./hook-settings.js";
-import { UnguardedAgentTuiRegistry } from "./agent-tui-guard-notice.js";
 import { SessionManager } from "./session-manager.js";
 import { SessionStore, type SessionMeta } from "./session-store.js";
 
@@ -274,29 +273,6 @@ test("a worktreeBranch patch with no legacy worktree does not refresh the guard"
   t.after(h.cleanup);
   h.store.patchMeta("s_guard", { worktreeBranch: "fix/renamed" });
   assert.deepEqual(h.refreshes, []);
-});
-
-test("the unguarded-TUI notice is evaluated on a worktreePath-only patch", (t) => {
-  // Wired as the runner wires it: the notice rides the refresh callback (#1438), so whatever
-  // triggers the refresh is what evaluates the notice.
-  const root = mkdtempSync(join(tmpdir(), "wollipog-sm-guard-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const store = new SessionStore(root);
-  store.create(meta());
-  const sm = new SessionManager(() => {}, () => {}, store, "test-runner");
-  const unguarded = new UnguardedAgentTuiRegistry();
-  const notices: string[] = [];
-  sm.setManagedWorktreeGuardRefresh((session, protections) => {
-    const notice = unguarded.protectionsChanged(session.sessionId, protections.length);
-    if (notice) notices.push(notice);
-    return { state: "absent" };
-  });
-  assert.equal(unguarded.opened("shell_1", "s_guard", { active: false, reason: "untrusted hooks" }, 0), null);
-  store.patchMeta("s_guard", { title: "renamed" });
-  assert.deepEqual(notices, []);
-  store.patchMeta("s_guard", { worktreePath: "/home/me/repo-worktrees/legacy-a" });
-  assert.equal(notices.length, 1);
-  assert.match(notices[0]!, /started without Wollipog managed worktree protection \(untrusted hooks\)/u);
 });
 
 test("an Orchestrator's guard list is every runner-created worktree on the runner, kept in step by any session's change (#1473)", (t) => {

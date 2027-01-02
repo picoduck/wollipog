@@ -106,7 +106,7 @@ test("only a confirmed turn behind a known boundary names an approval route", ()
   assert.equal(approvalRoute(KNOWN, "unavailable").status, "unavailable");
   assert.equal(approvalRoute(KNOWN, "unknown").status, "unknown");
   for (const approval of ["available", "unavailable", "unknown"] as const) {
-    // An older runner or a native TUI records no boundary, and a denying one encloses approved commands.
+    // An older runner records no boundary, and a denying one encloses approved commands.
     assert.equal(approvalRoute({}, approval).status, "unknown", approval);
     assert.equal(approvalRoute({ ...KNOWN, [SESSION_NETWORK_ENV]: "deny" }, approval).status, "unavailable", approval);
   }

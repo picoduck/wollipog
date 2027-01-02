@@ -528,7 +528,7 @@ using a result: a moved head needs a new review. Review completion grants no pub
 branch-write or merge authority; those require their own authorization.
 
 Reviewer availability depends on static executable/interpreter trust, required tools and the
-native agent catalog. Running sessions, Agent TUIs, stale statuses, worktree leases and old
+native agent catalog. Running sessions, stale statuses, worktree leases and old
 writer records do not block admission. Every native bubblewrap/Seatbelt launch must protect
 reviewer installations read-only or fail with the affected path. A trust refusal still requires
 an installation outside session-writable locations (apart from the protected conventional Codex
@@ -790,8 +790,7 @@ change any hosting preference.
 
 Supported managed harnesses receive capability and preference guidance with ordinary tasks after launch or resume.
 Native slash-command turns preserve provider input; guidance arrives with the next ordinary task.
-Native TUI sessions have no reliable additive mechanism for updating mutable upload preferences;
-use explicit task instructions or this opt-in skill there. Awareness alone grants no transfer authority.
+Awareness alone grants no transfer authority.
 
 Honor the session's **Artifact Uploads** preference and explicit task/project instructions:
 

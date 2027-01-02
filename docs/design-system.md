@@ -1009,10 +1009,8 @@ mounted terminal, the others hidden at the same size, so switching tabs keeps ev
 position. From top to bottom the body holds:
 
 - **One notice** (`TerminalNoticeSlot`, §13.2): machine offline ("Build Box is offline. Shells
-  reconnect when it's back."), reconnecting ("Reconnecting to this shell…"), Agent TUI blocked by a
-  guardrail, Agent TUI outside tracking ("Agent TUI runs outside Wollipog's tracking: no usage,
-  approval cards or transcript entries. Policy hooks stay on.", the last sentence only with hook
-  governance), output possibly incomplete, then a failed terminal action. The rest wait behind
+  reconnect when it's back."), reconnecting ("Reconnecting to this shell…"), output
+  possibly incomplete, then a failed terminal action. The rest wait behind
   "+N More".
 - **The terminals.** "Older output expired." is the faint first line of a scrollback whose oldest
   output retention removed. Search highlights every match with a wash of the terminal's text at 24%
@@ -2426,7 +2424,7 @@ under 760px. It replaced `.onboard-steps`; the proposed `.how-steps` is this var
   in `--text-dim`, max 280px. It replaced `.menu-caution` (#1803).
 - **Opening upward.** A menu near the bottom of the view opens above its trigger. `Menu.tsx` places
   every menu and flips it when the space below is short (#1803). A menu from a bottom dock's head
-  (the terminal's New Tab, #2864) prefers above with `MenuSurface`'s `prefer`, falling back to below
+  (its More Terminal Actions, #2869) prefers above with `MenuSurface`'s `prefer`, falling back to below
   only when the space above is short. An area design that draws
   `.menu.flip-up` or `.drop-up` means this placement, and there is no class for it: the placement is
   inline, and a class with a rule of its own would change what the menu draws.
@@ -3468,8 +3466,8 @@ is unused. While reconnecting the slot is hidden, since what it would show is st
 **Terminal notice slot (#2865).** The terminal's notices are another `SessionNoticeSlot`,
 `TerminalNoticeSlot`, directly above the terminal wherever it is placed (§4.6), with its menu named
 "Terminal Notices" and its ranks in `TERMINAL_NOTICE_RANK`: machine offline 1 (warning), reconnecting
-2 (info), Agent TUI blocked by a guardrail 3 (warning), Agent TUI outside tracking 4 (info), output
-possibly incomplete 5 (warning), a failed terminal action 6 (danger, with its own Dismiss). Every
+2 (info), output
+possibly incomplete 3 (warning), a failed terminal action 4 (danger, with its own Dismiss). Every
 entry is a compact notice. The conditions come from `terminalNoticeConditions` in `shells-panel.ts`,
 so every host of the terminal shows the same ones.
 

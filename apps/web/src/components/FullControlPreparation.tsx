@@ -165,17 +165,17 @@ export function launchFullControlCampaign(
 
 /** What the server's check and the launch are asked, or null with no registered workspace. */
 function fullControlLaunchRequest(request: CreateSessionRequest): FullControlLaunchRequest | null {
-  // Run On and Harness travel with the root, so the server honors or refuses them rather than
+  // Run On travels with the root, so the server honors or refuses it rather than
   // starting on the host default. ACP session context is never sent: only ACP agents carry it, and
   // the server refuses an ACP root for Full Control on its own.
   const { runnerId, workspaceId, projectId, projectLocationId, agentId, providerAccountId, title, useWorktree, executionTargetId,
-    launchSurface, config, orchestrator } = request;
+    config, orchestrator } = request;
   if (!workspaceId) return null;
   return {
     runnerId, workspaceId, ...(projectId !== undefined ? { projectId } : {}), ...(projectLocationId !== undefined ? { projectLocationId } : {}),
     overrides: { session: { agentId, ...(providerAccountId ? { providerAccountId } : {}), ...(title ? { title } : {}),
       ...(useWorktree !== undefined ? { useWorktree } : {}), ...(executionTargetId ? { executionTargetId } : {}),
-      ...(launchSurface ? { launchSurface } : {}), ...(config ? { config } : {}), ...(orchestrator ? { orchestrator } : {}) } },
+      ...(config ? { config } : {}), ...(orchestrator ? { orchestrator } : {}) } },
   };
 }
 

@@ -19,7 +19,7 @@ are included. The production launch preset and guard trust range are unchanged.
 
 ## Guard Phase Diagnostics
 
-The guard probe records fixture setup, version lookup, CLI exec/TUI turns, inventory reads and
+The guard probe records fixture setup, version lookup, CLI exec turns, inventory reads and
 app-server turns. JSON and Markdown retain the last 128 phase records, including elapsed milliseconds
 and operation limits. A final `started` record without a terminal record locates an interrupted
 operation; `completed` means it returned, not that its measurement passed. CLI turns allow 90 seconds
@@ -27,12 +27,12 @@ plus five seconds for shutdown; inventory and version lookup allow 30 seconds. P
 provider output, exception text, prompts and transcripts. Zero-model-request CLI results remain
 unavailable rather than evidence of changed hook enforcement.
 
-Scheduled run 45880098515 (Refs #4969) established a 40-minute guard-suite timeout and two TUI cases
-with no model requests, but its artifact cannot identify the original stalled operation. This is
-diagnostics and bounded shutdown work, not a reproduction or a claim that guard behavior changed.
+Scheduled run 45880098515 (Refs #4969) established a 40-minute guard-suite timeout and two cases
+of an interactive phase, removed since (#5594), with no model requests, but its artifact cannot
+identify the original stalled operation. This is diagnostics and bounded shutdown work, not a reproduction or a claim that guard behavior changed.
 
 Run `pnpm probe:codex-assumptions` on a Linux machine with an installed standalone `codex`, Node 24,
-the repository dependencies, Git, `/bin/sh`, Bash, curl and Python 3. Set `CODEX_BIN` to test another
+the repository dependencies, Git, `/bin/sh`, Bash and curl. Set `CODEX_BIN` to test another
 installed executable. This is an operator maintenance command, independent of provider discovery
 and launch eligibility. It never changes permission profiles, withheld hardening, or trust ranges.
 The scheduled Harness Assumption Probes workflow runs this suite on a hosted Ubuntu 24.04 runner
@@ -61,7 +61,7 @@ during measurement invalidates the run.
 | --- | --- | --- |
 | `check:codex-schema`: required app-server RPC contract | Schema generation; no model or shell sandbox | 0.163.0 passed, 2026-10-25. Curated contract in `apps/runner/src/discovery/fixtures/codex-app-server-required-contract.json`, floor 0.147.0; `docs/DRIVERS.md`. |
 | `probe:codex-escalation`: permission-profile deny, approved network and denied-directory controls | Native Linux with working Codex sandbox; curl; local HTTP servers | Old network-loss measurement: 0.155.1, ADR 0012, “A deny entry disables approved network escalation.” 0.166.0 and 0.155.1 matched all 13 cases in hosted run 41068427136, 2026-10-30. Each Guardian row had one recognised Guardian request; each client row had none (#3834; ADR 0012, “Re-Measurement: codex-cli 0.166.0 Guardian Requests”). Hosts without unprivileged namespaces **could not run** the sandbox control. |
-| `probe:codex-guard-hook`: exec, interactive TUI, structured app-server, hook inventory, hash trust, foreign trust gate, inline `hooks.state` disables and trust readback | POSIX shell, Bash, Git, Python PTY; local scripted provider | 0.165.0 and 0.166.0 passed on 2026-10-30 (#3834; 0.166.0 also in hosted run 41047827949): all 26 assumptions unchanged; all CLI cases and 8 app-server checks matched, with no Guardian request in any app-server case. TUI hash-trust range `>=0.155.1 <0.166.1`. Earlier matrix: 0.155.1, 0.157.0, 0.158.0, 0.159.0, 0.159.2, 0.160.0, 0.162.1, 0.163.0 and 0.164.0. ADR 0012 / PR #3665; later re-measurements in ADR 0012. |
+| `probe:codex-guard-hook`: exec, structured app-server, hook inventory, hash trust, foreign trust gate, inline `hooks.state` disables and trust readback | POSIX shell, Bash, Git; local scripted provider | 0.165.0 and 0.166.0 passed on 2026-10-30 (#3834; 0.166.0 also in hosted run 41047827949): every assumption unchanged; all CLI cases and 8 app-server checks matched, with no Guardian request in any app-server case. Measured hash-trust range `>=0.155.1 <0.166.1`. The interactive TUI cases these runs included were removed with Native TUI (#5594). Earlier matrix: 0.155.1, 0.157.0, 0.158.0, 0.159.0, 0.159.2, 0.160.0, 0.162.1, 0.163.0 and 0.164.0. ADR 0012 / PR #3665; later re-measurements in ADR 0012. |
 | Guard `apply_patch` freeform and function-call wire forms | Fixture catalog (`gpt-5.4` before 0.158, `gpt-6-sol` for 0.158–0.159, `gpt-6.1-sol` thereafter); local scripted provider, no authenticated model | 0.165.0 and 0.166.0 passed on 2026-10-30, as did 0.164.0 and all eight earlier installed trusted releases above: freeform edits normalize to `tool_input.command`, allow creates a file and deny prevents it; function-call `{input: patch}` is rejected before hook dispatch (`aborted` or `unsupported call: apply_patch`) with no write. Function-call is an executable negative control, not claimed supported editing. A fixture catalog that cannot expose apply_patch reports **could not run**. The old ADR measured freeform only. |
 | `probe:codex-mcp-wait`: injected session entry, long wait without intervening model/Guardian requests; Orchestrator entry and approval/default-timeout controls | Local stdio MCP stub and scripted Responses server | 0.166.0 and 0.155.1 matched every case in hosted run 41068427136, 2026-10-30. Without the per-tool approval, Guardian (now recognised by its `x-openai-subagent: guardian` header, since 0.166.0 no longer uses `codex-auto-review` as the model) reviewed once, and the call then blocked 310 seconds and completed (#3834). 0.163.0 passed the 1,860-second session wait with two model requests total, zero during the wait, zero Guardian/client approvals, 2026-10-25; short approved/unapproved/default-limit cases passed for both entry kinds. Old default-timeout measurement: 0.162.1, `docs/DRIVERS.md` and `skills/using-wollipog/SKILL.md`. Suite also performs 310-second Orchestrator approved/unapproved waits and a default-limit control expected to stop at 300 seconds. |
 | `probe:codex-mcp-wait -- --code-mode`: the same wait for a `code_mode_only` model (#4023), with and without `features.code_mode.direct_only_tool_namespaces=["mcp__wollipog"]` | Local stdio MCP stub, scripted Responses server and a fixture catalog entry with `tool_mode = "code_mode_only"` | 0.165.0 matched both cases on 2026-11-02, with 150- and 310-second waits. With the setting, the tool was offered directly, and the call blocked for the whole wait with zero model requests during it. Without the setting, the tool was reachable only from an `exec` cell. That cell yielded and was polled by model requests: two in 150 seconds and five in 310 seconds. The suite runs the 310-second case. |
@@ -76,8 +76,8 @@ guard and diagnostic contracts. Its escalation result remains **could not run**,
 unavailable** after the explicit operator opt-in below.
 
 The guard probe runs even when the CLI lies outside `CODEX_GUARD_TRUST_VERSION_RANGE`. A passing
-matrix outside the production range reports **measured OK, range can be widened**; a failing one
-reports **changed** or **could not run**. The suite imports the production range and predicate and
+matrix outside the measured range reports **measured OK, range can be widened**; a failing one
+reports **changed** or **could not run**. The suite imports the measured range and its predicate, which no launch depends on, and
 never silently skips new versions or widens the range. Review the measured evidence before changing
 the range in `apps/runner/src/codex-managed-worktree-guard.ts`.
 
@@ -136,13 +136,12 @@ use a non-login `/bin/sh`. No provider account home, credential, real model, or 
 is used. The schema probe also runs in a throwaway working directory. Do not substitute an
 authenticated wrapper for the standalone binary.
 
-Probe-owned child groups are killed on completion and cancellation; the PTY helper tears down its
-own child group. The systemd service additionally owns the whole cgroup and removes descendants
-on service termination. **Residual measurement limit from #1488:** the standalone guard probe does
-not prove ownership/absence of detached Codex daemons or deliberately seed daemon reuse to verify
-fresh configuration. Its existing default-daemon TUI matrix remains useful but does not establish
-those stronger lifetime properties. A race-free daemon attribution/reuse test is not a cheap
-addition to this maintenance slice; never scan or kill unrelated Codex/provider processes.
+Probe-owned child groups are killed on completion and cancellation; the systemd service
+additionally owns the whole cgroup and removes descendants on service termination. **Residual
+measurement limit from #1488:** the standalone guard probe does not prove ownership/absence of
+detached Codex daemons or deliberately seed daemon reuse to verify fresh configuration. A race-free
+daemon attribution/reuse test is not a cheap addition to this maintenance slice; never scan or kill
+unrelated Codex/provider processes.
 
 ## Optional Local Timer
 

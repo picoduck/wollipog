@@ -27,7 +27,6 @@
     "src/focus-zones.test.ts",
     "src/light-theme.test.ts",
     "src/native-ipc-codec.test.ts",
-    "src/native-tui-availability.test.ts",
     "src/pinned-summary.test.ts",
     "src/projects.test.ts",
     "src/reminder-schedule.test.ts",

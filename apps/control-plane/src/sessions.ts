@@ -159,7 +159,6 @@ import { type PolicyDecision, type PolicyRule, type PolicyRuleKind, type RunnerG
   isTerminal,
   isOrchestratorOnlyCapabilities,
   mergeSessionCapabilities,
-  nativeTuiHasTrackedGuardrails,
   promptSuggestionUsageOnly,
   orchestratorChildHarnessRequirement,
   orchestratorExecutionPolicyRequirement,
@@ -414,7 +413,7 @@ import { automationCommandDigest, canonicalAutomationCommandJson } from "./autom
 import { withHoldAdviceFor } from "./session-command-permissions.js";
 import { childRestartAllowanceError, childSessionGuardrails, DEFAULT_CHILD_SPAWN_CAP } from "./child-session-guardrails.js";
 import { capabilityRefusal, failureBody } from "./capability-refusal.js";
-import { NATIVE_TUI_DAILY_BUDGET_ERROR, NATIVE_TUI_TRACKED_GUARDRAILS_ERROR } from "./native-tui-launch.js";
+import { launchSurfaceError } from "./launch-surface.js";
 import { redactOperationalTranscriptText } from "./share-projection.js";
 import { type GuardrailFields, type PolicyInput, normalizeCostCheckpoints,
   approvalForDecision,
@@ -2049,7 +2048,7 @@ function steeredPromptDeliveryReport(
 }
 
 /** HTTP bodies are structurally cast at the route boundary. Validate the guardrail values before
- * arithmetic, persistence, or Native TUI coexistence checks so SQLite coercion cannot turn a
+ * arithmetic or persistence so SQLite coercion cannot turn a
  * malformed value into a silently armed limit. Finite non-positive values retain clear semantics. */
 function sessionGuardrailConfigError(config: unknown): string | null {
   if (config === undefined) return null;
@@ -4424,7 +4423,7 @@ export class SessionsService {
       this.db.getRunner(child.runnerId)?.protocolVersion !== context.childProtocolVersion ||
       this.db.getRunner(target.runnerId)?.protocolVersion !== target.runnerProtocolVersion ||
       request.config?.model !== target.modelId || (request.config?.effort ?? null) !== target.effort ||
-      request.role === "orchestrator" || request.launchSurface === "native_tui" ||
+      request.role === "orchestrator" ||
       request.images?.length || this.db.getAgentLaunch(request.runnerId, request.agentId)?.driver !== target.driver ||
       (validation ? !this.operatorValidationPermits?.authorizePreparation(validation.permitId, identity, subject, context, target, request) :
         reviewerAdmissionReadiness(context, target, liveProof, Date.now()))) {
@@ -4626,6 +4625,8 @@ export class SessionsService {
       assistantImageReviewAccount?: string | null;
     },
   ): ServiceResult<SessionView> {
+    const surfaceError = launchSurfaceError(req.launchSurface);
+    if (surfaceError) return fail(surfaceError.error, surfaceError.status);
     // A Wollipog Assistant thread's assistant launches within its thread's limits (#4663): a launch
     // past them is refused, and the new session is capped at what the thread has left to spend.
     const threadLaunch = creationContext?.assistantThread ? null : this.assistantThreadLaunch();
@@ -4693,7 +4694,7 @@ export class SessionsService {
     }
     const assistantThread = creationContext?.assistantThread;
     if (assistantThread && (parentSessionId || delivery || req.role !== "normal" || req.orchestrator !== undefined ||
-        req.parentControl !== undefined || req.parentControlPolicy !== undefined || req.launchSurface === "native_tui" ||
+        req.parentControl !== undefined || req.parentControlPolicy !== undefined ||
         req.campaignWorkItemId !== undefined || creationContext?.review || imageReview || capture)) {
       return fail("an Assistant thread's session is an owner's direct session with no other role or campaign", 400);
     }
@@ -4824,7 +4825,7 @@ export class SessionsService {
     const antigravityFullControlChild = controllerPolicy?.control?.mode === "full_control" &&
       launch.driver === "acp" && launch.context.kind === "native" && !snapshotSpec && !imageReview &&
       !creationContext?.review && req.role !== "orchestrator" && !usesOrchestratorPresetPermissions(req.config) &&
-      req.launchSurface !== "native_tui" && this.db.nativeAntigravityProfile(req.runnerId, req.agentId);
+      this.db.nativeAntigravityProfile(req.runnerId, req.agentId);
     if (campaignController?.orchestratorPolicy?.control?.mode === "full_control") {
       const preflight = campaignAuthorityPreflight(campaignController.orchestratorPolicy.control, launch.driver,
         antigravityFullControlChild ? this.runnerProtocolVersion(req.runnerId) : runner.protocolVersion,
@@ -5279,7 +5280,7 @@ export class SessionsService {
           !runnerSupportsProtocol(runner.protocolVersion, "orchestratorExecutionPolicy")) {
         return capabilityFail(orchestratorExecutionPolicyRequirement(runner.protocolVersion));
       }
-      // Every coupled-preset launch — Native TUI, ACP, legacy, and the Claude/Codex non-strict
+      // Every coupled-preset launch — ACP, legacy, and the Claude/Codex non-strict
       // preset shapes — replaces the provider surface with the runner-owned planning surface and so
       // carries no user integration. Record `true` rather than storing a value the launch would
       // contradict, and refuse an explicit override that asked for the opposite, because the
@@ -5311,10 +5312,6 @@ export class SessionsService {
       return fail("Orchestrator campaign overrides require the Orchestrator role", 409);
     }
     if (orchestrator) {
-      if (req.launchSurface === "native_tui") {
-        const tuiUnsupported = this.capabilityFailure(req.runnerId, "orchestratorNativeTui", "Orchestrator Native TUI");
-        if (tuiUnsupported) return tuiUnsupported;
-      }
       const unsupported = this.capabilityFailure(req.runnerId, "sessionOrchestration", "Orchestrator role");
       if (unsupported) return unsupported;
       const contextKind = launch.context?.kind ?? "native";
@@ -5352,9 +5349,6 @@ export class SessionsService {
         if (strictProjectIsolation) {
           return fail("Strict Project Isolation is enforced through the Orchestrator preset permission mode; choose it or disable Strict Project Isolation.", 409);
         }
-        if (req.launchSurface === "native_tui") {
-          return fail("Orchestrator Native TUI requires the Orchestrator preset permission mode.", 409);
-        }
       }
       // Pi has no non-strict coupled-preset launch shape: its preset arguments are the same
       // restricted launch either way, so a non-strict Pi Orchestrator is supported only through the
@@ -5378,7 +5372,7 @@ export class SessionsService {
           !["linux", "macos"].includes(runner.os)) {
         return fail("The Orchestrator preset forces Codex's audited sandbox, which requires Linux or macOS; choose independent provider permissions to keep this Codex session's own sandbox.", 409);
       }
-      if (presetPermissions && launch.driver === "claude-code" && req.launchSurface !== "native_tui" &&
+      if (presetPermissions && launch.driver === "claude-code" &&
           (!agentCapabilities?.supportsApprovals ||
             !agentCapabilities.permissionModes?.includes("default"))) {
         return fail("Structured Claude Orchestrator requires the verified interactive approval channel and Default permission mode.", 409);
@@ -5393,12 +5387,8 @@ export class SessionsService {
         if (!strictBoundary) {
           return fail("Strict Project Isolation requires an attested provider sandbox for Codex or runner bubblewrap/Seatbelt isolation for Claude Code.", 409);
         }
-        if (launch.driver === "claude-code" && req.launchSurface === "native_tui" &&
-            !agentCapabilities?.permissionModes?.includes("dontAsk")) {
-          return fail("Strict Claude Orchestrator Native TUI requires the verified dontAsk permission mode inside the operating-system boundary.", 409);
-        }
       }
-      const wslDirect = contextKind === "wsl" && req.launchSurface !== "native_tui" &&
+      const wslDirect = contextKind === "wsl" &&
         ["codex", "codex-app-server", "claude-code"].includes(launch.driver) &&
         this.capabilityFailure(req.runnerId, "wslAgentControlBridge", "direct WSL agent control") === null &&
         this.capabilityFailure(req.runnerId, "wslSafeLauncher", "direct WSL safe launcher") === null &&
@@ -5406,11 +5396,11 @@ export class SessionsService {
         launch.wslAgentControl.bwrapRuntime === "/usr/bin/bwrap" &&
         this.db.getRunner(req.runnerId)?.runtime?.executionIsolation?.mode === "bwrap";
       if (!(["codex", "codex-app-server", "claude-code"].includes(launch.driver) ||
-          (launch.driver === "acp" && req.launchSurface !== "native_tui") ||
+          launch.driver === "acp" ||
           // Pi reaches the Orchestrator role only through the additive shape (#1294). The coupled
           // preset has never been admitted here for Pi, and this issue does not add it: enabling an
           // unaudited strict Pi preset is a separate change from decoupling the role.
-          (launch.driver === "pi" && !presetPermissions && req.launchSurface !== "native_tui")) ||
+          (launch.driver === "pi" && !presetPermissions)) ||
           (contextKind !== "native" && !wslDirect) || executionTarget.adapter !== "host") {
         return fail("the orchestrator role requires a supported native host harness or verified Direct WSL bridge", 409);
       }
@@ -5541,7 +5531,7 @@ export class SessionsService {
         ? this.db.campaignChildBudgetAccountingError({ driver: launch.driver, agentId: req.agentId,
           runnerId: req.runnerId, executionTarget }, config, view.authority.costUsd !== undefined)
         : this.db.campaignBudgetAccountingError(launch.driver, config.model, view.authority.costUsd !== undefined);
-      if (req.launchSurface === "native_tui" || accountingError) return fail(accountingError ?? "Campaign limits cannot admit unmetered Native TUI workers.", 409);
+      if (accountingError) return fail(accountingError, 409);
       try {
         // Its review record is not written yet, so say whether this session is a reviewer (#3618).
         const allocation = this.db.campaignBudgets.prepare(budgetRoot, id, campaignBudgetUserLimits,
@@ -5559,9 +5549,6 @@ export class SessionsService {
       const checkpoints = normalizeCostCheckpoints(config.costCheckpointsUsd);
       if (checkpoints) config.costCheckpointsUsd = checkpoints;
       else delete config.costCheckpointsUsd;
-    }
-    if (req.launchSurface === "native_tui" && nativeTuiHasTrackedGuardrails(config)) {
-      return fail(NATIVE_TUI_TRACKED_GUARDRAILS_ERROR, 409);
     }
     if (executionTarget.adapter === "cloud") {
       const policy = executionTarget.policy?.cost;
@@ -5615,14 +5602,10 @@ export class SessionsService {
       : creationContext?.launcherUserId ?? creationContext?.defaultOwnerUserId ?? null;
     const admissionDenied = this.dailyBudgetAdmissionError(effectiveSessionScope, launcherUserId);
     if (admissionDenied) return fail(admissionDenied, 409);
-    if (req.launchSurface === "native_tui" && effectiveSessionScope && this.scopeBudgetUserId(effectiveSessionScope, launcherUserId) &&
-        this.db.getUsageDailyBudget(effectiveSessionScope.organizationId).perUserUsd !== null) {
-      return fail(NATIVE_TUI_DAILY_BUDGET_ERROR, 409);
-    }
     if (creationContext?.inspectLaunchPlan) {
       if (parentSessionId || delivery || !orchestratorPolicy || !workspaceId || adHoc ||
           executionTarget.adapter !== "host" || launch.context.kind !== "native" || images.length ||
-          req.launchSurface === "native_tui" || effectiveSessionScope?.owner.kind !== "user" ||
+          effectiveSessionScope?.owner.kind !== "user" ||
           effectiveSessionScope.owner.userId !== creationContext.defaultOwnerUserId) {
         return fail("Full Control launch preparation requires a Human-owned managed root in a registered native workspace", 409);
       }
@@ -5660,7 +5643,7 @@ export class SessionsService {
     }
     if (humanLaunch) {
       if (parentSessionId || (delivery && !scheduled) || !orchestratorPolicy || !workspaceId || adHoc || images.length ||
-          req.launchSurface === "native_tui" || launch.context.kind !== "native" || executionTarget.adapter !== "host" ||
+          launch.context.kind !== "native" || executionTarget.adapter !== "host" ||
           humanLaunch.principal.kind !== "human" ||
           creationContext.defaultOwnerUserId !== humanLaunch.principal.userId ||
           effectiveSessionScope?.owner.kind !== "user" || effectiveSessionScope.owner.userId !== humanLaunch.principal.userId) {
@@ -7186,8 +7169,6 @@ export class SessionsService {
       const campaignBehaviorError = this.campaignChildBehaviorError(session, requestedConfig);
       if (campaignBehaviorError) return campaignRefusalFail(campaignBehaviorError);
     }
-    const tuiGuardrailError = this.activeAgentTuiGuardrailError(session, requestedConfig);
-    if (tuiGuardrailError) return fail(tuiGuardrailError, 409);
     if (!snapshotCommand && session.assistantThreadBudget) {
       // A migration or a released reservation can leave the previous runner threshold behind.
       // Settle it before admitting the next turn, including when no launch happens during it.
@@ -8182,8 +8163,6 @@ export class SessionsService {
     if (budgetError) return campaignRefusalFail(budgetError);
     const campaignBehaviorError = this.campaignChildBehaviorError(session, candidate.command.config);
     if (campaignBehaviorError) return campaignRefusalFail(campaignBehaviorError);
-    const tuiGuardrailError = this.activeAgentTuiGuardrailError(session, candidate.command.config);
-    if (tuiGuardrailError) return fail(tuiGuardrailError, 409);
     const incomingMode = candidate.command.config?.permissionMode;
     if (incomingMode !== undefined &&
         (incomingMode === "orchestrator") !== (session.permissionMode === "orchestrator")) {
@@ -8279,23 +8258,6 @@ export class SessionsService {
     return ok(this.db.getSession(sessionId)!);
   }
 
-  private activeAgentTuiGuardrailError(session: SessionView, config: SessionConfig | undefined): string | null {
-    const resultingGuardrails = {
-      costBudgetUsd: config?.costBudgetUsd !== undefined
-        ? (config.costBudgetUsd > 0 ? config.costBudgetUsd : undefined)
-        : session.costBudgetUsd ?? undefined,
-      maxToolCalls: config?.maxToolCalls !== undefined
-        ? (Math.floor(config.maxToolCalls) > 0 ? Math.floor(config.maxToolCalls) : undefined)
-        : session.maxToolCalls ?? undefined,
-      costCheckpointsUsd: config?.costCheckpointsUsd !== undefined
-        ? normalizeCostCheckpoints(config.costCheckpointsUsd) ?? undefined
-        : session.costCheckpointsUsd ?? undefined,
-    };
-    return nativeTuiHasTrackedGuardrails(resultingGuardrails) && this.db.listShells(session.id).some(
-      (shell) => shell.kind === "agent_tui" && shell.status !== "exited",
-    ) ? NATIVE_TUI_TRACKED_GUARDRAILS_ERROR : null;
-  }
-
   /** Change model/effort/approval mode mid-session (applies to the next turn). */
   setConfig(
     sessionId: string,
@@ -8352,8 +8314,6 @@ export class SessionsService {
         !(config.costBudgetUsd > 0 && (session.costBudgetUsd == null || config.costBudgetUsd <= session.costBudgetUsd))) {
       return fail(ASSISTANT_THREAD_TREE_CAP_REFUSAL, 403);
     }
-    const tuiGuardrailError = this.activeAgentTuiGuardrailError(session, config);
-    if (tuiGuardrailError) return fail(tuiGuardrailError, 409);
     if (config.permissionMode !== undefined && (config.permissionMode === "orchestrator") !== (session.permissionMode === "orchestrator")) {
       return fail("the Orchestrator preset permission mode is fixed at session creation; start a new session to change it", 409);
     }
@@ -11670,7 +11630,7 @@ export class SessionsService {
         if (!preflight.supported) return campaignRefusalFail(preflight.requirement ?? preflight.reason!);
         if (control.boundary.budgetAuthority) {
           const accountingError = this.db.campaignBudgetAccountingError(participant.driver, participant.model, control.boundary.budgetAuthority.costUsd !== undefined);
-          if (accountingError || participant.adopted || this.activeAgentTuiGuardrailError(participant, { maxToolCalls: 1 })) return fail(accountingError ?? "Campaign allowance cannot cover an unmetered provider launch.", 409);
+          if (accountingError || participant.adopted) return fail(accountingError ?? "Campaign allowance cannot cover an unmetered provider launch.", 409);
           if (control.boundary.budgetAuthority.costUsd !== undefined && this.db.campaignUsageHasUnpriced(participant.id)) return fail("Campaign usage contains unpriced records; accounting must be reconciled before protection can be authorized.", 409);
         }
       }

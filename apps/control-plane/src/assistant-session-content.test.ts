@@ -64,6 +64,8 @@ test("Assistant reads a genuine runtime watch but cannot replace it under a sess
 test("terminal process management exposes metadata/open/close, confirms deletion and keeps raw streams out of tools", async () => {
   const h = harness();
   try {
+    const schema = h.operations.list(h.issued.connection).find(t => t.name === "shell_open")!.inputSchema as {properties: {kind: {enum: string[]}}};
+    assert.deepEqual(schema.properties.kind.enum, ["shell"], "the removed Native TUI is not offered (#5594)");
     const opened = await h.call("shell_open", {commandId: "open", kind: "shell"});
     assert.equal(opened.receipt.status, "succeeded");
     assert.equal((await h.call("shell_list")).shells[0].shellId, "shell");
