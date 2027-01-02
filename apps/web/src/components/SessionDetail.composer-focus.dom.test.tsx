@@ -583,6 +583,25 @@ test("the initial reader frame preserves a shell control focused while the sessi
   });
 });
 
+test("the initial reader frame accepts the shell title's temporary route-focus rescue", async () => {
+  await withCapturedAnimationFrames(domWindow, async (frames) => {
+    const fixture = await mountFixture(deferred<ComposerDraft | null>(), { composerFocusIntent: null });
+    const title = document.createElement("h1");
+    title.id = "page-title";
+    title.tabIndex = -1;
+    document.body.append(title);
+    try {
+      assert.ok(frames.pending() > 0);
+      title.focus();
+      await act(async () => { frames.flush(); });
+      assert.equal(document.activeElement, fixture.container.querySelector(".detail-scroll"));
+    } finally {
+      title.remove();
+      await unmountFixture(fixture);
+    }
+  });
+});
+
 test("a collapsed phone composer retries focus on the following captured frame", async () => {
   const priorMatchMedia = domWindow.matchMedia;
   domWindow.matchMedia = ((query: string) => ({

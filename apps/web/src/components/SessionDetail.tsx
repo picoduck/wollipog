@@ -2298,10 +2298,12 @@ function SessionDetailLoaded({
     // The reading pane: the transcript, or the switcher of a side panel expanded over it (#2845).
     const frame = window.requestAnimationFrame(() => {
       // The lazy reader may mount after someone has focused a shell control. Keep that
-      // destination; only the session surface owns this automatic reading handoff.
+      // destination; only the session surface owns this automatic reading handoff. The title
+      // is App's temporary route-focus rescue, so it still hands off to the loaded reader.
       const surface = scrollRef.current?.closest(".inbox-view") ?? scrollRef.current?.closest(".session-detail");
       const active = document.activeElement;
-      if (active && active !== document.body && active.isConnected && !surface?.contains(active)) return;
+      if (active && active !== document.body && active.id !== "page-title" &&
+          active.isConnected && !surface?.contains(active)) return;
       const row = scrollRef.current?.closest(".detail-columns");
       (row ? sessionReadingTarget(row) : scrollRef.current)?.focus();
     });

@@ -1252,9 +1252,11 @@ export function InboxView({
       if (expanded) {
         if (focusComposerSessionId !== surfaceSessionId && !attentionTarget && viewRef.current) {
           // A shell control can receive focus while the reader is opening. Its landing frame
-          // belongs to this surface, not to the phone top bar or navigation rail.
+          // belongs to this surface, not to the phone top bar or navigation rail. The title is
+          // App's temporary route-focus rescue and must still hand off to the loaded reader.
           const active = document.activeElement;
-          if (active && active !== document.body && active.isConnected && !viewRef.current.contains(active)) return;
+          if (active && active !== document.body && active.id !== "page-title" &&
+              active.isConnected && !viewRef.current.contains(active)) return;
           sessionReadingTarget(viewRef.current)?.focus();
         }
       } else if (shouldRestoreInboxScroll(pending.previous, expanded)) {
