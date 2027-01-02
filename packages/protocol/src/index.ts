@@ -3074,7 +3074,7 @@ export interface UpdateOrchestratorCampaignBehaviorRequest {
  * (#5594). Clients and peers that predate the removal can still ask for one. Every such request is
  * refused with this reason and never becomes an ordinary shell or session instead. */
 export const NATIVE_TUI_REMOVED_REASON =
-  "Native TUI was removed from Wollipog. To use the provider's own terminal UI, open New Shell in a session's Terminal and run its command there.";
+  "Native TUI was removed from Wollipog. To use the provider's own terminal UI, open a shell in a session's Terminal and run its command there.";
 
 /** A runner-local environment lookup. The referenced value is resolved only on the runner and is
  * never persisted by the control plane or included in diagnostics. */

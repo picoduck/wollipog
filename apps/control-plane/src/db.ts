@@ -30841,6 +30841,10 @@ export class ControlPlaneDb {
     this.stmt("DELETE FROM session_shells WHERE session_id=?").run(sessionId);
   }
 
+  listRunnerAgentTuis(runnerId: string): ShellView[] {
+    return this.listRunnerShells(runnerId).filter((shell) => shell.kind === "agent_tui");
+  }
+
   private listRunnerShells(runnerId: string, status?: ShellStatus): Array<ShellView & { runnerId: string }> {
     const rows = (status
       ? this.stmt("SELECT * FROM session_shells WHERE runner_id=? AND status=?").all(runnerId, status)

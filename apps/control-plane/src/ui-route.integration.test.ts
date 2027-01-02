@@ -545,14 +545,21 @@ test("an older runner's Agent TUI still being prepared at an upgrade is cancelle
     cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN },
   });
   t.after(() => cp.stop());
-  const { socket, inbox } = await openSocketWithInbox(`${cp.wsOrigin}/runner`);
-  t.after(() => socket.close());
-  socket.send(JSON.stringify({ ...runnerRegistration(runnerId, token), providerProfileIds: [] }));
-  await inbox.take(message => message.type === "registered");
-  // Neither is in the inventory: the shell ended while disconnected, and the TUI has not started yet.
-  socket.send(JSON.stringify({ type: "shell_inventory_complete", shellIds: [] }));
-  const closed = await inbox.take(message => message.type === "shell_close");
-  assert.equal(closed.shellId, "pending-tui", "only the TUI is cancelled");
+  // The close can be lost with the connection, so a runner that reconnects still preparing the TUI is
+  // asked again.
+  for (const attempt of ["first connection", "reconnection"]) {
+    const { socket, inbox } = await openSocketWithInbox(`${cp.wsOrigin}/runner`);
+    t.after(() => socket.close());
+    socket.send(JSON.stringify({ ...runnerRegistration(runnerId, token), providerProfileIds: [] }));
+    await inbox.take(message => message.type === "registered");
+    // Neither is in the inventory: the shell ended while disconnected, and the TUI has not started yet.
+    socket.send(JSON.stringify({ type: "shell_inventory_complete", shellIds: [] }));
+    const closed = await inbox.take(message => message.type === "shell_close");
+    assert.equal(closed.shellId, "pending-tui", `only the TUI is cancelled on the ${attempt}`);
+    const gone = new Promise<void>((resolve) => socket.addEventListener("close", () => resolve(), { once: true }));
+    socket.close();
+    await gone;
+  }
 });
 
 test("Add Account completes its profile grant after the start reply is lost", { timeout: 45_000 }, async (t) => {
@@ -1558,6 +1565,8 @@ test("real /ui route advertises and acknowledges targeted bounded subscriptions"
   replay("older-runner-exited-tui", "agent_tui", "exited");
   replay(plainRequest.shellId as string, "shell", "running");
   replay("older-runner-tui", "agent_tui", "running");
+  runner.send(JSON.stringify({ type: "shell_inventory_complete",
+    shellIds: ["older-runner-exited-tui", plainRequest.shellId, "older-runner-tui"] }));
   const closed = await runnerInbox.take((message) => message.type === "shell_close");
   assert.equal(closed.shellId, "older-runner-tui", "only the live TUI is closed");
   runner.send(JSON.stringify({ type: "shell_exit", sessionId: createdSessionId, shellId: "older-runner-tui", code: null }));
