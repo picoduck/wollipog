@@ -517,6 +517,44 @@ test("Run Now requires session visibility and machine management", { timeout: 30
   assert.equal((await response).status, 200);
 });
 
+test("an older runner's Agent TUI still being prepared at an upgrade is cancelled (#5594)", { timeout: 30_000 }, async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "wollipog-pending-tui-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const database = join(root, "control-plane.db");
+  const runnerId = "runner-pending-tui";
+  const token = `wollipogr_${"t".repeat(43)}`;
+  const seed = ControlPlaneDb.open(database);
+  const { organizationId, userId } = seed.localIdentityContext();
+  try {
+    seed.issueRunnerCredential({
+      credentialId: "rcred_22222222222222222222222222222222", runnerId, organizationId,
+      ownerKind: "organization", ownerId: organizationId, label: "Pending TUI", tokenHash: hashToken(token),
+      createdByUserId: userId, now: Date.now(), expiresAt: Date.now() + 60_000,
+    });
+    seed.createSession({ id: "pending-tui-session", runnerId, workspaceId: null, agentId: null, title: "Pending TUI",
+      useWorktree: false, driver: "claude-code", config: {}, now: Date.now(),
+      scope: { organizationId, owner: { kind: "organization", organizationId } } });
+    // The rows the previous control plane saved before it was replaced, the ordinary shell first.
+    for (const [shellId, kind] of [["plain-shell", "shell"], ["pending-tui", "agent_tui"]] as const) {
+      assert.ok(seed.applyShellSnapshot(runnerId, { type: "shell_snapshot", shellId, sessionId: "pending-tui-session",
+        kind, name: "Terminal", createdAt: 1, pty: true, status: "running", exitCode: null, outputStartSeq: 1,
+        outputEndSeq: 0, outputTruncated: false, chunks: [] }, Date.now()));
+    }
+  } finally { seed.close(); }
+  const cp = await startControlPlaneProcess({
+    cwd: REPO_ROOT, env: { ...process.env, CONTROL_PLANE_DB: database, CONTROL_PLANE_TOKEN },
+  });
+  t.after(() => cp.stop());
+  const { socket, inbox } = await openSocketWithInbox(`${cp.wsOrigin}/runner`);
+  t.after(() => socket.close());
+  socket.send(JSON.stringify({ ...runnerRegistration(runnerId, token), providerProfileIds: [] }));
+  await inbox.take(message => message.type === "registered");
+  // Neither is in the inventory: the shell ended while disconnected, and the TUI has not started yet.
+  socket.send(JSON.stringify({ type: "shell_inventory_complete", shellIds: [] }));
+  const closed = await inbox.take(message => message.type === "shell_close");
+  assert.equal(closed.shellId, "pending-tui", "only the TUI is cancelled");
+});
+
 test("Add Account completes its profile grant after the start reply is lost", { timeout: 45_000 }, async (t) => {
   const temp = mkdtempSync(join(tmpdir(), "wollipog-add-account-"));
   const databasePath = join(temp, "control-plane.db");

@@ -2238,7 +2238,12 @@ app.register(async (instance) => {
       }
       case "shell_inventory_complete": {
         const missing = shellRegistry.inventoryComplete(runnerId!, msg.shellIds, Date.now());
-        for (const shell of missing) hub.shellExit(shell.sessionId, shell.shellId, null, shell.outputEndSeq);
+        for (const shell of missing) {
+          hub.shellExit(shell.sessionId, shell.shellId, null, shell.outputEndSeq);
+          // A TUI the older runner is still preparing is not in its inventory yet. The close cancels
+          // that open, or ends the TUI if it started in the meantime (#5594).
+          if (shell.kind === "agent_tui") hub.sendToRunner(runnerId!, { type: "shell_close", shellId: shell.shellId });
+        }
         const sessionIds = msg.shellIds
           .map((shellId) => shellRegistry.get(shellId)?.sessionId)
           .filter((sessionId): sessionId is string => Boolean(sessionId));
