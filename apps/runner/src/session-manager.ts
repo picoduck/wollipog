@@ -4663,6 +4663,13 @@ export class SessionManager {
           this.cleanupJournal.add(record);
           materializing.record = record;
         },
+        preserveWorktreeBranch: () => {
+          const record = materializing.record;
+          if (!record) throw new Error("missing worktree creation reservation");
+          record.preserveBranch = true;
+          delete record.rollbackBranchBase;
+          this.cleanupJournal.add(record);
+        },
         materializedWorktree: async (path, stampPath) => {
           // Git has made a new worktree here, which it does only where none is, so one once kept here
           // has gone. Not before: a reservation can still be refused by what is at the path.
@@ -4816,7 +4823,7 @@ export class SessionManager {
             );
             cleanup.auxiliaryWorktreeRollback = true;
             if (requestProof) cleanup.rollbackProof = requestProof;
-            cleanup.rollbackBranchBase = created.baseCommit;
+            if (!created.branchPreexisted) cleanup.rollbackBranchBase = created.baseCommit;
             if (setupEnded) {
               if (setupEnded.snapshot) cleanup.rollbackSnapshot = setupEnded.snapshot;
               this.cleanupJournal.add(cleanup);
@@ -18598,6 +18605,14 @@ export class SessionManager {
       reservation.record = record;
       reservation.view = view;
     };
+    const preserveWorktreeBranch = (): void => {
+      const { record, view } = reservation;
+      if (!record || !view) throw new Error("missing Location switch worktree reservation");
+      record.preserveBranch = true;
+      delete record.rollbackBranchBase;
+      view.branchPreexisted = true;
+      this.cleanupJournal.add(record);
+    };
     /** Give back what this attempt made, and say so if it could not. A worktree it did not make was
      * never its to give back, whether another owner's or this session's own from earlier. */
     const release = async ({ beforeSetup = false }: { beforeSetup?: boolean } = {}): Promise<string | undefined> => {
@@ -18643,11 +18658,11 @@ export class SessionManager {
       if (removal) throw new Error(this.pendingRemovalRefusal(removal, targetBranch));
       const created: RecoveredBranchWorktree = pending.recoverBranch
         ? await createRecoveredBranchWorktree(repoPath, sessionId, pending.recoverBranch,
-          { ...options, reserveWorktree, materializedWorktree, holderOf: (path) =>
+          { ...options, reserveWorktree, preserveWorktreeBranch, materializedWorktree, holderOf: (path) =>
             this.worktreeHolder(sessionId, meta.context, path) })
         : await createRequestedWorktree(repoPath, sessionId,
           { baseRef: (await fetchRemoteDefaultBase(repoPath, options)).ref, branch: targetBranch },
-          { ...options, reserveWorktree, materializedWorktree });
+          { ...options, reserveWorktree, preserveWorktreeBranch, materializedWorktree });
       reused = created.reusedInPlace;
       const recorded = !reused && !reservation.record ? (meta.locationHistory ?? []).flatMap((left) => left.worktrees)
         .reverse().find((item) => sameWorktreePath(meta.context, item.path, created.path)) : undefined;
@@ -18706,7 +18721,7 @@ export class SessionManager {
           id: targetWorktreeId(created.path), path: created.path, branch: created.branch, baseRef: created.baseRef,
           baseCommit: created.baseCommit, source: "created",
           // A recovered branch is the person's existing work: removing this worktree keeps it.
-          ...(pending.recoverBranch ? { branchPreexisted: true } : {}),
+          ...(pending.recoverBranch || created.branchPreexisted ? { branchPreexisted: true } : {}),
           ...earlier,
           ...(defaultBranch ? { defaultBranch } : {}),
         };
@@ -20764,7 +20779,8 @@ export class SessionManager {
           privateValues: [source.agentSessionId, source.repoPath, source.worktreePath, ...Object.values(source.env),
             ...Object.values(source.forkPoints ?? {}).map((checkpoint) => checkpoint.agentTurnId)].filter((value): value is string => typeof value === "string" && value.length > 0),
         });
-        const worktreeOptions = { context: source.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash };
+        const worktreeOptions = { context: source.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash,
+          refDeletionLocks: this.refDeletionLocks };
         const baseCommit = inPlace ? await worktreeHead(source.repoPath, worktreeOptions).catch(() => {
           throw new Error("Handoff needs a Git repository with at least one readable commit.");
         }) : point?.baseCommit;
@@ -20803,6 +20819,7 @@ export class SessionManager {
           baseRef: baseCommit,
           baseCommit,
           source: "legacy",
+          ...(worktree.branchPreexisted ? { branchPreexisted: true } : {}),
         };
         target.worktrees = [targetWorktree];
         this.createForkTarget(target);
@@ -20810,7 +20827,7 @@ export class SessionManager {
           handoff: { sourceAgent: source.agentId ?? source.driver, destinationAgent: handoff.agent.id, disclosure: handoffDraft.disclosure } }, now);
         const setup = await this.prepareWorktreeSetup(target, targetWorktree, undefined, sourceSessionId, true);
         if (setup === "cancelled") throw new Error("worktree setup was canceled");
-        if (setup === "none") {
+        if (setup === "none" && !worktree.branchPreexisted) {
           target.worktrees = undefined;
           this.store.patchMeta(targetSessionId, { worktrees: undefined });
         }
@@ -20929,7 +20946,8 @@ export class SessionManager {
       }
       // Preserve the source worktree's commit base as well as its exact post-turn files. The new
       // thread gets the target cwd at fork time so it never resumes against the source worktree.
-      const worktreeOptions = { context: source.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash };
+      const worktreeOptions = { context: source.context, dataDir: this.dataDir, ownerHash: this.runnerOwnerHash,
+        refDeletionLocks: this.refDeletionLocks };
       const baseRef = point.baseCommit ?? (await worktreeHead(source.worktreePath, worktreeOptions));
       worktree = await createWorktreeFromTree(source.repoPath, targetSessionId, point.tree, baseRef, worktreeOptions);
       // Fork refs are anchored before the target session row exists, so their immutable ownership
@@ -20970,6 +20988,7 @@ export class SessionManager {
           baseRef,
           baseCommit: baseRef,
           source: "legacy",
+          ...(worktree.branchPreexisted ? { branchPreexisted: true } : {}),
         }],
       };
       if (source.driver === "pi") {
@@ -21153,6 +21172,7 @@ export class SessionManager {
           baseRef,
           baseCommit: baseRef,
           source: "legacy",
+          ...(worktree.branchPreexisted ? { branchPreexisted: true } : {}),
         }],
         // Hooks and descendant markers are identities of the source worktree, not conversation
         // history. The fork snapshots its own trusted config and creates its own process boundary.
@@ -21254,7 +21274,7 @@ export class SessionManager {
       const targetWorktree = this.attributedWorktreeForPath(target, worktree.path)!;
       const setup = await this.prepareWorktreeSetup(target, targetWorktree, undefined, sourceSessionId, true);
       if (setup === "cancelled") throw new Error("worktree setup was canceled");
-      if (setup === "none") {
+      if (setup === "none" && !worktree.branchPreexisted) {
         target.worktrees = undefined;
         this.store.patchMeta(targetSessionId, { worktrees: undefined });
       }
@@ -21318,6 +21338,7 @@ export class SessionManager {
           };
         }
         try {
+          if (worktree.branchPreexisted) cleanup.preserveBranch = true;
           cleanup.checkpointGenerationDisposable = true;
           await this.journalLaunchRollback(cleanup);
         } catch (cleanupErr) {
