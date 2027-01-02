@@ -1,5 +1,5 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
+import { dirname, join, relative, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 
 /** Apply only to listings: keep porcelain paths intact while stabilizing Git's diagnostics. */
@@ -23,21 +23,35 @@ export function readWorktreeMetadata(path: string): string {
   } finally { closeSync(fd); }
 }
 
-/** Add can print one preparation line before the same registration read fails. */
-export function unfinishedWorktreeRegistration(cwd: string, error: unknown): string | null {
+/** Diagnostics only nominate a path; registration and destination checks prove recovery.
+ * Enumerate actual names so spaces, quotes, non-ASCII and translated words adjacent to
+ * the path never need parsing. Add may print a translated preparation line first. */
+export function unfinishedWorktreeRegistration(cwd: string, error: unknown, common: string): string | null {
   const stderr = (error as { stderr?: unknown })?.stderr;
   if (typeof stderr !== "string") return null;
-  const match = /^(?:Preparing worktree \([^\r\n]*\)\r?\n)?fatal: failed to read (?:'([^\r\n]+)'|([^\r\n]+?commondir))(?:: [^\r\n]*)?\r?\n?$/u.exec(stderr);
-  const reported = match?.[1] ?? match?.[2];
-  if (!reported || !/[/\\]worktrees[/\\][^/\\\r\n]+[/\\]commondir$/u.test(reported)) return null;
-  const path = resolve(cwd, reported);
+  const lines = stderr.trimEnd().split(/\r?\n/u);
+  if (lines.length > 2) return null;
+  const diagnostic = lines.at(-1)!;
   try {
-    const common = readWorktreeMetadata(path);
-    if (common === "../..\n") return path;
-    if (common !== "") return null;
-    readWorktreeMetadata(resolve(dirname(path), "locked"));
-    return path;
+    for (const entry of readdirSync(join(common, "worktrees"), { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const path = join(common, "worktrees", entry.name, "commondir");
+      const mentioned = [path, relative(cwd, path)].some(reported => {
+        const at = diagnostic.indexOf(reported);
+        // Only the errno separator is outside Git's translated message. The prefix
+        // may even translate punctuation; suffixes may attach directly to the path.
+        return at > 0
+          && /^[^\r\n]*: [^\r\n]*$/u.test(diagnostic.slice(at + reported.length));
+      });
+      if (!mentioned) continue;
+      const value = readWorktreeMetadata(path);
+      if (value === "../..\n") return path;
+      if (value !== "") continue;
+      readWorktreeMetadata(join(dirname(path), "locked"));
+      return path;
+    }
   } catch { return null; }
+  return null;
 }
 
 /** Git creates a lock file before opening commondir, then removes it after registration.

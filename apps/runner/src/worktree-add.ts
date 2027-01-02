@@ -42,14 +42,14 @@ export async function addWorktree(options: WorktreeAddOptions): Promise<{
       original ??= error;
       try {
         if (attempt >= WORKTREE_REGISTRATION_RETRIES) throw original;
-        const peer = unfinishedWorktreeRegistration(options.cwd, error);
-        if (!peer) throw original;
         // No deletion or pruning: any destination, even an empty directory or symlink,
         // means this is not the pre-registration failure we know how to repeat.
         try { lstatSync(options.path); throw original; }
         catch (inspection) { if ((inspection as NodeJS.ErrnoException).code !== "ENOENT") throw original; }
         const common = realpathSync(resolve(options.cwd,
           (await options.git(options.cwd, ["rev-parse", "--git-common-dir"])).trim()));
+        const peer = unfinishedWorktreeRegistration(options.cwd, error, common);
+        if (!peer) throw original;
         const registrations = join(common, "worktrees");
         if (realpathSync(dirname(dirname(peer))) !== registrations) throw original;
         for (const entry of readdirSync(registrations, { withFileTypes: true })) {
