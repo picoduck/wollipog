@@ -1,4 +1,4 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { setTimeout } from "node:timers/promises";
 
@@ -21,8 +21,9 @@ function readMetadata(path: string): string {
   } finally { closeSync(fd); }
 }
 
-/** Git creates a lock file before opening commondir. Only that incomplete
- * registration is retryable. No lock is held across checkout, and no extra Git runs on success.
+/** Git creates a lock file before opening commondir, then removes it after registration.
+ * Retry incomplete commondir reads and a lock disappearing between Git's stat and read.
+ * No lock is held across checkout, and no extra Git runs on success.
  * A crashed registration can retain the marker too, so retries are bounded and preserve the
  * first Git error. Native filesystem inspection also works across runner processes. */
 export async function readWorktreeList<T>(cwd: string, run: () => Promise<T>): Promise<T> {
@@ -32,19 +33,32 @@ export async function readWorktreeList<T>(cwd: string, run: () => Promise<T>): P
     catch (error) {
       original ??= error;
       const stderr = (error as { stderr?: unknown })?.stderr;
-      const match = typeof stderr === "string"
-        ? /^fatal: failed to read (.+[/\\]worktrees[/\\][^/\\\r\n]+[/\\]commondir)(?:: [^\r\n]*)?\r?\n?$/u.exec(stderr) : null;
-      if (!match || attempt >= 20) throw original;
-      const path = resolve(cwd, match[1]!);
+      const diagnostic = typeof stderr === "string"
+        ? /^fatal: failed to read (?:'([^\r\n]+)'|([^\r\n]+?(?:commondir|locked)))(?:: ([^\r\n]*))?\r?\n?$/u.exec(stderr) : null;
+      const reportedPath = diagnostic?.[1] ?? diagnostic?.[2];
+      const metadata = reportedPath && /[/\\]worktrees[/\\][^/\\\r\n]+[/\\](commondir|locked)$/u.exec(reportedPath);
+      if (!metadata || !reportedPath || attempt >= 20) throw original;
+      const path = resolve(cwd, reportedPath);
       try {
-        const common = readMetadata(path);
-        // The write can finish between Git's failure and this inspection. A now-complete
-        // standard commondir proves that the empty read has already healed.
-        if (common !== "../..\n") {
-          if (common !== "") throw original;
-          // The registering Git process can use another locale. The regular lock file's
-          // presence, not its translated text, identifies the incomplete registration.
-          readMetadata(resolve(dirname(path), "locked"));
+        if (metadata[1] === "locked") {
+          // Require both Git's ENOENT diagnostic and an absent marker in a completed
+          // registration. Permission errors and nonregular objects are not this race.
+          if (diagnostic?.[3] !== "No such file or directory") throw original;
+          try { lstatSync(path); throw original; }
+          catch (inspection) {
+            if ((inspection as NodeJS.ErrnoException).code !== "ENOENT") throw original;
+          }
+          if (readMetadata(resolve(dirname(path), "commondir")) !== "../..\n") throw original;
+        } else {
+          const common = readMetadata(path);
+          // The write can finish between Git's failure and this inspection. A now-complete
+          // standard commondir proves that the empty read has already healed.
+          if (common !== "../..\n") {
+            if (common !== "") throw original;
+            // The registering Git process can use another locale. The regular lock file's
+            // presence, not its translated text, identifies the incomplete registration.
+            readMetadata(resolve(dirname(path), "locked"));
+          }
         }
       } catch { throw original; }
       await setTimeout(25);

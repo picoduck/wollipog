@@ -65,6 +65,47 @@ test("at 390px a session deleted elsewhere hands focus from its panel toggle to 
   await expect(page.locator("header.topbar #page-title")).toBeFocused();
 });
 
+test("at 390px pending reader landing frames keep focus on the phone panel toggle", async ({ page }) => {
+  // Force the CI ordering: the shell is usable before the reader's landing frames run.
+  await page.addInitScript(() => {
+    const request = window.requestAnimationFrame.bind(window);
+    const cancel = window.cancelAnimationFrame.bind(window);
+    const pending = new Map<number, FrameRequestCallback>();
+    window.requestAnimationFrame = (callback) => {
+      const id = request(() => pending.set(id, callback));
+      return id;
+    };
+    window.cancelAnimationFrame = (id) => { pending.delete(id); cancel(id); };
+    Object.assign(window, { releaseReaderFrames: () => {
+      window.requestAnimationFrame = request;
+      window.cancelAnimationFrame = cancel;
+      const count = pending.size;
+      for (const callback of pending.values()) callback(performance.now());
+      pending.clear();
+      return count;
+    } });
+  });
+  await open(page, 390, ALPHA);
+  await expect(page.locator(".detail-scroll")).toBeVisible();
+  const toggle = page.locator("header.topbar .topbar-mobile-controls button").last();
+  const originalToggle = await toggle.elementHandle();
+  await toggle.focus();
+  await expect(toggle).toBeFocused();
+  const frames = await page.evaluate(async () => {
+    const count = (window as typeof window & { releaseReaderFrames(): number }).releaseReaderFrames();
+    // Complete the released handoff and its React commits before checking focus.
+    await new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+    return count;
+  });
+  expect(frames).toBeGreaterThan(0);
+  expect(await toggle.evaluate((element, original) => element === original, originalToggle)).toBe(true);
+  await expect(toggle).toBeFocused();
+  await page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.deleteSession("session-alpha"));
+  await expect(page.locator("header.topbar #page-title")).toHaveText("Session Not Found");
+  await expect(page.locator("header.topbar .topbar-mobile-controls")).toHaveCount(0);
+  await expect(page.locator("header.topbar #page-title")).toBeFocused();
+});
+
 test("a load error says Couldn't Load Session, hides the raw error behind Show Details, and Retry looks again", async ({ page }) => {
   await open(page, 1440, ALPHA, "&lookup=error");
   await expect(page.locator("header.session-bar .session-bar-title")).toHaveText("Alpha Session");
