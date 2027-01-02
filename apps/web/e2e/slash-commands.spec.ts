@@ -2,6 +2,21 @@ import { waitForSessionPreview } from "./session-readiness.js";
 import { expect, test, type Page } from "@playwright/test";
 import { DECODABLE_PNG_BASE64 } from "./fixtures/prompt-image.js";
 
+/** Keep acceptance ahead of draft persistence so readiness waits exercise slow storage. */
+async function delayDraftCompletion(page: Page) {
+  await page.evaluate(() => {
+    const descriptor = Object.getOwnPropertyDescriptor(IDBTransaction.prototype, "oncomplete")!;
+    Object.defineProperty(IDBTransaction.prototype, "oncomplete", {
+      ...descriptor,
+      set(handler: ((event: Event) => void) | null) {
+        descriptor.set!.call(this, handler && ((event: Event) => {
+          setTimeout(() => handler.call(this, event), 150);
+        }));
+      },
+    });
+  });
+}
+
 /** A provider command's receipt row in the transcript, found by the command it shows. */
 function commandReceipt(page: Page, command: string) {
   return page.locator('.detail-scroll [data-testid^="provider-command-"]', { hasText: command });
@@ -259,6 +274,7 @@ test("a lost command response retries with the same durable submission ID", asyn
   await expect(composer).toHaveValue("/review storage");
   await expect(commandReceipt(page, "/review storage")).toContainText("Sending to");
 
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
   await page.keyboard.press("Enter");
   await expect.poll(() => page.evaluate(() =>
     window.__WOLLIPOG_PROJECT_INBOX_E2E__.sessionCommandRequests().map((entry) => entry.request.submissionId)
@@ -757,6 +773,7 @@ test("a stale semantic rename reports its fence without replacing a newer title"
 });
 
 test("unknown commands and leading paths are refused, escapes and later slashes are text, and triggers require leading context", async ({ page }) => {
+  await delayDraftCompletion(page);
   const composer = page.locator(".composer-input");
   const notice = page.locator(".session-notice-slot .notice.t-warning .notice-body");
   const prompts = () => page.evaluate(() => window.__WOLLIPOG_PROJECT_INBOX_E2E__.promptRequests().map((request) => request.text));
@@ -782,6 +799,7 @@ test("unknown commands and leading paths are refused, escapes and later slashes 
     ["see /tmp/out.log", "see /tmp/out.log"],
   ] as const) {
     await composer.fill(typed);
+    await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
     await page.keyboard.press("Enter");
     await expect.poll(prompts).toContain(sent);
     await expect(composer).toHaveValue("");
@@ -1017,6 +1035,7 @@ test("the picker keeps an unknown command open with Send as Text and Close Match
 });
 
 test("Send as Text, from the picker row or the notice, sends the literal text once and clears the draft", async ({ page }) => {
+  await delayDraftCompletion(page);
   await setUnknownCommandCatalog(page);
   const composer = page.locator(".composer-input");
   await composer.fill("/reveiw");
@@ -1033,6 +1052,8 @@ test("Send as Text, from the picker row or the notice, sends the literal text on
   await composer.fill("/reveiw");
   await expect(page.getByRole("group", { name: "Close Matches" })).toBeVisible();
   await expect(composer, "the next draft starts with no match active").not.toHaveAttribute("aria-activedescendant");
+  // An empty draft signals acceptance; Send enables after its durable cleanup finishes.
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
   await page.keyboard.press("Enter");
   await expect(composer).toHaveValue("/reveiw");
   await expect.poll(() => promptTexts(page)).toEqual(["/reveiw"]);
@@ -1051,6 +1072,7 @@ test("Send as Text, from the picker row or the notice, sends the literal text on
 
   // Dismiss hides the notice and keeps the draft.
   await composer.fill("/zzzz again");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
   await page.keyboard.press("Enter");
   await notice.getByRole("button", { name: "Dismiss" }).click();
   await expect(notice).toHaveCount(0);
@@ -1059,6 +1081,7 @@ test("Send as Text, from the picker row or the notice, sends the literal text on
 });
 
 test("a Claude Code runner without the init-time catalog still sends an unknown token as text", async ({ page }) => {
+  await delayDraftCompletion(page);
   await page.evaluate(() => {
     window.__WOLLIPOG_PROJECT_INBOX_E2E__.replaceSessionSnapshot("session-alpha", { driver: "claude-code" });
     // An older runner reports only Claude Code's disk commands.
@@ -1082,6 +1105,7 @@ test("a Claude Code runner without the init-time catalog still sends an unknown 
   await composer.fill("/zzz");
   await expect(page.locator(".picker-empty-text > span").first()).toHaveText("“/zzz” isn't a recognized command.");
   await composer.fill("/compat");
+  await expect(page.getByRole("button", { name: "Send", exact: true })).toBeEnabled();
   await page.keyboard.press("Escape");
   await page.keyboard.press("Enter");
   await expect(page.locator(".session-notice-slot .notice.t-warning .notice-body"))
