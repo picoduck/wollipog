@@ -133,3 +133,65 @@ test("a registration that completes before error inspection can be listed", asyn
     assert.equal(calls, 2);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+for (const quoted of [false, true]) {
+  test(`listing recovers when ${quoted ? "quoted relative" : "unquoted absolute"} locked metadata disappears`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-list-lock-race-"));
+    try {
+      const admin = join(root, ".git", "worktrees", "pool-slot");
+      mkdirSync(admin, { recursive: true });
+      writeFileSync(join(admin, "commondir"), "../..\n");
+      const lock = join(admin, "locked");
+      writeFileSync(lock, "initializing\n");
+      let calls = 0;
+      const listed = await readWorktreeList(root, async () => {
+        if (++calls === 1) {
+          // Git observed the marker, then registration removed it before Git's read.
+          rmSync(lock);
+          const diagnosticPath = quoted ? "'.git/worktrees/pool-slot/locked'" : lock;
+          throw Object.assign(new Error("registration completed during read"), {
+            stderr: `fatal: failed to read ${diagnosticPath}: No such file or directory\n`,
+          });
+        }
+        return "healthy selected worktree";
+      });
+      assert.equal(listed, "healthy selected worktree");
+      assert.equal(calls, 2);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+for (const state of ["absent", "file", "directory", "permission", "missing registration"]) {
+  test(`locked failure with ${state} preserves the first error`, async () => {
+    const root = mkdtempSync(join(tmpdir(), "wollipog-list-lock-error-"));
+    try {
+      const admin = join(root, "worktrees", "slot");
+      mkdirSync(admin, { recursive: true });
+      if (state !== "missing registration") writeFileSync(join(admin, "commondir"), "../..\n");
+      if (state === "file") writeFileSync(join(admin, "locked"), "user lock\n");
+      if (state === "directory") mkdirSync(join(admin, "locked"));
+      const error = Object.assign(new Error("first"), {
+        stderr: `fatal: failed to read '${join(admin, "locked")}': ${state === "permission" ? "Permission denied" : "No such file or directory"}\n`,
+      });
+      let calls = 0;
+      await assert.rejects(readWorktreeList(root, async () => {
+        if (++calls === 1) throw error;
+        throw Object.assign(new Error("later"), { stderr: error.stderr });
+      }), e => e === error);
+      assert.equal(calls, state === "absent" ? 21 : 1);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+}
+
+test("a successful first listing runs only once", async () => {
+  let calls = 0;
+  assert.equal(await readWorktreeList(".", async () => { calls++; return "listed"; }), "listed");
+  assert.equal(calls, 1);
+});
+
+test("a missing selected checkout is not retried", async () => {
+  const error = Object.assign(new Error("missing selected checkout"), { code: "ENOENT" });
+  let calls = 0;
+  await assert.rejects(readWorktreeList("/missing-selected-worktree", async () => { calls++; throw error; }), e => e === error);
+  assert.equal(calls, 1);
+});
