@@ -415,7 +415,7 @@ test("capability contains tool-root and agent discovery exceptions and recovers 
   let failure: "tools" | "agents" | null = "tools";
   const deps = defaultReviewSessionDependencies("/state", () => {}, () => {
     if (failure === "tools") throw new Error("tool roots unavailable during startup");
-    return [];
+    return {};
   }, () => {
     if (failure === "agents") throw new Error("agent catalog unavailable during startup");
     return AGENTS;
@@ -470,9 +470,9 @@ test("the runner's reviewer check names the configured grant that makes the revi
   const claude = join(realpathSync(root), "claude");
   // A workspace registered at the temporary directory is named, but removing it cannot help:
   // the temporary directory is session-writable regardless. review-trust.test.ts covers HOME.
-  const deps = defaultReviewSessionDependencies("/state", () => {}, () => [
-    { path: tmpdir(), grant: `workspace "scratch"`, recovery: `remove workspace "scratch" from this machine` },
-  ]);
+  const deps = defaultReviewSessionDependencies("/state", () => {}, () => ({
+    workspaces: [{ name: "scratch", path: tmpdir() }],
+  }));
   assert.throws(() => deps.verifyCommand(claude), {
     message: `${claude} is inside a directory a session can write (${realpathSync(tmpdir())}). To use it, install the reviewer ` +
       `where no session can write and set its agent's command to that absolute path. Granted by workspace "scratch"`,

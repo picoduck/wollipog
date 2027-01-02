@@ -11,7 +11,7 @@
  */
 import { closeSync, lstatSync, openSync, readlinkSync, readSync, realpathSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import {
   resolveAgentEnvironmentValue, type RunnerConfigAgent, type RunnerConfigWorkspace, type RunnerProviderAccount,
 } from "./config.js";
@@ -43,6 +43,22 @@ export function homeWritableRoots(home: string): string[] {
 }
 
 /**
+ * Every directory `path` can name. Some readers drop `..` before they follow links, in the path and in
+ * each link's target, as `realpathSync` does. Others, such as a provider given its home, hand the path
+ * to the system as written, which follows links first.
+ */
+function writableSpellings(path: string): string[] {
+  const attempt = (real: () => string) => { try { return [real()]; } catch { return []; } };
+  const normalized = resolve(path);
+  const native = attempt(() => realpathSync.native(normalized));
+  return [path, ...native,
+    // A path that is its own real path has no link to read differently. Most are, and one native call
+    // replaces an lstat of every ancestor (#5371).
+    ...(native[0] === normalized ? [] : attempt(() => realpathSync(normalized))),
+    ...(normalized === path ? [] : attempt(() => realpathSync.native(path)))];
+}
+
+/**
  * Every root a session can write, so nothing the runner runs may live there. `extra` carries the
  * configured project checkouts (their git directories are writable), provider account and
  * session provider homes, and any provider homes set through the runner's environment.
@@ -59,9 +75,7 @@ export function sessionWritableRoots(
     ...temporary,
     ...extra,
   ];
-  return [...new Set(roots.flatMap((root) => {
-    try { return [root, realpathSync(root)]; } catch { return [root]; }
-  }))];
+  return [...new Set(roots.flatMap(writableSpellings))];
 }
 
 export interface CodexReviewerProtection {
@@ -153,14 +167,23 @@ export function trustedPath(path: string, roots: readonly string[], uid: number,
 
 /** Provider home variables a session's environment can point at a writable directory. */
 const PROVIDER_HOME_VARIABLES = ["CODEX_HOME", "CLAUDE_CONFIG_DIR"] as const;
+/** Every variable of a session's environment that decides what it can write. */
+export const SESSION_HOME_VARIABLES = [...PROVIDER_HOME_VARIABLES, "HOME"] as const;
+
+/** The stored facts that say what one session can write. */
+export type WritableSession = Pick<SessionMeta, "sessionId" | "repoPath" | "worktreePath" | "env" |
+  "providerCredentialHome" | "providerConversationHome" | "pendingProviderCredentialHome"> & {
+  workspaceId?: string | null;
+  worktrees?: ReadonlyArray<{ path: string }>;
+  adoptedProviderState?: { sessionDir: string };
+};
 
 /** Where the runner's configuration and its sessions say provider state lives. */
 export interface SessionWritableSources {
   workspaces?: ReadonlyArray<Pick<RunnerConfigWorkspace, "name" | "path" | "additionalDirectoryGrants" | "sharedWritableDirectories">>;
   providerAccounts?: ReadonlyArray<Pick<RunnerProviderAccount, "label" | "directory">>;
   agents?: ReadonlyArray<Pick<RunnerConfigAgent, "id" | "env">>;
-  sessions?: Iterable<Pick<SessionMeta, "sessionId" | "repoPath" | "worktreePath" | "worktrees" | "env" | "providerCredentialHome" |
-    "providerConversationHome" | "pendingProviderCredentialHome" | "adoptedProviderState"> & { workspaceId?: string | null }>;
+  sessions?: Iterable<WritableSession>;
   /** Workspaces removed in Wollipog (#4123), with the directory grants they had: a session that ran
    * in one could have written them, so they stay that session's grants. */
   removedWorkspaces?: ReadonlyArray<Pick<RunnerConfigWorkspace, "id" | "additionalDirectoryGrants" | "sharedWritableDirectories">>;
@@ -189,13 +212,28 @@ export interface SessionWritableGrant {
  */
 export function configuredSessionWritableGrants(sources: SessionWritableSources): SessionWritableGrant[] {
   const grants: SessionWritableGrant[] = [];
+  visitSessionWritablePaths(sources, (path, grant) => grants.push({ path, ...grant }));
+  return grants;
+}
+
+/** The distinct paths of `configuredSessionWritableGrants`, in the same order. Trust checks need only
+ * these, and naming every grant of several thousand sessions costs more than the check (#5371). */
+export function configuredSessionWritablePaths(sources: SessionWritableSources): string[] {
+  const paths = new Set<string>();
+  visitSessionWritablePaths(sources, (path) => paths.add(path));
+  return [...paths];
+}
+
+function visitSessionWritablePaths(sources: SessionWritableSources,
+  visit: (path: string, grant: Omit<SessionWritableGrant, "path">) => void): void {
   const add = (path: string | null | undefined, grant: Omit<SessionWritableGrant, "path">) => {
-    if (typeof path === "string" && isAbsolute(path)) grants.push({ path, ...grant });
+    if (typeof path === "string" && isAbsolute(path)) visit(path, grant);
   };
   const fromEnvironment = (read: (name: string) => string | undefined, owner: Omit<SessionWritableGrant, "path">,
     change?: (name: string) => string) => {
     for (const name of PROVIDER_HOME_VARIABLES) {
-      add(read(name), { ...owner, grant: `${name} in ${owner.grant}`, ...(change ? { recovery: change(name) } : {}) });
+      const path = read(name);
+      if (path) add(path, { ...owner, grant: `${name} in ${owner.grant}`, ...(change ? { recovery: change(name) } : {}) });
     }
     const home = read("HOME");
     if (home && isAbsolute(home)) {
@@ -245,12 +283,6 @@ export function configuredSessionWritableGrants(sources: SessionWritableSources)
     const env = meta.env ?? {};
     fromEnvironment((name) => env[name], session);
   }
-  return grants;
-}
-
-/** The distinct paths of `configuredSessionWritableGrants`. */
-export function configuredSessionWritablePaths(sources: SessionWritableSources): string[] {
-  return [...new Set(configuredSessionWritableGrants(sources).map((grant) => grant.path))];
 }
 
 /** "a", "a and b", "a, b and c". */
@@ -272,9 +304,9 @@ function label(value: string): string {
 export function explainSessionWritableRefusal(error: unknown, grants: readonly SessionWritableGrant[],
   relocation: string, builtInRoots: readonly string[]): unknown {
   if (!(error instanceof SessionWritableRootError)) return error;
-  const canonical = (path: string) => { try { return realpathSync(path); } catch { return path; } };
+  const covers = (root: string) => writableSpellings(root).some((path) => within(path, error.path));
   // Every grant that would refuse the path, not only the first root found.
-  const matching = grants.filter((grant) => within(grant.path, error.path) || within(canonical(grant.path), error.path));
+  const matching = grants.filter((grant) => covers(grant.path));
   const sessions = [...new Set(matching.flatMap((grant) => grant.sessionId ? [grant.sessionId] : []))];
   const others = matching.filter((grant) => !grant.sessionId);
   const names = [...new Set(others.map((grant) => grant.grant))];
@@ -288,7 +320,7 @@ export function explainSessionWritableRefusal(error: unknown, grants: readonly S
   // state or temporary directory, whatever a configured grant also names) contains the path, and
   // every grant has a withdrawal: a provider account or the runner's own environment has none.
   const withdrawable = recoveries.length > 0 && others.every((grant) => grant.recovery) &&
-    !builtInRoots.some((root) => within(root, error.path) || within(canonical(root), error.path));
+    !builtInRoots.some(covers);
   // Relocation always works and comes first, so a capability reason cut to its first 450
   // characters still carries a complete recovery; the runner log keeps every grant.
   const remedy = withdrawable ? `${relocation}, or ${listed(recoveries)}` : relocation;

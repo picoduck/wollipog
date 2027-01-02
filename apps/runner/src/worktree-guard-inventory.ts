@@ -1,11 +1,12 @@
 import { isOrchestratorLaunch } from "@wollipog/protocol";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
+import { SESSION_HOME_VARIABLES, type WritableSession } from "./review-trust.js";
 import type { SessionMeta } from "./session-store.js";
 
-/** The stored facts that decide what a session's managed-worktree guard protects. */
-export type GuardedSession = Pick<SessionMeta,
-  "sessionId" | "createdAt" | "repoPath" | "context" | "worktrees" | "worktreePath" | "worktreeBranch" |
-  "orchestrator" | "config">;
+/** The stored facts that decide what a session's managed-worktree guard protects, and which
+ * directories and provider homes the session can write. */
+export type GuardedSession = WritableSession & Pick<SessionMeta,
+  "createdAt" | "context" | "worktrees" | "worktreeBranch" | "orchestrator" | "config">;
 
 interface InventoryEntry {
   session: GuardedSession;
@@ -14,11 +15,17 @@ interface InventoryEntry {
   protections: ManagedWorktreeProtection[] | null;
 }
 
-/** Keeps only what identifies a worktree: setup, port and hook state can be large and decides nothing. */
+/** Keeps only what identifies a worktree or names a writable directory: setup, port and hook state can
+ * be large and decides nothing, and no other environment value belongs in a long-lived copy. */
 function guardedSession(meta: SessionMeta): GuardedSession {
-  const { sessionId, createdAt, repoPath, context, worktreePath, worktreeBranch, orchestrator } = meta;
+  const { sessionId, createdAt, repoPath, context, worktreePath, worktreeBranch, orchestrator, workspaceId,
+    providerCredentialHome, providerConversationHome, pendingProviderCredentialHome, adoptedProviderState } = meta;
   return {
-    sessionId, createdAt, repoPath, context, worktreePath, worktreeBranch, orchestrator,
+    sessionId, createdAt, repoPath, context, worktreePath, worktreeBranch, orchestrator, workspaceId,
+    providerCredentialHome, providerConversationHome, pendingProviderCredentialHome,
+    adoptedProviderState: adoptedProviderState && { sessionDir: adoptedProviderState.sessionDir },
+    env: Object.fromEntries(SESSION_HOME_VARIABLES.flatMap((name) =>
+      meta.env?.[name] === undefined ? [] : [[name, meta.env[name]]])),
     config: { permissionMode: meta.config?.permissionMode },
     worktrees: meta.worktrees?.map(({ id, path, branch, source, reusedInPlace }) =>
       ({ id, path, branch, source, reusedInPlace })),
@@ -33,9 +40,9 @@ function attributionReadsFilesystem(session: GuardedSession): boolean {
 }
 
 /**
- * What every stored session contributes to the managed-worktree guards, and which sessions have a
- * worktree at all, kept in step with the store instead of rescanning it for each protection change or
- * pull request reconciliation (#5371).
+ * What every stored session contributes to the managed-worktree guards, which sessions have a worktree
+ * at all, and what each can write, kept in step with the store instead of rescanning it for each
+ * protection change, pull request reconciliation or launch (#5371).
  *
  * The runner holds the data-directory lease, so its own store is the only writer, and the store
  * reports each metadata write and each removed session. A session stays until its files are gone: a
@@ -43,6 +50,8 @@ function attributionReadsFilesystem(session: GuardedSession): boolean {
  */
 export class WorktreeGuardInventory {
   private entries: Map<string, InventoryEntry> | null = null;
+  /** Stored sessions that could not be read into `entries` yet. Null until the store was listed. */
+  private unread: Set<string> | null = null;
 
   constructor(private readonly protectionsOf: (session: GuardedSession) => ManagedWorktreeProtection[]) {}
 
@@ -50,13 +59,23 @@ export class WorktreeGuardInventory {
     return this.entries !== null;
   }
 
-  has(sessionId: string): boolean {
-    return this.entries?.has(sessionId) ?? false;
+  /** The stored sessions that could not be read when this was filled, and were not written since: the
+   * caller reads each again and records it. `missingFrom` lists the store once, because the store
+   * reports every later write and removal. Null when that listing fails, so that which sessions are
+   * missing is not known; it is made again on the next call. */
+  unreadSessions(missingFrom: (known: (sessionId: string) => boolean) => string[] | null): string[] | null {
+    if (!this.unread) {
+      const missing = missingFrom((sessionId) => this.entries?.has(sessionId) ?? false);
+      if (!missing) return null;
+      this.unread = new Set(missing);
+    }
+    return [...this.unread];
   }
 
   /** Adopt one whole-store scan. The caller must not yield between the scan and this call. */
   seed(sessions: readonly SessionMeta[]): void {
     this.entries = new Map();
+    this.unread = null;
     for (const meta of sessions) this.recordWrite(meta);
   }
 
@@ -72,10 +91,12 @@ export class WorktreeGuardInventory {
       /* derived again, and reported, by the next refresh */
     }
     this.entries.set(meta.sessionId, entry);
+    this.unread?.delete(meta.sessionId);
   }
 
   recordRemoval(sessionId: string): void {
     this.entries?.delete(sessionId);
+    this.unread?.delete(sessionId);
   }
 
   /** Every protected worktree once, oldest session first. The oldest session naming a worktree decides
@@ -105,6 +126,11 @@ export class WorktreeGuardInventory {
   sessionsWithWorktrees(): GuardedSession[] {
     return this.oldestFirst().map((entry) => entry.session)
       .filter((session) => session.worktreePath != null || (session.worktrees?.length ?? 0) > 0);
+  }
+
+  /** Every stored session, oldest first, deleted ones included until their files are gone. */
+  sessions(): GuardedSession[] {
+    return this.oldestFirst().map((entry) => entry.session);
   }
 
   /** Session ids break ties, so the order never depends on how the inventory was built. */

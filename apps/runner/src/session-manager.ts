@@ -170,6 +170,7 @@ import { makeDriver, type Driver } from "./drivers/factory.js";
 import type { ManagedWorktreeProtection } from "./managed-worktree-protection.js";
 import type { ClaudeGuardRefreshOutcome as ManagedWorktreeGuardRefreshOutcome } from "./hook-settings.js";
 import { WorktreeGuardInventory, type GuardedSession } from "./worktree-guard-inventory.js";
+import type { WritableSession } from "./review-trust.js";
 import type { AntigravitySuggestions } from "./antigravity-suggestion.js";
 import { conversationMessages, recentConversation } from "./conversation-excerpt.js";
 import {
@@ -2540,9 +2541,9 @@ export class SessionManager {
 
   private capacityRevision = 0;
   private capacityAuthority: RunnerCapacityState["authority"] = "runner_local";
-  /** What each stored session contributes to the worktree guards and which ones have a worktree, so an
-   * Orchestrator launch, a protection change and pull request reconciliation do not scan every
-   * retained meta.json (#5371). */
+  /** What each stored session contributes to the worktree guards, which ones have a worktree and what
+   * each can write, so a launch, a protection change and pull request reconciliation do not scan
+   * every retained meta.json (#5371). */
   private readonly worktreeGuardInventory = new WorktreeGuardInventory(
     (session) => this.managedWorktreeProtections(session));
 
@@ -2555,6 +2556,24 @@ export class SessionManager {
   private guardInventory(): WorktreeGuardInventory {
     if (!this.worktreeGuardInventory.seeded) this.worktreeGuardInventory.seed(this.store.listSessions());
     return this.worktreeGuardInventory;
+  }
+
+  /** What every stored session can write, for the trust checks and sandbox of a launch. A session that
+   * could not be read before is read again on every call. Throws when reading it throws, as a scan of
+   * the store would, and when the store cannot be listed: a launch must not go ahead without knowing
+   * every session's directories. Only a worktree's teardown settles for the sessions known so far: it
+   * gets one attempt, and its worktree is removed after it. */
+  writableSessions(settleForKnown = false): readonly WritableSession[] {
+    const inventory = this.guardInventory();
+    const unread = inventory.unreadSessions((known) => this.store.sessionIdsMissingFrom(known));
+    if (!unread && !settleForKnown) {
+      throw new Error("the stored sessions could not be listed, so what they can write is unknown");
+    }
+    for (const id of unread ?? []) {
+      const meta = this.store.readMeta(id);
+      if (meta) inventory.recordWrite(meta);
+    }
+    return inventory.sessions();
   }
 
   private isSessionInFlight(sessionId: string): boolean {
@@ -2981,7 +3000,7 @@ export class SessionManager {
     this.reviewSessions = hooks;
   }
 
-  private codexHomes: () => readonly string[] = () => [];
+  private codexHomes: (sessions: readonly WritableSession[]) => readonly string[] = () => [];
   private reviewerInstallations: () => import("./reviewer-installations.js").ReviewerInstallations = () => ({
     reviewerInstallationPaths: [], reviewerSymlinkPaths: [],
   });
@@ -2994,7 +3013,7 @@ export class SessionManager {
   }
   private readonly driverReviewWriterTokens = new Map<Driver, string>();
 
-  setCodexHomes(read: () => readonly string[]): void {
+  setCodexHomes(read: (sessions: readonly WritableSession[]) => readonly string[]): void {
     this.codexHomes = read;
   }
 
@@ -3013,7 +3032,7 @@ export class SessionManager {
       return this.reviewWriters.observeUnsandboxed(meta.sessionId, "provider");
     }
     try {
-      const packages = [realpathSync(join(home, ".codex", "packages")), ...this.codexHomes()
+      const packages = [realpathSync(join(home, ".codex", "packages")), ...this.codexHomes(this.writableSessions())
         .filter((root) => existsSync(join(root, "packages"))).map((root) => realpathSync(join(root, "packages")))];
       if ((isolation?.backend === "bwrap" || isolation?.backend === "seatbelt") &&
           packages.every((path) => isolation.codexPackageReadOnlyPaths?.includes(path))) return undefined;
@@ -3021,10 +3040,12 @@ export class SessionManager {
     return this.reviewWriters.acquire(meta.sessionId, "provider", isolation?.backend !== "container" && isolation?.backend !== "cloud");
   }
 
-  private resolveIsolation(...[policy, context, deps, state]: Parameters<typeof resolveExecutionIsolation>) {
-    const homes = this.codexHomes();
-    const installations = state && context.kind === "native" && (policy.mode === "bwrap" || policy.mode === "seatbelt")
-      ? this.reviewerInstallations() : undefined;
+  private resolveIsolation(...[policy, context, deps, state, teardown]:
+    [...Required<Parameters<typeof resolveExecutionIsolation>>, teardown?: boolean]) {
+    // Only these sandboxes protect installations. The others must not fail over what they do not use.
+    const protects = state && context.kind === "native" && (policy.mode === "bwrap" || policy.mode === "seatbelt");
+    const homes = protects ? this.codexHomes(this.writableSessions(teardown)) : [];
+    const installations = protects ? this.reviewerInstallations() : undefined;
     return this.resolveIsolationBoundary(policy, context, deps, state
       ? { ...state, ...(homes.length ? { codexHomes: homes } : {}),
           ...(installations?.reviewerInstallationPaths.length ? { reviewerInstallationPaths: installations.reviewerInstallationPaths } : {}),
@@ -5894,7 +5915,7 @@ export class SessionManager {
     record: WorktreeCleanupRecord,
     meta?: SessionMeta,
   ): Promise<SpawnIsolation | undefined> {
-    if (meta) return this.resolveLaunchIsolation(meta, record.worktreePath, undefined, undefined, "approved_worktree_hook");
+    if (meta) return this.resolveLaunchIsolation(meta, record.worktreePath, undefined, undefined, "approved_worktree_teardown");
     const execution = record.execution;
     // Compatibility for cleanup records written before durable execution identity existed. Such
     // records cannot name a remote target and retain the former host-only replay behavior.
@@ -5906,7 +5927,7 @@ export class SessionManager {
         sessionId: record.sessionId,
         cwd: record.worktreePath,
         ...(this.runnerOwnerHash ? { ownerHash: this.runnerOwnerHash } : {}),
-      });
+      }, true);
     }
     const target = execution.executionTarget;
     if (target?.adapter === "container") {
@@ -5962,7 +5983,7 @@ export class SessionManager {
       ...(this.strictProjectIsolation(isolationMeta) ? { orchestratorScratchOnly: true } : {}),
       ...(additionalWritableRoots.length ? { additionalWritableRoots } : {}),
       ...(this.runnerOwnerHash ? { ownerHash: this.runnerOwnerHash } : {}),
-    });
+    }, true);
   }
 
   private async removeRecordedWorktree(record: WorktreeCleanupRecord, meta?: SessionMeta): Promise<SafeWorktreeDiscardResult> {
@@ -7266,7 +7287,7 @@ export class SessionManager {
       // This only names the sessions to look at: each is read again before anything is decided. One
       // that could not be read when the inventory was seeded, and is not written since, is retried here.
       const inventory = this.guardInventory();
-      for (const id of this.store.sessionIdsMissingFrom((known) => inventory.has(known))) {
+      for (const id of inventory.unreadSessions((known) => this.store.sessionIdsMissingFrom(known)) ?? []) {
         try {
           const meta = this.store.readMeta(id);
           if (meta) inventory.recordWrite(meta);
@@ -13090,7 +13111,7 @@ export class SessionManager {
     cwd: string,
     launchGeneration?: number,
     projectMemoryDirectory?: string,
-    purpose: "provider" | "approved_worktree_hook" = "provider",
+    purpose: "provider" | "approved_worktree_hook" | "approved_worktree_teardown" = "provider",
     runtimeDirectory?: string,
   ): SpawnIsolation | undefined | Promise<SpawnIsolation | undefined> {
     if (meta.executionTarget?.adapter === "container") {
@@ -13203,7 +13224,7 @@ export class SessionManager {
           ] }
         : {}),
       ...(this.runnerOwnerHash ? { ownerHash: this.runnerOwnerHash } : {}),
-    }));
+    }, purpose === "approved_worktree_teardown"));
   }
 
   /** The Project shared directories a provider launch binds writable for this session, with the

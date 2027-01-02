@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { chmodSync, chownSync, lchownSync, mkdirSync, mkdtempSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, chownSync, lchownSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import {
-  configuredSessionWritableGrants, configuredSessionWritablePaths, explainSessionWritableRefusal, homeWritableRoots, trustedPath,
+  configuredSessionWritableGrants, configuredSessionWritablePaths, explainSessionWritableRefusal, homeWritableRoots, SessionWritableRootError, sessionWritableRoots, trustedPath,
 } from "./review-trust.js";
 import type { SessionMeta } from "./session-store.js";
 const uid = process.getuid?.() ?? -1;
@@ -119,6 +119,39 @@ test("provider account, agent, session and host provider homes are session-writa
     "session-conversation", "session-pending", "host-codex",
   ]) assert.ok(paths.includes(at(expected)), `${expected} is a session-writable root`);
   assert.ok(paths.every((path) => path.startsWith("/")), "relative values are dropped");
+});
+
+test("a writable directory named through a link covers the directory it leads to", posixOnly, (t) => {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "review-roots-link-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const [target, link, missing] = ["target", "link", "missing"].map((name) => join(root, name)) as [string, string, string];
+  mkdirSync(target);
+  symlinkSync(target, link);
+  const roots = (extra: string[]) => sessionWritableRoots("/home/operator", "/state", extra, [])
+    .filter((path) => path.startsWith(`${root}/`));
+  assert.deepEqual(roots([link, missing]), [link, target, missing]);
+  // Some readers of a grant drop `..` before they follow links, whether or not `gone` exists.
+  const indirect = `${root}/gone/../link`;
+  assert.equal(realpathSync(resolve(indirect)), target);
+  assert.deepEqual(roots([indirect]), [indirect, target]);
+  // Others hand it to the system as written, which follows `hop` first: both directories count.
+  for (const path of ["links/account", "other/deep", "other/account"]) mkdirSync(join(root, path), { recursive: true });
+  symlinkSync(join(root, "other", "deep"), join(root, "links", "hop"));
+  const home = `${root}/links/hop/../account`;
+  assert.deepEqual(roots([home]), [home, join(root, "links/account"), join(root, "other/account")]);
+  // The same two readings of a link's target, of a home spelled without any `..`.
+  const alias = join(root, "alias");
+  symlinkSync("links/hop/../account", alias);
+  assert.deepEqual(roots([alias]).sort(), [alias, join(root, "links/account"), join(root, "other/account")]);
+  for (const spelling of [home, alias]) for (const directory of ["links/account", "other/account"]) {
+    const grants = configuredSessionWritableGrants({ agents: [{ id: "codex", env: { CODEX_HOME: spelling } }] });
+    const error = new SessionWritableRootError(join(root, directory, "bin"), join(root, directory));
+    assert.match((explainSessionWritableRefusal(error, grants, RELOCATION, []) as Error).message, /Granted by CODEX_HOME in agent "codex"/u);
+  }
+  // Read at each use: a link repointed since the last check counts as it is now.
+  rmSync(link);
+  symlinkSync(root, link);
+  assert.ok(sessionWritableRoots("/home/operator", "/state", [link], []).includes(root));
 });
 
 const RELOCATION = "install the reviewer where no session can write and set its agent's command to that absolute path";
