@@ -1,5 +1,5 @@
-import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync } from "node:fs";
-import { dirname, join, relative, resolve } from "node:path";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
+import { dirname, join, relative, resolve, sep } from "node:path";
 import { setTimeout } from "node:timers/promises";
 
 /** Apply only to listings: keep porcelain paths intact while stabilizing Git's diagnostics. */
@@ -33,10 +33,17 @@ export function unfinishedWorktreeRegistration(cwd: string, error: unknown, comm
   if (lines.length > 2) return null;
   const diagnostic = lines.at(-1)!;
   try {
+    const canonical = realpathSync(common);
     for (const entry of readdirSync(join(common, "worktrees"), { withFileTypes: true })) {
       if (!entry.isDirectory()) continue;
       const path = join(common, "worktrees", entry.name, "commondir");
-      const mentioned = [path, relative(cwd, path)].some(reported => {
+      const canonicalPath = join(canonical, "worktrees", entry.name, "commondir");
+      // Git may retain a symlink spelling in its common dir or print a relative path
+      // from a cwd whose spelling differs from the physical directory.
+      const candidates = [path, relative(cwd, path), canonicalPath, relative(cwd, canonicalPath)];
+      // Git for Windows renders forward slashes; on POSIX a backslash can be part
+      // of the filename, so only native Windows adds these spellings.
+      const mentioned = candidates.flatMap(reported => sep === "\\" ? [reported, reported.replaceAll("\\", "/")] : [reported]).some(reported => {
         const at = diagnostic.indexOf(reported);
         // Only the errno separator is outside Git's translated message. The prefix
         // may even translate punctuation; suffixes may attach directly to the path.

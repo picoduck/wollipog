@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile as callbackExecFile } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import { test } from "node:test";
@@ -211,6 +211,33 @@ const translations = [
   (path: string) => `작업 폴더 준비 중\n치명적: ${path}을(를) 읽는 데 실패했습니다: 성공\n`,
   (path: string) => `准备工作区\n致命错误：无法读取 ${path}: 成功\n`,
 ];
+
+for (const absolute of [false, true]) {
+  test(`symlinked repository recovers Git's real ${absolute ? "absolute" : "relative"} diagnostic`,
+    { skip: process.platform === "win32" }, async () => fixture(async f => {
+      const cwd = join(f.root, "alias");
+      symlinkSync(f.repo, cwd, "dir");
+      let runs = 0;
+      const result = await addWorktree({ cwd, path: f.path, branch: "topic", target: f.target, git,
+        args: [...(absolute ? [`--git-dir=${join(cwd, ".git")}`] : []),
+          "worktree", "add", "-b", "topic", f.path, f.target],
+        run: async args => {
+          runs++;
+          try { return await git(cwd, args); }
+          catch (error) {
+            const reported = absolute ? join(cwd, ".git", "worktrees", "registering", "commondir")
+              : join(".git", "worktrees", "registering", "commondir");
+            assert.ok(String((error as { stderr?: string }).stderr).includes(`failed to read ${reported}:`));
+            writeFileSync(join(f.peer, "commondir"), "../..\n");
+            throw error;
+          }
+        },
+      });
+      assert.equal(runs, 2);
+      assert.equal(result.branchPreexisted, true);
+      assert.equal((await git(f.path, ["rev-parse", "HEAD"])).trim(), f.target);
+    }));
+}
 for (const [language, diagnostic] of translations.entries()) {
   for (const relativePath of [false, true]) {
     test(`translated add recovers (language ${language}, relative ${relativePath})`, async () => fixture(async (f) => {
@@ -225,7 +252,9 @@ for (const [language, diagnostic] of translations.entries()) {
           catch (error) {
             writeFileSync(join(peer, "commondir"), "../..\n");
             const path = join(peer, "commondir");
-            throw Object.assign(error as object, { stderr: diagnostic(relativePath ? relative(f.repo, path) : path) });
+            // Use Git's slash spelling on Windows, independently of node:path's join.
+            const reported = (relativePath ? relative(f.repo, path) : path).replaceAll("\\", "/");
+            throw Object.assign(error as object, { stderr: diagnostic(reported) });
           }
         },
       });
